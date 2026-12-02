@@ -32,7 +32,18 @@ export default async function render(root) {
 
   const models = settings.models;
   const video = models.video;
+  const voice = models.voice || {};
   let modelList = [];
+
+  // Pull the ElevenLabs voice catalogue once the key is configured.
+  let voiceList = [];
+  if (settings.elevenlabs?.configured) {
+    try {
+      voiceList = (await api.elevenlabsVoices())?.voices || [];
+    } catch {
+      voiceList = [];
+    }
+  }
 
   root.innerHTML = `
     <div class="page-head">
@@ -91,6 +102,68 @@ export default async function render(root) {
             <div class="flex wrap mt-2">
               <button class="btn btn-sm" data-test="openrouter">${icon('zap')} Test key</button>
               ${settings.openrouter.configured ? '<button class="btn btn-sm btn-ghost" data-clear="openrouter">Remove key</button>' : ''}
+            </div>
+          </div>
+        </div>
+
+        <div class="card card-pad">
+          <div class="admin-section" style="margin-bottom:0">
+            <div class="between">
+              <div>
+                <h3>ElevenLabs (voiceover)</h3>
+                <div class="sub">Turns each scene’s narration into a studio voice track for lip-sync. Keys stay server-side.</div>
+              </div>
+              <span class="key-status ${settings.elevenlabs?.configured ? 'ok' : 'off'}">${settings.elevenlabs?.configured ? 'configured' : 'not set'}</span>
+            </div>
+            <label class="field mt-2">
+              <span class="label">API key</span>
+              <input class="input" type="password" data-key="el-key" autocomplete="new-password" placeholder="${esc(settings.elevenlabs?.keyMasked || 'sk_…')}" />
+            </label>
+            <div class="form-grid">
+              <label class="field">
+                <span class="label">Default voice</span>
+                ${
+                  voiceList.length
+                    ? `<select class="select" data-model="voice.voiceId">
+                        ${voiceList
+                          .map(
+                            (v) => `<option value="${esc(v.id)}" ${voice.voiceId === v.id ? 'selected' : ''}>${esc(v.name)}${v.category ? ` · ${esc(v.category)}` : ''}</option>`
+                          )
+                          .join('')}
+                        ${voiceList.some((v) => v.id === voice.voiceId) ? '' : `<option value="${esc(voice.voiceId)}" selected>${esc(voice.voiceId)}</option>`}
+                      </select>`
+                    : `<input class="input mono" data-model="voice.voiceId" value="${esc(voice.voiceId || '')}" placeholder="ElevenLabs voice ID" />`
+                }
+              </label>
+              <label class="field">
+                <span class="label">Model</span>
+                <input class="input mono" data-model="voice.model" value="${esc(voice.model || 'eleven_multilingual_v2')}" placeholder="eleven_multilingual_v2" />
+              </label>
+              <label class="field">
+                <span class="label">Stability (0–1)</span>
+                <input class="input" type="number" min="0" max="1" step="0.05" data-model="voice.stability" value="${esc(voice.stability ?? 0.5)}" />
+              </label>
+              <label class="field">
+                <span class="label">Similarity boost (0–1)</span>
+                <input class="input" type="number" min="0" max="1" step="0.05" data-model="voice.similarityBoost" value="${esc(voice.similarityBoost ?? 0.75)}" />
+              </label>
+              <label class="field">
+                <span class="label">Style (0–1)</span>
+                <input class="input" type="number" min="0" max="1" step="0.05" data-model="voice.style" value="${esc(voice.style ?? 0)}" />
+              </label>
+              <label class="field">
+                <span class="label">Speaker boost</span>
+                <select class="select" data-model="voice.speakerBoost">
+                  <option value="true" ${voice.speakerBoost !== false ? 'selected' : ''}>On</option>
+                  <option value="false" ${voice.speakerBoost === false ? 'selected' : ''}>Off</option>
+                </select>
+              </label>
+            </div>
+            <div class="hint">Presenters can override the default voice with their own ElevenLabs voice ID. Without a key, the studio generates silent placeholder audio in mock mode.</div>
+            <div class="flex wrap mt-2">
+              <button class="btn btn-sm" data-test="elevenlabs">${icon('zap')} Test key</button>
+              <button class="btn btn-sm" data-load-voices>${icon('refresh')} Refresh voices</button>
+              ${settings.elevenlabs?.configured ? '<button class="btn btn-sm btn-ghost" data-clear="elevenlabs">Remove key</button>' : ''}
             </div>
           </div>
         </div>
@@ -196,6 +269,7 @@ export default async function render(root) {
     const body = {
       higgsfield: { keyId: val('[data-key="hf-id"]'), keySecret: val('[data-key="hf-secret"]') },
       openrouter: { apiKey: val('[data-key="or-key"]') },
+      elevenlabs: { apiKey: val('[data-key="el-key"]') },
       models: {
         script: {
           model: val('[data-model="script.model"]'),
@@ -211,10 +285,19 @@ export default async function render(root) {
           duration: Number(val('[data-model="video.duration"]')),
           aspectRatio: val('[data-model="video.aspectRatio"]'),
         },
+        voice: {
+          model: val('[data-model="voice.model"]'),
+          voiceId: val('[data-model="voice.voiceId"]'),
+          stability: Number(val('[data-model="voice.stability"]')),
+          similarityBoost: Number(val('[data-model="voice.similarityBoost"]')),
+          style: Number(val('[data-model="voice.style"]')),
+          speakerBoost: val('[data-model="voice.speakerBoost"]') !== 'false',
+        },
       },
     };
     if (!body.higgsfield.keyId && !body.higgsfield.keySecret) delete body.higgsfield;
     if (!body.openrouter.apiKey) delete body.openrouter;
+    if (!body.elevenlabs.apiKey) delete body.elevenlabs;
 
     const btn = root.querySelector('[data-save]');
     btn.disabled = true;
@@ -237,9 +320,15 @@ export default async function render(root) {
       btn.disabled = true;
       btn.innerHTML = '<span class="spinner"></span> Testing…';
       try {
-        const result = which === 'higgsfield' ? await api.testHiggsfield() : await api.testOpenrouter();
-        if (result.ok) toast(`${which === 'higgsfield' ? 'Higgsfield' : 'OpenRouter'} connection OK${result.label ? ` (${result.label})` : ''}`, 'ok');
-        else toast(`Not working: ${result.message || result.reason || 'unknown error'}`, 'err', 7000);
+        const result =
+          which === 'higgsfield'
+            ? await api.testHiggsfield()
+            : which === 'elevenlabs'
+              ? await api.testElevenlabs()
+              : await api.testOpenrouter();
+        const label = which === 'higgsfield' ? 'Higgsfield' : which === 'elevenlabs' ? 'ElevenLabs' : 'OpenRouter';
+        if (result.ok) toast(`${label} connection OK${result.label ? ` (${result.label})` : ''}`, 'ok');
+        else toast(`${label} not working: ${result.message || result.reason || 'unknown error'}`, 'err', 7000);
       } catch (err) {
         toast(err.message, 'err', 7000);
       } finally {
@@ -252,9 +341,10 @@ export default async function render(root) {
   root.querySelectorAll('[data-clear]').forEach((btn) =>
     btn.addEventListener('click', async () => {
       const provider = btn.dataset.clear;
+      const label = provider === 'higgsfield' ? 'Higgsfield' : provider === 'elevenlabs' ? 'ElevenLabs' : 'OpenRouter';
       try {
         await api.saveAdminSettings({ clear: [provider] });
-        toast(`${provider === 'higgsfield' ? 'Higgsfield' : 'OpenRouter'} credentials removed`, 'ok');
+        toast(`${label} credentials removed`, 'ok');
         render(root);
       } catch (err) {
         toast(err.message, 'err');
@@ -279,6 +369,23 @@ export default async function render(root) {
     } catch (err) {
       toast(err.message, 'err', 7000);
     } finally {
+      btn.disabled = false;
+      btn.innerHTML = original;
+    }
+  });
+
+  root.querySelector('[data-load-voices]')?.addEventListener('click', async (btnEvent) => {
+    const btn = btnEvent.currentTarget;
+    const original = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span> Loading…';
+    try {
+      const { configured, voices } = await api.elevenlabsVoices();
+      if (!configured) toast('Save an ElevenLabs API key first, then refresh voices.', 'info', 6000);
+      else toast(`Loaded ${voices.length} voice${voices.length === 1 ? '' : 's'}`, 'ok');
+      render(root);
+    } catch (err) {
+      toast(err.message, 'err', 7000);
       btn.disabled = false;
       btn.innerHTML = original;
     }

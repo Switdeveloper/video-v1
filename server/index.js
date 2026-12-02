@@ -27,6 +27,7 @@ const multer = require('multer');
 const store = require('./store');
 const higgsfield = require('./higgsfield');
 const openrouter = require('./openrouter');
+const elevenlabs = require('./elevenlabs');
 const scriptEngine = require('./script');
 const stitcher = require('./stitch');
 
@@ -97,6 +98,7 @@ function settingsPayload() {
   const secrets = store.loadSecrets();
   const hf = secrets.higgsfield || {};
   const or = secrets.openrouter || {};
+  const el = secrets.elevenlabs || {};
   const models = store.getModels();
   return {
     higgsfield: {
@@ -107,6 +109,10 @@ function settingsPayload() {
     openrouter: {
       configured: Boolean(or.apiKey),
       keyMasked: store.maskSecret(or.apiKey),
+    },
+    elevenlabs: {
+      configured: Boolean(el.apiKey),
+      keyMasked: store.maskSecret(el.apiKey),
     },
     models,
     mockMode: MOCK_MODE || !higgsfield.isConfigured(),
@@ -314,6 +320,7 @@ app.get('/api/health', wrap(async (req, res) => {
     ffmpeg: await stitcher.ffmpegAvailable(),
     higgsfield: higgsfield.isConfigured(),
     openrouter: openrouter.isConfigured(),
+    elevenlabs: elevenlabs.isConfigured(),
     mockMode: MOCK_MODE || !higgsfield.isConfigured(),
   });
 }));
@@ -336,11 +343,21 @@ app.get('/api/config', wrap(async (req, res) => {
         duration: models.video.duration,
         aspectRatio: models.video.aspectRatio,
       },
+      voice: {
+        provider: 'elevenlabs',
+        configured: elevenlabs.isConfigured(),
+        mockMode: MOCK_MODE || (!elevenlabs.isConfigured() && !higgsfield.isConfigured()),
+        model: models.voice.model,
+        voiceId: models.voice.voiceId,
+        stability: models.voice.stability,
+        similarityBoost: models.voice.similarityBoost,
+      },
     },
     features: {
       stitch: await stitcher.ffmpegAvailable(),
       lipSync: true,
       openrouter: openrouter.isConfigured(),
+      tts: elevenlabs.isConfigured() || MOCK_MODE || !higgsfield.isConfigured(),
     },
   });
 }));
@@ -412,9 +429,17 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
     if (apiKey) patch.openrouter = { apiKey };
   }
 
+  if (body.elevenlabs && typeof body.elevenlabs === 'object') {
+    const apiKey = typeof body.elevenlabs.apiKey === 'string' ? body.elevenlabs.apiKey.trim() : '';
+    if (apiKey.length > 500) throw httpError(400, 'ElevenLabs key is too long');
+    if (apiKey) patch.elevenlabs = { apiKey };
+  }
+
   if (Array.isArray(body.clear)) {
     for (const provider of body.clear) {
-      if (provider === 'higgsfield' || provider === 'openrouter') patch[provider] = null;
+      if (provider === 'higgsfield' || provider === 'openrouter' || provider === 'elevenlabs') {
+        patch[provider] = null;
+      }
     }
   }
 
@@ -465,10 +490,34 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
         next.video.aspectRatio = m.video.aspectRatio;
       }
     }
+    if (m.voice) {
+      next.voice = {};
+      if (typeof m.voice.model === 'string' && m.voice.model.trim()) {
+        next.voice.model = m.voice.model.trim().slice(0, 100);
+      }
+      if (m.voice.voiceId !== undefined) {
+        const voiceId = String(m.voice.voiceId || '').trim();
+        if (!/^[A-Za-z0-9_-]{4,64}$/.test(voiceId)) throw httpError(400, 'Invalid ElevenLabs voice ID');
+        next.voice.voiceId = voiceId;
+      }
+      for (const key of ['stability', 'similarityBoost', 'style']) {
+        if (m.voice[key] !== undefined) {
+          const value = Number(m.voice[key]);
+          if (!Number.isFinite(value) || value < 0 || value > 1) {
+            throw httpError(400, `${key} must be between 0 and 1`);
+          }
+          next.voice[key] = value;
+        }
+      }
+      if (m.voice.speakerBoost !== undefined) next.voice.speakerBoost = Boolean(m.voice.speakerBoost);
+    }
     store.saveModels(next);
   }
 
-  if (Object.keys(patch).length) store.updateSecrets(patch);
+  if (Object.keys(patch).length) {
+    store.updateSecrets(patch);
+    if (Object.prototype.hasOwnProperty.call(patch, 'elevenlabs')) elevenlabs.clearVoicesCache();
+  }
   res.json(settingsPayload());
 });
 
@@ -480,8 +529,17 @@ app.post('/api/admin/test/openrouter', requireAdmin, wrap(async (req, res) => {
   res.json(await openrouter.testKey());
 }));
 
+app.post('/api/admin/test/elevenlabs', requireAdmin, wrap(async (req, res) => {
+  res.json(await elevenlabs.testKey());
+}));
+
 app.get('/api/admin/openrouter/models', requireAdmin, wrap(async (req, res) => {
   res.json({ models: await openrouter.listModels() });
+}));
+
+app.get('/api/admin/elevenlabs/voices', requireAdmin, wrap(async (req, res) => {
+  if (!elevenlabs.isConfigured()) return res.json({ configured: false, voices: [] });
+  res.json({ configured: true, voices: await elevenlabs.listVoices({ fresh: true }) });
 }));
 
 app.get('/api/admin/jobs', requireAdmin, (req, res) => {
@@ -489,28 +547,96 @@ app.get('/api/admin/jobs', requireAdmin, (req, res) => {
 });
 
 // ── Media upload ───────────────────────────────────────────────────────
+function persistMedia(buffer, { contentType, extension, name }) {
+  const filename = `${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}${extension}`;
+  fs.writeFileSync(path.join(store.UPLOAD_DIR, filename), buffer);
+  const record = {
+    id: store.id(),
+    filename,
+    contentType,
+    size: buffer.length,
+    url: `/media/${filename}`,
+    publicUrl: '',
+    name: name || filename,
+    createdAt: store.now(),
+  };
+  store.addMedia(record);
+  return record;
+}
+
 app.post('/api/media', upload.single('file'), (req, res) => {
   if (!req.file) throw httpError(400, 'No file uploaded');
   const contentType = String(req.file.mimetype || '').toLowerCase();
   const ext = MIME_EXT[contentType];
   if (!ext) throw httpError(415, `Unsupported media type: ${contentType}`);
-
-  const filename = `${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}${ext}`;
-  fs.writeFileSync(path.join(store.UPLOAD_DIR, filename), req.file.buffer);
-
-  const record = {
-    id: store.id(),
-    filename,
+  const record = persistMedia(req.file.buffer, {
     contentType,
-    size: req.file.size,
-    url: `/media/${filename}`,
-    publicUrl: '',
-    name: req.file.originalname || filename,
-    createdAt: store.now(),
-  };
-  store.addMedia(record);
+    extension: ext,
+    name: req.file.originalname,
+  });
   res.status(201).json({ media: record });
 });
+
+// ── ElevenLabs voice synthesis ─────────────────────────────────────────
+app.post('/api/tts', wrap(async (req, res) => {
+  const body = req.body || {};
+  const text = String(body.text || '').replace(/\s+/g, ' ').trim();
+  if (!text) throw httpError(400, 'Narration text is required');
+  if (text.length > elevenlabs.MAX_TEXT) {
+    throw httpError(400, `Narration is too long for one voice clip (${elevenlabs.MAX_TEXT} characters max)`);
+  }
+
+  const voice = elevenlabs.settings({
+    voiceId: typeof body.voiceId === 'string' ? body.voiceId.trim() : undefined,
+    modelId: typeof body.modelId === 'string' ? body.modelId.trim() : undefined,
+    stability: body.stability,
+    similarityBoost: body.similarityBoost,
+    style: body.style,
+    speakerBoost: body.speakerBoost,
+  });
+  if (!/^[A-Za-z0-9_-]{4,64}$/.test(voice.voiceId)) {
+    throw httpError(400, 'Choose a valid ElevenLabs voice in the admin console or presenter profile');
+  }
+
+  const mock = MOCK_MODE || (!elevenlabs.isConfigured() && !higgsfield.isConfigured());
+  if (!elevenlabs.isConfigured() && !mock) {
+    throw httpError(400, 'ElevenLabs is not configured. Add an API key in the admin console or record narration.', 'NO_VOICE_PROVIDER');
+  }
+
+  let pcm;
+  let modelId;
+  if (mock) {
+    pcm = elevenlabs.normalizePcm(elevenlabs.mockPcm(text));
+    modelId = 'mock';
+  } else {
+    const result = await elevenlabs.synthesize({ text, ...voice });
+    pcm = result.pcm;
+    modelId = result.modelId;
+  }
+
+  const wav = elevenlabs.pcmToWav(pcm);
+  const media = persistMedia(wav, {
+    contentType: 'audio/wav',
+    extension: '.wav',
+    name: `elevenlabs-${voice.voiceId.slice(0, 8)}-${Date.now()}.wav`,
+  });
+
+  res.status(201).json({
+    media,
+    duration: elevenlabs.pcmDuration(pcm),
+    voiceId: voice.voiceId,
+    model: modelId,
+    mock,
+  });
+}));
+
+app.get('/api/voices', wrap(async (req, res) => {
+  if (!elevenlabs.isConfigured()) {
+    return res.json({ configured: false, voices: [] });
+  }
+  const voices = await elevenlabs.listVoices();
+  res.json({ configured: true, voices });
+}));
 
 // ── Script generation ──────────────────────────────────────────────────
 app.post('/api/script', wrap(async (req, res) => {
@@ -714,6 +840,7 @@ const server = app.listen(PORT, HOST, () => {
   console.log(`  → http://${HOST}:${PORT}`);
   console.log(`  Generation: ${mode}`);
   console.log(`  Scripts:    ${openrouter.isConfigured() ? 'OpenRouter' : 'mock fallback'}`);
+  console.log(`  Voice:      ${elevenlabs.isConfigured() ? 'ElevenLabs' : MOCK_MODE || !higgsfield.isConfigured() ? 'mock silence' : 'not configured'}`);
   console.log(`  ffmpeg:     ${'pending check'}`);
   console.log(`  Admin:      http://${HOST}:${PORT}/#/admin`);
   console.log('');

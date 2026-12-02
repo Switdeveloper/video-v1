@@ -89,6 +89,7 @@ export default async function render(root) {
               <tr><td>Generation mode</td><td style="text-align:right">${health?.mockMode ? '<span class="key-status off">mock</span>' : '<span class="key-status ok">live</span>'}</td></tr>
               <tr><td>Higgsfield keys</td><td style="text-align:right">${health?.higgsfield ? '<span class="key-status ok">configured</span>' : '<span class="key-status off">missing</span>'}</td></tr>
               <tr><td>OpenRouter key</td><td style="text-align:right">${health?.openrouter ? '<span class="key-status ok">configured</span>' : '<span class="key-status off">missing</span>'}</td></tr>
+              <tr><td>ElevenLabs voice</td><td style="text-align:right">${health?.elevenlabs ? '<span class="key-status ok">configured</span>' : '<span class="key-status off">mock silence</span>'}</td></tr>
               <tr><td>ffmpeg stitching</td><td style="text-align:right">${health?.ffmpeg ? '<span class="key-status ok">available</span>' : '<span class="key-status off">not installed</span>'}</td></tr>
             </tbody>
           </table>

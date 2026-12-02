@@ -56,7 +56,9 @@ export const api = {
   saveAdminSettings: (body) => request('/admin/settings', { method: 'PUT', body }),
   testHiggsfield: () => request('/admin/test/higgsfield', { method: 'POST' }),
   testOpenrouter: () => request('/admin/test/openrouter', { method: 'POST' }),
+  testElevenlabs: () => request('/admin/test/elevenlabs', { method: 'POST' }),
   openrouterModels: () => request('/admin/openrouter/models'),
+  elevenlabsVoices: () => request('/admin/elevenlabs/voices'),
   adminJobs: () => request('/admin/jobs'),
 
   uploadMedia: (file) => {
@@ -65,6 +67,8 @@ export const api = {
     return request('/media', { method: 'POST', form });
   },
   script: (body) => request('/script', { method: 'POST', body }),
+  tts: (body) => request('/tts', { method: 'POST', body }),
+  voices: () => request('/voices'),
   video: (body) => request('/video', { method: 'POST', body }),
   job: (id) => request(`/jobs/${encodeURIComponent(id)}`),
   cancelJob: (id) => request(`/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),

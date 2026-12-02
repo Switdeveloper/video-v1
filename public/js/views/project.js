@@ -80,6 +80,7 @@ export default async function render(root, params) {
     recorder: null,
     recScene: null,
     recTimer: null,
+    tts: new Set(),
     saving: false,
     saveTimer: null,
     stopped: false,
@@ -409,6 +410,91 @@ export default async function render(root, params) {
       toast(`Audio upload failed: ${err.message}`, 'err', 7000);
       paintStepBodyOnly();
     }
+  }
+
+  // ── AI voiceover (ElevenLabs) ───────────────────────────────────────
+  function ttsVoiceId() {
+    return currentAgent()?.voiceId || config?.models?.voice?.voiceId || '';
+  }
+
+  async function applyServerAudio(scene, media, duration, source) {
+    project.audio[scene.id] = {
+      mediaId: media.id,
+      url: media.url,
+      name: media.name || `voice-${scene.id.slice(0, 6)}.wav`,
+      duration: Math.round((duration || 0) * 10) / 10,
+      source,
+      createdAt: new Date().toISOString(),
+    };
+    scene.duration = clamp(Math.ceil(duration || scene.duration || 8), 4, 30);
+    await save();
+  }
+
+  async function synthesizeScene(sceneId, { quiet = false } = {}) {
+    const scene = findScene(sceneId);
+    if (!scene || state.tts.has(sceneId)) return false;
+    const text = String(scene.narration || '').replace(/\s+/g, ' ').trim();
+    if (!text) {
+      if (!quiet) toast('Add narration text to this scene first.', 'err');
+      return false;
+    }
+
+    state.tts.add(sceneId);
+    paintStepBodyOnly();
+    try {
+      const result = await api.tts({
+        text,
+        voiceId: ttsVoiceId() || undefined,
+        modelId: config?.models?.voice?.model || undefined,
+      });
+      const source = result.mock ? 'ai-mock' : 'ai';
+      await applyServerAudio(scene, result.media, result.duration, source);
+      if (!quiet) {
+        toast(
+          result.mock
+            ? 'Mock voice track generated (silent). Add an ElevenLabs key in the admin console for a real voice.'
+            : `AI voice generated (${fmtDuration(result.duration)})`,
+          result.mock ? 'info' : 'ok',
+          result.mock ? 6000 : 4000
+        );
+      }
+      return true;
+    } catch (err) {
+      toast(`Voice generation failed: ${err.message}`, 'err', 7000);
+      return false;
+    } finally {
+      state.tts.delete(sceneId);
+      paintStepBodyOnly();
+    }
+  }
+
+  async function synthesizeAll() {
+    const list = scenes().filter((s) => String(s.narration || '').trim());
+    if (!list.length) return toast('No narration text to synthesize yet.', 'err');
+    const targets = list.filter((s) => !project.audio[s.id]?.url);
+    if (!targets.length) {
+      return toast('Every scene already has narration. Use “AI voice from script” on a scene to replace it.', 'info', 6000);
+    }
+    const live = Boolean(config?.models?.voice?.configured) && !config?.models?.voice?.mockMode;
+
+    const ok = await confirmDialog({
+      title: live ? `Generate ${targets.length} AI voice clip${targets.length === 1 ? '' : 's'}?` : 'Generate mock voice tracks?',
+      message: live
+        ? `ElevenLabs will synthesize ${targets.length} scene${targets.length === 1 ? '' : 's'} using ${
+            currentAgent()?.voiceId ? `${currentAgent().name}'s voice` : 'the studio default voice'
+          }. Each clip is billed by ElevenLabs.`
+        : 'No ElevenLabs key is configured, so silent placeholder tracks will be created. Add a key in the admin console for real narration.',
+      confirmLabel: live ? 'Generate voice' : 'Create placeholders',
+    });
+    if (!ok) return;
+
+    let done = 0;
+    for (const scene of targets) {
+      if (state.stopped) break;
+      if (await synthesizeScene(scene.id, { quiet: true })) done += 1;
+    }
+    paintStepBodyOnly();
+    toast(`AI voice ready for ${done} of ${targets.length} scene${targets.length === 1 ? '' : 's'}`, done ? 'ok' : 'err', 5000);
   }
 
   // ── Script ───────────────────────────────────────────────────────────
@@ -761,19 +847,35 @@ export default async function render(root, params) {
     const list = scenes();
     const presenterMode = project.script.settings.presenterMode !== false;
     const ready = list.filter((s) => project.audio[s.id]?.url).length;
+    const ttsReady = config?.features?.tts !== false;
+    const ttsLive = Boolean(config?.models?.voice?.configured) && !config?.models?.voice?.mockMode;
+    const voiceName = currentAgent()?.voiceId ? `${currentAgent().name}'s voice` : 'the default studio voice';
     return `
       <div class="between wrap" style="align-items:flex-start;gap:14px">
         <div>
-          <h2 class="wizard-title">Record the narration</h2>
-          <p class="wizard-desc" style="margin-bottom:0">Record in the browser or upload pre-recorded audio. Each clip uses its own track for precise lip-sync. 2–30 seconds per scene; recording auto-stops at 30.</p>
+          <h2 class="wizard-title">Narrate the tour</h2>
+          <p class="wizard-desc" style="margin-bottom:0">Generate AI voice from each scene’s script, record in the browser, or upload pre-recorded audio. Each clip uses its own track for precise lip-sync. 2–30 seconds per scene.</p>
         </div>
-        <span class="badge ${ready === list.length && list.length ? 'completed' : 'draft'}">${ready}/${list.length} narrated</span>
+        <div class="page-actions">
+          <span class="badge ${ready === list.length && list.length ? 'completed' : 'draft'}">${ready}/${list.length} narrated</span>
+          <button class="btn btn-accent" data-tts-all ${ttsReady && list.length ? '' : 'disabled'}>${icon('sparkles')} Generate AI voice</button>
+        </div>
       </div>
 
       ${
         presenterMode
           ? `<div class="callout info mt-3">${icon('mic')} In lip-sync mode every presenter scene needs audio. Scenes marked <strong>B-roll</strong> can stay silent. If you upload a long take, it is trimmed to 30 seconds.</div>`
           : `<div class="callout mt-3">${icon('info')} B-roll mode is on, so audio is optional. Turn on presenter lip-sync in the Presenter step to use narration for lip movement.</div>`
+      }
+
+      ${
+        ttsReady
+          ? `<div class="callout ${ttsLive ? 'info' : 'mock'} mt-2">${icon('sparkles')} ${
+              ttsLive
+                ? `Narration can be synthesized with <strong>ElevenLabs</strong> using ${esc(voiceName)}. Review each script first — every AI clip is billed.`
+                : 'No ElevenLabs key is configured, so AI voice creates silent placeholder tracks. Add a key in the admin console for a real voiceover.'
+            }</div>`
+          : `<div class="callout warn mt-2">${icon('alert')} ElevenLabs is not configured and mock mode is off, so AI voice is unavailable. Add a key in the admin console, or record/upload narration.</div>`
       }
 
       ${
@@ -792,7 +894,47 @@ export default async function render(root, params) {
   function voiceRow(scene, index) {
     const audio = project.audio[scene.id];
     const active = state.recScene === scene.id && state.recorder;
+    const synthing = state.tts.has(scene.id);
     const presenter = sceneIsPresenter(scene);
+    const canTts = config?.features?.tts !== false && Boolean(String(scene.narration || '').trim());
+    const sourceLabel =
+      audio?.source === 'recording'
+        ? 'Recorded in browser'
+        : audio?.source === 'ai'
+          ? `AI voice · ${audio.name}`
+          : audio?.source === 'ai-mock'
+            ? 'AI voice placeholder (silent)'
+            : `Uploaded: ${audio?.name || ''}`;
+
+    let side;
+    if (synthing) {
+      side = `<div class="audio-box">
+          <div class="between"><span class="flex small" style="gap:6px"><span class="spinner"></span> Synthesizing voice…</span></div>
+          <div class="level mt-2"><div class="level-fill" style="width:65%;opacity:.4"></div></div>
+        </div>
+        <button class="btn btn-block" disabled>${icon('sparkles')} Please wait</button>`;
+    } else if (active) {
+      side = `<div class="audio-box">
+          <div class="between"><span class="flex small" style="gap:6px"><span class="rec-dot"></span> Recording</span><span class="timer" data-rec-timer="${scene.id}">0.0s</span></div>
+          <div class="level mt-2"><div class="level-fill" data-level="${scene.id}" style="width:0%"></div></div>
+        </div>
+        <button class="btn btn-danger btn-block" data-stop-rec>${icon('stop')} Stop &amp; use take</button>`;
+    } else if (audio?.url) {
+      side = `<div class="audio-box"><audio controls preload="metadata" src="${esc(audio.url)}"></audio></div>
+        <button class="btn btn-sm btn-block" data-tts="${scene.id}" ${canTts ? '' : 'disabled'}>${icon('sparkles')} AI voice from script</button>
+        <div class="flex" style="gap:6px">
+          <button class="btn btn-sm grow" data-record="${scene.id}">${icon('mic')} Re-record</button>
+          <button class="btn btn-sm" data-upload-audio="${scene.id}">${icon('upload')} Replace</button>
+          <button class="btn btn-sm btn-icon btn-danger" data-remove-audio="${scene.id}" title="Remove audio">${icon('trash')}</button>
+        </div>
+        <span class="tiny faint">${esc(sourceLabel)}</span>`;
+    } else {
+      side = `<button class="btn btn-accent btn-block" data-record="${scene.id}">${icon('mic')} Record narration</button>
+        <button class="btn btn-block" data-upload-audio="${scene.id}">${icon('upload')} Upload audio file</button>
+        <button class="btn btn-block" data-tts="${scene.id}" ${canTts ? '' : 'disabled'}>${icon('sparkles')} Generate AI voice</button>
+        <span class="tiny faint">WAV, MP3, M4A or WebM · or AI voice from the script</span>`;
+    }
+
     return `<div class="voice-row" data-voice-row="${scene.id}">
       <div class="voice-script">
         <div class="flex" style="gap:7px">
@@ -809,27 +951,7 @@ export default async function render(root, params) {
         </div>
         <p class="mt-1" style="color:var(--ink-2);font-size:12.5px;line-height:1.5">${esc(scene.narration || 'No narration text for this scene yet.')}</p>
       </div>
-      <div class="voice-side">
-        ${
-          active
-            ? `<div class="audio-box">
-                <div class="between"><span class="flex small" style="gap:6px"><span class="rec-dot"></span> Recording</span><span class="timer" data-rec-timer="${scene.id}">0.0s</span></div>
-                <div class="level mt-2"><div class="level-fill" data-level="${scene.id}" style="width:0%"></div></div>
-              </div>
-              <button class="btn btn-danger btn-block" data-stop-rec>${icon('stop')} Stop &amp; use take</button>`
-            : audio?.url
-              ? `<div class="audio-box"><audio controls preload="metadata" src="${esc(audio.url)}"></audio></div>
-                <div class="flex" style="gap:6px">
-                  <button class="btn btn-sm grow" data-record="${scene.id}">${icon('mic')} Re-record</button>
-                  <button class="btn btn-sm" data-upload-audio="${scene.id}">${icon('upload')} Replace</button>
-                  <button class="btn btn-sm btn-icon btn-danger" data-remove-audio="${scene.id}" title="Remove audio">${icon('trash')}</button>
-                </div>
-                <span class="tiny faint">${esc(audio.source === 'recording' ? 'Recorded in browser' : `Uploaded: ${audio.name}`)}</span>`
-              : `<button class="btn btn-accent btn-block" data-record="${scene.id}">${icon('mic')} Record narration</button>
-                <button class="btn btn-block" data-upload-audio="${scene.id}">${icon('upload')} Upload audio file</button>
-                <span class="tiny faint">WAV, MP3, M4A or WebM · trimmed to 30s</span>`
-        }
-      </div>
+      <div class="voice-side">${side}</div>
     </div>`;
   }
 
@@ -1238,6 +1360,10 @@ export default async function render(root, params) {
     if (recBtn) return startRecording(recBtn.dataset.record);
     if (e.target.closest('[data-stop-rec]')) return stopRecording();
 
+    const ttsBtn = e.target.closest('[data-tts]');
+    if (ttsBtn) return synthesizeScene(ttsBtn.dataset.tts);
+    if (e.target.closest('[data-tts-all]')) return synthesizeAll();
+
     const uploadAudio = e.target.closest('[data-upload-audio]');
     if (uploadAudio) {
       const input = root.querySelector('[data-audio-input]');
@@ -1263,7 +1389,7 @@ export default async function render(root, params) {
       if (presenter) {
         const missing = scenes().filter((s) => sceneIsPresenter(s) && !project.audio[s.id]?.url);
         if (missing.length) {
-          toast(`${missing.length} lip-sync scene${missing.length === 1 ? '' : 's'} still need narration audio. Generate the rest, or record them first.`, 'info', 8000);
+          toast(`${missing.length} lip-sync scene${missing.length === 1 ? '' : 's'} still need narration audio. Generate AI voice or record them first.`, 'info', 8000);
         }
         if (!currentAgent()?.image) {
           toast('The selected presenter has no portrait, so lip-sync scenes will fall back to property photos. Add a portrait for precise lip-sync.', 'info', 8000);

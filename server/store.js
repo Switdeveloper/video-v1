@@ -108,6 +108,9 @@ function loadSecrets() {
   if (!secretsCache.openrouter && process.env.OPENROUTER_API_KEY) {
     secretsCache.openrouter = { apiKey: process.env.OPENROUTER_API_KEY };
   }
+  if (!secretsCache.elevenlabs && process.env.ELEVENLABS_API_KEY) {
+    secretsCache.elevenlabs = { apiKey: process.env.ELEVENLABS_API_KEY };
+  }
   return secretsCache;
 }
 
@@ -158,6 +161,15 @@ const DEFAULT_MODELS = {
     bitrateMode: 'high',
     duration: 5,
     aspectRatio: '16:9',
+  },
+  voice: {
+    provider: 'elevenlabs',
+    model: 'eleven_multilingual_v2',
+    voiceId: '21m00Tcm4TlvDq8ikWAM', // ElevenLabs "Rachel"
+    stability: 0.5,
+    similarityBoost: 0.75,
+    style: 0,
+    speakerBoost: true,
   },
 };
 

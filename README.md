@@ -10,8 +10,8 @@ VITOUR turns a property listing and a presenter profile into a narrated, lip-syn
 
 | Requirement | How VITOUR handles it |
 | --- | --- |
-| Voice input | Record narration in the browser (PCM → WAV) or upload WAV/MP3/M4A/WebM. Audio is normalised to 24 kHz mono WAV and trimmed to 30 s. |
-| Model management | Admin console switches the OpenRouter script model and the Seedance video endpoints/render defaults. Provider keys are encrypted at rest in `data/vault.json` (AES-256-GCM) and never leave the server. |
+| Voice input | Generate narration from the script with **ElevenLabs**, record it in the browser (PCM → WAV), or upload WAV/MP3/M4A/WebM. Audio is normalised to 24 kHz mono WAV and trimmed to 30 s. |
+| Model management | Admin console switches the OpenRouter script model, the ElevenLabs voice/model, and the Seedance video endpoints/render defaults. Provider keys are encrypted at rest in `data/vault.json` (AES-256-GCM) and never leave the server. |
 | HD lip-synced video | Higgsfield **Seedance 2.5 reference-to-video** receives the presenter portrait + narration audio. Scenes can be toggled between lip-sync and property b-roll. |
 | Automatic stitching | Completed clips are concatenated server-side with ffmpeg (stream-copy first, 720p re-encode fallback). |
 | History + pause/resume | Tours are saved in IndexedDB. Generation runs as a resumable queue — pause closes the polling loop, running provider jobs continue, and resume picks them up. |
@@ -42,8 +42,8 @@ Open <http://127.0.0.1:8787>. The app boots in **mock mode** when no Higgsfield 
 
 1. Sign in at `/#/admin` with `ADMIN_PASSWORD`.
 2. Paste your Higgsfield **key ID** and **key secret** (from the Higgsfield console).
-3. Optionally add an **OpenRouter** key for AI-written scripts.
-4. Test both connections, save, and reload.
+3. Add an **ElevenLabs** key for AI narration, choose a default voice, and optionally add an **OpenRouter** key for AI-written scripts.
+4. Test each connection, save, and reload.
 
 Keys can also be supplied through `.env` on first run; the admin console is the preferred way to rotate them.
 
@@ -77,11 +77,13 @@ Browsers only allow microphone capture on `localhost` or HTTPS. Over plain `http
 | `ADMIN_PASSWORD` | Admin console password. **Change the default.** |
 | `APP_SECRET` | 32+ random characters used to derive the vault encryption key. If omitted, one is generated into `data/.appsecret`. |
 | `HF_API_KEY_ID` / `HF_API_KEY_SECRET` | Optional first-run Higgsfield credentials. |
+| `ELEVENLABS_API_KEY` | Optional first-run ElevenLabs key for AI narration. |
 | `OPENROUTER_API_KEY` | Optional first-run script key. |
 | `MOCK_MODE` | `true` forces simulated generation even with provider keys. |
 | `DATA_DIR` | Storage root for uploads, stitched files, jobs, media metadata and the vault (default `./data`). |
 | `OPENROUTER_BASE` | Override the OpenRouter API base (default `https://openrouter.ai/api/v1`). |
 | `HIGGSFIELD_BASE` | Override the Higgsfield API base (default `https://api.higgsfield.ai`). |
+| `ELEVENLABS_BASE` | Override the ElevenLabs API base (default `https://api.elevenlabs.io`). |
 
 `data/` contains private uploads and encrypted credentials and is git-ignored.
 
@@ -92,7 +94,7 @@ Browsers only allow microphone capture on `localhost` or HTTPS. Over plain `http
 1. **Property** — pick or create a listing. Detailed description and specs are required; photos become reference images.
 2. **Presenter** — pick a presenter profile or render b-roll only. Lip-sync needs a clear front-facing portrait.
 3. **Script** — generate room-by-room narration, then edit every scene. Each scene carries narration, visual direction, camera move and duration. Per-scene lip-sync/b-roll toggle.
-4. **Voice** — record or upload one audio take per scene. Recordings auto-stop at 30 s; uploads are trimmed.
+4. **Voice** — generate AI narration with ElevenLabs, record in the browser, or upload one take per scene. Recordings auto-stop at 30 s; uploads are trimmed. A presenter can override the default ElevenLabs voice, and bulk generation only fills scenes that are still missing audio.
 5. **Generate** — run the queue with pause/resume and per-scene retry/cancel. Mock jobs finish without a video file.
 6. **Export** — stitch clips into one MP4, download individual clips, export the script or the full project JSON.
 
@@ -122,6 +124,7 @@ Local uploads are first pushed to Higgsfield's presigned storage (`/files/genera
 
 Notes:
 
+- The narration track can come from ElevenLabs (`POST /api/tts`), a browser recording, or an uploaded file. ElevenLabs returns mono 24 kHz PCM, which the server wraps as a WAV before generation.
 - Accepted source types include JPEG/PNG/WebP for images and WAV for audio. The browser converts recordings/uploads to WAV before uploading.
 - Seedance accepts short audio references; VITOUR enforces **2–30 seconds** per clip and a **4–30 second** duration window.
 - Lip-sync quality depends heavily on a sharp, front-facing portrait with an unobstructed mouth and a clean narration track.
@@ -136,6 +139,7 @@ server/
   index.js       Express app, auth, media, jobs, routes, static SPA
   store.js       encrypted vault, model registry, jobs, media metadata
   higgsfield.js  Seedance submit/status/cancel/upload adapter
+  elevenlabs.js  text-to-speech adapter (PCM → WAV)
   openrouter.js  chat-completions proxy
   script.js      prompt construction, JSON normalisation, mock scripts
   stitch.js      ffmpeg concat + re-encode fallback
@@ -158,14 +162,17 @@ data/            runtime storage (git-ignored)
 | `GET` | `/api/config` | Public render defaults and feature flags. |
 | `POST` | `/api/media` | Multipart media upload (60 MB limit). |
 | `POST` | `/api/script` | Generate a script (falls back to a local script). |
+| `POST` | `/api/tts` | Synthesize narration with ElevenLabs (mock silence when unconfigured). |
+| `GET` | `/api/voices` | ElevenLabs voice catalogue (empty when unconfigured). |
 | `POST` | `/api/video` | Submit a generation job. |
 | `GET` | `/api/jobs/:id` | Poll a job (also advances provider status). |
 | `POST` | `/api/jobs/:id/cancel` | Cancel a provider job. |
 | `POST` | `/api/stitch` | Concatenate clip URLs with ffmpeg. |
 | `POST` | `/api/admin/login` · `logout` · `GET session` | Admin session (HttpOnly, SameSite=Strict, 12 h). |
 | `GET`/`PUT` | `/api/admin/settings` | Masked key status, model registry, key updates. |
-| `POST` | `/api/admin/test/higgsfield` · `/test/openrouter` | Credential checks. |
+| `POST` | `/api/admin/test/higgsfield` · `/test/openrouter` · `/test/elevenlabs` | Credential checks. |
 | `GET` | `/api/admin/openrouter/models` | Model catalogue for the admin datalist. |
+| `GET` | `/api/admin/elevenlabs/voices` | Voice catalogue for the admin picker. |
 | `GET` | `/api/admin/jobs` | Recent jobs. |
 
 Admin credentials are never included in any response — only masked suffixes and booleans.
@@ -188,6 +195,8 @@ Admin credentials are never included in any response — only masked suffixes an
 **Microphone doesn’t work** — browsers only expose `getUserMedia` on `localhost` or HTTPS. Use `http://127.0.0.1:8787` rather than a LAN IP, or serve over HTTPS.
 
 **Scripts are generic** — mock mode is active. Add an OpenRouter key in the admin console and test it.
+
+**AI voice creates silence or is disabled** — without an ElevenLabs key the studio writes silent placeholder WAVs in mock mode. Once live video is configured, add an ElevenLabs key in the admin console (or set `ELEVENLABS_API_KEY`) so the AI voice buttons are enabled. Check that the presenter’s optional voice ID belongs to the same ElevenLabs account.
 
 **“ffmpeg is not installed” (HTTP 501)** — install ffmpeg and restart the server:
 
@@ -224,4 +233,4 @@ There is no bundler. The front end is native ES modules served from `public/`.
 - IndexedDB is per-browser and can be cleared by the user; export backups for anything important.
 - Stitched videos and uploaded media live under `data/` on the server and are not automatically garbage-collected.
 - Mock mode intentionally produces jobs without video files, so stitching is unavailable until real generation is configured.
-- Provider pricing, content moderation and model availability are controlled by Higgsfield/OpenRouter.
+- Provider pricing, content moderation and model availability are controlled by Higgsfield, ElevenLabs and OpenRouter. AI narration is billed per character by ElevenLabs; bulk generation only fills scenes that lack audio.

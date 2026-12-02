@@ -1,6 +1,7 @@
 /* Reusable create/edit dialogs for properties and presenter profiles. */
 
 import {
+  api,
   openModal,
   dbPut,
   uid,
@@ -166,7 +167,14 @@ export function propertyModal(existing = null) {
   });
 }
 
-export function agentModal(existing = null) {
+export async function agentModal(existing = null) {
+  let voices = [];
+  try {
+    voices = (await api.voices())?.voices || [];
+  } catch {
+    voices = [];
+  }
+
   return new Promise((resolve) => {
     const value = existing
       ? { ...existing }
@@ -176,6 +184,7 @@ export function agentModal(existing = null) {
           role: 'Listing agent',
           bio: '',
           voiceStyle: '',
+          voiceId: '',
           image: '',
           createdAt: new Date().toISOString(),
         };
@@ -214,6 +223,14 @@ export function agentModal(existing = null) {
           placeholder: 'Warm, unhurried, confident; uses rhetorical questions.',
           full: true,
         })}
+        <label class="field full">
+          <span class="label">ElevenLabs voice (optional)</span>
+          <input class="input mono" data-field="voiceId" list="presenter-voice-options" value="${esc(value.voiceId || '')}" placeholder="Voice ID — leave blank for the studio default" />
+          <datalist id="presenter-voice-options">
+            ${voices.map((voice) => `<option value="${esc(voice.id)}">${esc(voice.name)}</option>`).join('')}
+          </datalist>
+          <span class="hint">${voices.length ? `${voices.length} ElevenLabs voices available — start typing to pick one.` : 'Add an ElevenLabs key in the admin console to list voices, or paste a voice ID.'}</span>
+        </label>
       </div>`;
 
     openModal({
@@ -265,6 +282,7 @@ export function agentModal(existing = null) {
             role: readField(root, 'role'),
             bio,
             voiceStyle: readField(root, 'voiceStyle'),
+            voiceId: readField(root, 'voiceId'),
             updatedAt: new Date().toISOString(),
           });
           await dbPut('agents', value);
