@@ -1,0 +1,335 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const ROOT = path.join(__dirname, '..');
+const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(ROOT, 'data');
+const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
+const STITCH_DIR = path.join(DATA_DIR, 'stitch');
+
+for (const dir of [DATA_DIR, UPLOAD_DIR, STITCH_DIR]) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+function atomicWrite(file, text, mode) {
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, text, mode ? { mode } : undefined);
+  fs.renameSync(tmp, file);
+}
+
+function readJson(file, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+function id() {
+  return crypto.randomUUID();
+}
+
+function now() {
+  return new Date().toISOString();
+}
+
+// ── Vault: AES-256-GCM encryption for provider credentials ─────────────
+function appSecret() {
+  if (process.env.APP_SECRET) return process.env.APP_SECRET;
+  const file = path.join(DATA_DIR, '.appsecret');
+  if (fs.existsSync(file)) return fs.readFileSync(file, 'utf8').trim();
+  const secret = crypto.randomBytes(32).toString('hex');
+  atomicWrite(file, secret, 0o600);
+  console.warn('[vault] APP_SECRET not set — generated data/.appsecret. Keep that file private.');
+  return secret;
+}
+
+let vaultKeyCache = null;
+function vaultKey() {
+  if (!vaultKeyCache) {
+    vaultKeyCache = crypto.scryptSync(appSecret(), 'vitour-vault-v1', 32);
+  }
+  return vaultKeyCache;
+}
+
+const VAULT_FILE = path.join(DATA_DIR, 'vault.json');
+
+function encryptJson(obj) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', vaultKey(), iv);
+  const data = Buffer.concat([cipher.update(JSON.stringify(obj), 'utf8'), cipher.final()]);
+  return {
+    v: 1,
+    iv: iv.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64'),
+    data: data.toString('base64'),
+  };
+}
+
+function decryptJson(doc) {
+  const decipher = crypto.createDecipheriv(
+    'aes-256-gcm',
+    vaultKey(),
+    Buffer.from(doc.iv, 'base64')
+  );
+  decipher.setAuthTag(Buffer.from(doc.tag, 'base64'));
+  const out = Buffer.concat([
+    decipher.update(Buffer.from(doc.data, 'base64')),
+    decipher.final(),
+  ]);
+  return JSON.parse(out.toString('utf8'));
+}
+
+let secretsCache = null;
+
+function loadSecrets() {
+  if (secretsCache) return secretsCache;
+  const doc = readJson(VAULT_FILE, null);
+  if (doc && doc.v === 1) {
+    try {
+      secretsCache = decryptJson(doc);
+    } catch (err) {
+      console.error('[vault] unable to decrypt vault.json (APP_SECRET changed?) — starting empty:', err.message);
+      secretsCache = {};
+    }
+  } else {
+    secretsCache = {};
+  }
+
+  // First-run seeding from environment variables.
+  if (!secretsCache.higgsfield && (process.env.HF_API_KEY_ID || process.env.HF_API_KEY_SECRET)) {
+    secretsCache.higgsfield = {
+      keyId: process.env.HF_API_KEY_ID || '',
+      keySecret: process.env.HF_API_KEY_SECRET || '',
+    };
+  }
+  if (!secretsCache.openrouter && process.env.OPENROUTER_API_KEY) {
+    secretsCache.openrouter = { apiKey: process.env.OPENROUTER_API_KEY };
+  }
+  return secretsCache;
+}
+
+function saveSecrets(next) {
+  secretsCache = next;
+  atomicWrite(VAULT_FILE, JSON.stringify(encryptJson(next), null, 2), 0o600);
+}
+
+function updateSecrets(patch) {
+  const cur = JSON.parse(JSON.stringify(loadSecrets()));
+  for (const [provider, values] of Object.entries(patch || {})) {
+    if (values === null || values === undefined) {
+      delete cur[provider];
+      continue;
+    }
+    cur[provider] = { ...(cur[provider] || {}) };
+    for (const [key, value] of Object.entries(values)) {
+      if (value === null || value === '') delete cur[provider][key];
+      else cur[provider][key] = value;
+    }
+    if (!Object.keys(cur[provider]).length) delete cur[provider];
+  }
+  saveSecrets(cur);
+  return cur;
+}
+
+function maskSecret(value, visible = 4) {
+  if (!value) return '';
+  const str = String(value);
+  return str.length <= visible ? '••••' : `••••${str.slice(-visible)}`;
+}
+
+// ── Model registry (not secret, admin editable) ────────────────────────
+const DEFAULT_MODELS = {
+  script: {
+    provider: 'openrouter',
+    model: 'openai/gpt-4o-mini',
+    temperature: 0.7,
+    maxTokens: 4096,
+  },
+  video: {
+    provider: 'higgsfield',
+    // Seedance 2.5 is the lip-sync capable workflow (audio reference).
+    referenceEndpoint: 'bytedance/seedance-2.5/reference-to-video',
+    imageEndpoint: 'bytedance/seedance-2.5/image-to-video',
+    textEndpoint: 'bytedance/seedance-2.5/text-to-video',
+    resolution: '720p',
+    bitrateMode: 'high',
+    duration: 5,
+    aspectRatio: '16:9',
+  },
+};
+
+function deepMerge(base, patch) {
+  if (Array.isArray(patch)) return patch.slice();
+  if (patch && typeof patch === 'object') {
+    const out = { ...(base && typeof base === 'object' ? base : {}) };
+    for (const [key, value] of Object.entries(patch)) {
+      out[key] = deepMerge(out[key], value);
+    }
+    return out;
+  }
+  return patch === undefined ? base : patch;
+}
+
+const MODELS_FILE = path.join(DATA_DIR, 'models.json');
+let modelsCache = null;
+
+function getModels() {
+  if (!modelsCache) {
+    modelsCache = deepMerge(DEFAULT_MODELS, readJson(MODELS_FILE, {}));
+  }
+  return modelsCache;
+}
+
+function saveModels(patch) {
+  modelsCache = deepMerge(getModels(), patch || {});
+  atomicWrite(MODELS_FILE, JSON.stringify(modelsCache, null, 2));
+  return modelsCache;
+}
+
+// ── Jobs ───────────────────────────────────────────────────────────────
+const JOBS_FILE = path.join(DATA_DIR, 'jobs.json');
+const TERMINAL = new Set(['completed', 'failed', 'canceled', 'nsfw']);
+let jobs = readJson(JOBS_FILE, {});
+let jobSaveTimer = null;
+
+function persistJobsNow() {
+  if (jobSaveTimer) {
+    clearTimeout(jobSaveTimer);
+    jobSaveTimer = null;
+  }
+  atomicWrite(JOBS_FILE, JSON.stringify(jobs, null, 2));
+}
+
+function persistJobsSoon() {
+  if (jobSaveTimer) return;
+  jobSaveTimer = setTimeout(() => {
+    jobSaveTimer = null;
+    try {
+      atomicWrite(JOBS_FILE, JSON.stringify(jobs, null, 2));
+    } catch (err) {
+      console.error('[jobs] persist failed:', err.message);
+    }
+  }, 250);
+  jobSaveTimer.unref?.();
+}
+
+function createJob(job) {
+  const record = {
+    id: job.id || id(),
+    status: 'queued',
+    createdAt: now(),
+    updatedAt: now(),
+    ...job,
+  };
+  jobs[record.id] = record;
+  persistJobsSoon();
+  return record;
+}
+
+function updateJob(jobId, patch) {
+  const job = jobs[jobId];
+  if (!job) return null;
+  Object.assign(job, patch, { updatedAt: now() });
+  persistJobsSoon();
+  return job;
+}
+
+function getJob(jobId) {
+  return jobs[jobId] || null;
+}
+
+function listJobs(limit = 100) {
+  return Object.values(jobs)
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+    .slice(0, limit);
+}
+
+function isTerminal(status) {
+  return TERMINAL.has(status);
+}
+
+function pruneJobs(maxAgeDays = 14) {
+  const cutoff = Date.now() - maxAgeDays * 864e5;
+  let changed = false;
+  for (const [jobId, job] of Object.entries(jobs)) {
+    if (isTerminal(job.status) && new Date(job.updatedAt).getTime() < cutoff) {
+      delete jobs[jobId];
+      changed = true;
+    }
+  }
+  if (changed) persistJobsNow();
+}
+
+// ── Media metadata ─────────────────────────────────────────────────────
+const MEDIA_FILE = path.join(DATA_DIR, 'media.json');
+let media = readJson(MEDIA_FILE, {});
+
+function persistMediaSoon() {
+  setTimeout(() => {
+    try {
+      atomicWrite(MEDIA_FILE, JSON.stringify(media, null, 2));
+    } catch (err) {
+      console.error('[media] persist failed:', err.message);
+    }
+  }, 100).unref?.();
+}
+
+function addMedia(record) {
+  media[record.id] = record;
+  persistMediaSoon();
+  return record;
+}
+
+function getMedia(mediaId) {
+  return media[mediaId] || null;
+}
+
+function updateMedia(mediaId, patch) {
+  const record = media[mediaId];
+  if (!record) return null;
+  Object.assign(record, patch);
+  persistMediaSoon();
+  return record;
+}
+
+function findMediaByPath(urlPath) {
+  return Object.values(media).find((m) => m.url === urlPath || `/media/${m.filename}` === urlPath) || null;
+}
+
+function listMedia() {
+  return Object.values(media);
+}
+
+module.exports = {
+  ROOT,
+  DATA_DIR,
+  UPLOAD_DIR,
+  STITCH_DIR,
+  id,
+  now,
+  atomicWrite,
+  readJson,
+  loadSecrets,
+  updateSecrets,
+  saveSecrets,
+  maskSecret,
+  getModels,
+  saveModels,
+  DEFAULT_MODELS,
+  createJob,
+  updateJob,
+  getJob,
+  listJobs,
+  persistJobsNow,
+  isTerminal,
+  pruneJobs,
+  addMedia,
+  getMedia,
+  updateMedia,
+  findMediaByPath,
+  listMedia,
+  TERMINAL,
+};

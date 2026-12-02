@@ -1,0 +1,734 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+// Minimal .env loader (no extra dependency). Existing env vars win.
+(function loadEnv() {
+  const file = path.join(__dirname, '..', '.env');
+  if (!fs.existsSync(file)) return;
+  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq < 1) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let value = trimmed.slice(eq + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    if (process.env[key] === undefined) process.env[key] = value;
+  }
+})();
+
+const express = require('express');
+const multer = require('multer');
+const store = require('./store');
+const higgsfield = require('./higgsfield');
+const openrouter = require('./openrouter');
+const scriptEngine = require('./script');
+const stitcher = require('./stitch');
+
+const PORT = Number(process.env.PORT) || 8787;
+const HOST = process.env.HOST || '127.0.0.1';
+const MOCK_MODE = String(process.env.MOCK_MODE || '').toLowerCase() === 'true';
+const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin';
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const COOKIE_NAME = 'vitour_admin';
+
+if (!process.env.ADMIN_PASSWORD) {
+  console.warn('[auth] ADMIN_PASSWORD is not set — the admin panel uses the default password "admin". Set it in .env.');
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────
+const wrap = (handler) => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
+
+function httpError(status, message, code = null) {
+  const err = new Error(message);
+  err.status = status;
+  if (code) err.code = code;
+  return err;
+}
+
+function safeEqual(a, b) {
+  const left = Buffer.from(String(a));
+  const right = Buffer.from(String(b));
+  if (left.length !== right.length) {
+    // Still burn a comparison to reduce trivial length oracle.
+    crypto.timingSafeEqual(left, left);
+    return false;
+  }
+  return crypto.timingSafeEqual(left, right);
+}
+
+function parseCookies(header) {
+  const out = {};
+  for (const part of String(header || '').split(';')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    out[part.slice(0, eq).trim()] = decodeURIComponent(part.slice(eq + 1).trim());
+  }
+  return out;
+}
+
+const sessions = new Map();
+
+function currentSession(req) {
+  const token = parseCookies(req.headers.cookie)[COOKIE_NAME];
+  if (!token) return null;
+  const expires = sessions.get(token);
+  if (!expires || expires < Date.now()) {
+    sessions.delete(token);
+    return null;
+  }
+  return token;
+}
+
+function requireAdmin(req, res, next) {
+  if (!currentSession(req)) {
+    return res.status(401).json({ error: { message: 'Admin login required', code: 'ADMIN_REQUIRED' } });
+  }
+  next();
+}
+
+function settingsPayload() {
+  const secrets = store.loadSecrets();
+  const hf = secrets.higgsfield || {};
+  const or = secrets.openrouter || {};
+  const models = store.getModels();
+  return {
+    higgsfield: {
+      configured: Boolean(hf.keyId && hf.keySecret),
+      keyIdMasked: store.maskSecret(hf.keyId),
+      hasSecret: Boolean(hf.keySecret),
+    },
+    openrouter: {
+      configured: Boolean(or.apiKey),
+      keyMasked: store.maskSecret(or.apiKey),
+    },
+    models,
+    mockMode: MOCK_MODE || !higgsfield.isConfigured(),
+    mockForced: MOCK_MODE,
+  };
+}
+
+function publicJob(job) {
+  if (!job) return null;
+  return {
+    id: job.id,
+    provider: job.provider || 'higgsfield',
+    mode: job.mode || 'image',
+    status: job.status,
+    mock: Boolean(job.mock),
+    endpoint: job.endpoint || null,
+    videoUrl: job.videoUrl || null,
+    posterUrl: job.posterUrl || null,
+    error: job.error || null,
+    progress: job.progress ?? null,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+  };
+}
+
+function extractError(result) {
+  if (!result) return 'Generation failed';
+  return (
+    result.error?.message ||
+    result.error ||
+    result.message ||
+    result.detail ||
+    `Generation ended with status "${result.status || 'unknown'}"`
+  );
+}
+
+function mapProviderStatus(result) {
+  const status = String(result?.status || '').toLowerCase();
+  if (status === 'completed' || status === 'succeeded' || status === 'success') {
+    const videoUrl =
+      result?.video?.url ||
+      result?.video_url ||
+      result?.output?.video?.url ||
+      (Array.isArray(result?.output) ? result.output.find((o) => o?.url)?.url : null) ||
+      (Array.isArray(result?.videos) ? result.videos[0]?.url : null) ||
+      null;
+    return { status: 'completed', videoUrl, providerStatus: status };
+  }
+  if (status === 'failed' || status === 'error') {
+    return { status: 'failed', error: extractError(result), providerStatus: status };
+  }
+  if (status === 'nsfw') {
+    return { status: 'nsfw', error: 'The provider rejected this output as NSFW.', providerStatus: status };
+  }
+  if (status === 'canceled' || status === 'cancelled') {
+    return { status: 'canceled', providerStatus: status };
+  }
+  return { status: 'in_progress', progress: result?.progress ?? null, providerStatus: status || 'processing' };
+}
+
+// ── Media ──────────────────────────────────────────────────────────────
+const MIME_EXT = {
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'audio/wav': '.wav',
+  'audio/x-wav': '.wav',
+  'audio/mpeg': '.mp3',
+  'audio/mp3': '.mp3',
+  'audio/mp4': '.m4a',
+  'audio/x-m4a': '.m4a',
+  'audio/webm': '.webm',
+  'audio/ogg': '.ogg',
+  'video/mp4': '.mp4',
+  'video/webm': '.webm',
+  'video/quicktime': '.mov',
+};
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 60 * 1024 * 1024 },
+  fileFilter(req, file, cb) {
+    if (!MIME_EXT[String(file.mimetype || '').toLowerCase()]) {
+      return cb(httpError(415, `Unsupported media type: ${file.mimetype || 'unknown'}`));
+    }
+    cb(null, true);
+  },
+});
+
+async function resolvePublicMedia(ref, label) {
+  if (!ref || typeof ref !== 'string') throw httpError(400, `${label} is required`);
+  if (/^https:\/\//i.test(ref)) return ref;
+  if (/^http:\/\//i.test(ref)) throw httpError(400, `${label} must use https`);
+  if (ref.startsWith('data:')) throw httpError(400, `Upload ${label} with /api/media before generating`);
+
+  const record = store.getMedia(ref) || store.findMediaByPath(ref);
+  if (!record) throw httpError(404, `Unknown ${label} reference`);
+  if (record.publicUrl) return record.publicUrl;
+
+  if (!higgsfield.isConfigured()) {
+    throw httpError(400, 'Higgsfield API keys are not configured, so media cannot be uploaded for generation.', 'NO_PROVIDER');
+  }
+
+  const file = path.join(store.UPLOAD_DIR, record.filename);
+  if (!fs.existsSync(file)) throw httpError(404, `${label} file is missing`);
+  const publicUrl = await higgsfield.upload(fs.readFileSync(file), record.contentType);
+  store.updateMedia(record.id, { publicUrl, publicizedAt: store.now() });
+  return publicUrl;
+}
+
+function mediaUrl(ref) {
+  if (!ref) return null;
+  if (/^https:\/\//i.test(ref)) return ref;
+  const record = store.getMedia(ref) || store.findMediaByPath(ref);
+  return record?.url || null;
+}
+
+// ── Provider job polling ───────────────────────────────────────────────
+const activePolls = new Map();
+
+async function pollProviderJob(job) {
+  if (!job?.statusUrl || job.mock || store.isTerminal(job.status)) return job;
+  try {
+    const result = await higgsfield.status(job.statusUrl);
+    const patch = mapProviderStatus(result);
+    return store.updateJob(job.id, { ...patch, pollFailures: 0, lastPollError: null });
+  } catch (err) {
+    const failures = (job.pollFailures || 0) + 1;
+    if (failures >= 6) {
+      return store.updateJob(job.id, {
+        status: 'failed',
+        error: `Status polling failed: ${err.message}`,
+        pollFailures: failures,
+      });
+    }
+    return store.updateJob(job.id, { pollFailures: failures, lastPollError: err.message });
+  }
+}
+
+function ensurePolling(jobId) {
+  if (activePolls.has(jobId)) return;
+  const tick = async () => {
+    const job = store.getJob(jobId);
+    if (!job || job.mock || !job.statusUrl || store.isTerminal(job.status)) {
+      activePolls.delete(jobId);
+      return;
+    }
+    const updated = await pollProviderJob(job);
+    const latest = updated || store.getJob(jobId);
+    if (latest && !store.isTerminal(latest.status)) {
+      const timer = setTimeout(tick, 5000);
+      timer.unref?.();
+      activePolls.set(jobId, timer);
+    } else {
+      activePolls.delete(jobId);
+    }
+  };
+  const timer = setTimeout(tick, 1500);
+  timer.unref?.();
+  activePolls.set(jobId, timer);
+}
+
+// ── App ────────────────────────────────────────────────────────────────
+const app = express();
+app.disable('x-powered-by');
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), microphone=(self)');
+  res.setHeader(
+    'Content-Security-Policy',
+    [
+      "default-src 'self'",
+      "script-src 'self'",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: blob: https:",
+      "media-src 'self' blob: https:",
+      "connect-src 'self'",
+      "font-src 'self' data:",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "form-action 'self'",
+    ].join('; ')
+  );
+  next();
+});
+
+app.use(express.json({ limit: '2mb' }));
+
+app.use('/media', express.static(store.UPLOAD_DIR, { fallthrough: true, index: false, maxAge: '1h' }));
+app.use('/stitched', express.static(store.STITCH_DIR, { fallthrough: true, index: false, maxAge: '1h' }));
+app.use(express.static(PUBLIC_DIR, { index: 'index.html', maxAge: '5m' }));
+
+// ── Health & config ────────────────────────────────────────────────────
+app.get('/api/health', wrap(async (req, res) => {
+  res.json({
+    ok: true,
+    app: 'vitour',
+    version: require('../package.json').version,
+    node: process.version,
+    ffmpeg: await stitcher.ffmpegAvailable(),
+    higgsfield: higgsfield.isConfigured(),
+    openrouter: openrouter.isConfigured(),
+    mockMode: MOCK_MODE || !higgsfield.isConfigured(),
+  });
+}));
+
+app.get('/api/config', wrap(async (req, res) => {
+  const models = store.getModels();
+  res.json({
+    app: 'vitour',
+    provider: 'higgsfield',
+    mockMode: MOCK_MODE || !higgsfield.isConfigured(),
+    mockForced: MOCK_MODE,
+    models: {
+      script: { model: models.script.model, temperature: models.script.temperature },
+      video: {
+        referenceEndpoint: models.video.referenceEndpoint,
+        imageEndpoint: models.video.imageEndpoint,
+        textEndpoint: models.video.textEndpoint,
+        resolution: models.video.resolution,
+        bitrateMode: models.video.bitrateMode,
+        duration: models.video.duration,
+        aspectRatio: models.video.aspectRatio,
+      },
+    },
+    features: {
+      stitch: await stitcher.ffmpegAvailable(),
+      lipSync: true,
+      openrouter: openrouter.isConfigured(),
+    },
+  });
+}));
+
+// ── Admin auth ─────────────────────────────────────────────────────────
+const loginAttempts = new Map();
+
+app.post('/api/admin/login', (req, res) => {
+  const ip = req.ip || 'local';
+  const attempt = loginAttempts.get(ip) || { count: 0, resetAt: Date.now() + 900000 };
+  if (Date.now() > attempt.resetAt) {
+    attempt.count = 0;
+    attempt.resetAt = Date.now() + 900000;
+  }
+  if (attempt.count >= 10) {
+    return res.status(429).json({ error: { message: 'Too many attempts. Try again in 15 minutes.' } });
+  }
+  attempt.count += 1;
+  loginAttempts.set(ip, attempt);
+
+  const password = String(req.body?.password || '');
+  if (!safeEqual(password, ADMIN_PASSWORD)) {
+    return res.status(401).json({ error: { message: 'Incorrect password' } });
+  }
+
+  attempt.count = 0;
+  const token = crypto.randomBytes(32).toString('hex');
+  sessions.set(token, Date.now() + SESSION_TTL_MS);
+  res.setHeader(
+    'Set-Cookie',
+    `${COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`
+  );
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/logout', (req, res) => {
+  const token = currentSession(req);
+  if (token) sessions.delete(token);
+  res.setHeader('Set-Cookie', `${COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/session', (req, res) => {
+  res.json({ authenticated: Boolean(currentSession(req)) });
+});
+
+app.get('/api/admin/settings', requireAdmin, (req, res) => {
+  res.json(settingsPayload());
+});
+
+app.put('/api/admin/settings', requireAdmin, (req, res) => {
+  const body = req.body || {};
+  const patch = {};
+
+  if (body.higgsfield && typeof body.higgsfield === 'object') {
+    const keyId = typeof body.higgsfield.keyId === 'string' ? body.higgsfield.keyId.trim() : '';
+    const keySecret = typeof body.higgsfield.keySecret === 'string' ? body.higgsfield.keySecret.trim() : '';
+    if (keyId.length > 300 || keySecret.length > 500) throw httpError(400, 'Higgsfield credentials are too long');
+    if (keyId || keySecret) {
+      // A key ID and secret only work as a pair; refuse half-rotations.
+      if (!keyId || !keySecret) throw httpError(400, 'Provide both the Higgsfield key ID and key secret');
+      patch.higgsfield = { keyId, keySecret };
+    }
+  }
+
+  if (body.openrouter && typeof body.openrouter === 'object') {
+    const apiKey = typeof body.openrouter.apiKey === 'string' ? body.openrouter.apiKey.trim() : '';
+    if (apiKey.length > 500) throw httpError(400, 'OpenRouter key is too long');
+    if (apiKey) patch.openrouter = { apiKey };
+  }
+
+  if (Array.isArray(body.clear)) {
+    for (const provider of body.clear) {
+      if (provider === 'higgsfield' || provider === 'openrouter') patch[provider] = null;
+    }
+  }
+
+  if (body.models && typeof body.models === 'object') {
+    const m = body.models;
+    const next = {};
+    if (m.script) {
+      next.script = {};
+      if (typeof m.script.model === 'string' && m.script.model.trim()) next.script.model = m.script.model.trim().slice(0, 200);
+      if (m.script.temperature !== undefined) {
+        const t = Number(m.script.temperature);
+        if (!Number.isFinite(t) || t < 0 || t > 2) throw httpError(400, 'Script temperature must be between 0 and 2');
+        next.script.temperature = t;
+      }
+      if (m.script.maxTokens !== undefined) {
+        const mt = Number(m.script.maxTokens);
+        if (!Number.isInteger(mt) || mt < 256 || mt > 32000) throw httpError(400, 'maxTokens must be between 256 and 32000');
+        next.script.maxTokens = mt;
+      }
+    }
+    if (m.video) {
+      next.video = {};
+      for (const key of ['referenceEndpoint', 'imageEndpoint', 'textEndpoint']) {
+        if (typeof m.video[key] === 'string' && m.video[key].trim()) {
+          if (!/^[a-z0-9][a-z0-9._/-]*$/i.test(m.video[key].trim())) {
+            throw httpError(400, `Invalid ${key}`);
+          }
+          next.video[key] = m.video[key].trim().slice(0, 200);
+        }
+      }
+      if (m.video.resolution !== undefined) {
+        if (!['480p', '720p', '1080p'].includes(m.video.resolution)) throw httpError(400, 'Resolution must be 480p, 720p or 1080p');
+        next.video.resolution = m.video.resolution;
+      }
+      if (m.video.bitrateMode !== undefined) {
+        if (!['standard', 'high'].includes(m.video.bitrateMode)) throw httpError(400, 'bitrateMode must be standard or high');
+        next.video.bitrateMode = m.video.bitrateMode;
+      }
+      if (m.video.duration !== undefined) {
+        const d = Number(m.video.duration);
+        if (!Number.isFinite(d) || d < 4 || d > 30) throw httpError(400, 'Video duration must be between 4 and 30 seconds');
+        next.video.duration = d;
+      }
+      if (m.video.aspectRatio !== undefined) {
+        if (!['16:9', '4:3', '1:1', '3:4', '9:16', '21:9'].includes(m.video.aspectRatio)) {
+          throw httpError(400, 'Unsupported aspect ratio');
+        }
+        next.video.aspectRatio = m.video.aspectRatio;
+      }
+    }
+    store.saveModels(next);
+  }
+
+  if (Object.keys(patch).length) store.updateSecrets(patch);
+  res.json(settingsPayload());
+});
+
+app.post('/api/admin/test/higgsfield', requireAdmin, wrap(async (req, res) => {
+  res.json(await higgsfield.testCredentials());
+}));
+
+app.post('/api/admin/test/openrouter', requireAdmin, wrap(async (req, res) => {
+  res.json(await openrouter.testKey());
+}));
+
+app.get('/api/admin/openrouter/models', requireAdmin, wrap(async (req, res) => {
+  res.json({ models: await openrouter.listModels() });
+}));
+
+app.get('/api/admin/jobs', requireAdmin, (req, res) => {
+  res.json({ jobs: store.listJobs(100).map(publicJob) });
+});
+
+// ── Media upload ───────────────────────────────────────────────────────
+app.post('/api/media', upload.single('file'), (req, res) => {
+  if (!req.file) throw httpError(400, 'No file uploaded');
+  const contentType = String(req.file.mimetype || '').toLowerCase();
+  const ext = MIME_EXT[contentType];
+  if (!ext) throw httpError(415, `Unsupported media type: ${contentType}`);
+
+  const filename = `${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}${ext}`;
+  fs.writeFileSync(path.join(store.UPLOAD_DIR, filename), req.file.buffer);
+
+  const record = {
+    id: store.id(),
+    filename,
+    contentType,
+    size: req.file.size,
+    url: `/media/${filename}`,
+    publicUrl: '',
+    name: req.file.originalname || filename,
+    createdAt: store.now(),
+  };
+  store.addMedia(record);
+  res.status(201).json({ media: record });
+});
+
+// ── Script generation ──────────────────────────────────────────────────
+app.post('/api/script', wrap(async (req, res) => {
+  const { property, agent, options } = req.body || {};
+  if (!property || typeof property !== 'object') throw httpError(400, 'property is required');
+  const result = await scriptEngine.generateScript({ property, agent, options });
+  res.json(result);
+}));
+
+// ── Video generation ───────────────────────────────────────────────────
+app.post('/api/video', wrap(async (req, res) => {
+  const body = req.body || {};
+  const models = store.getModels().video;
+  const mode = body.mode === 'reference' ? 'reference' : 'image';
+  const image = body.image;
+  const audio = body.audio;
+  const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 4000) : '';
+  const duration = Math.min(30, Math.max(4, Number(body.duration) || Number(models.duration) || 5));
+  const resolution = ['480p', '720p', '1080p'].includes(body.resolution) ? body.resolution : models.resolution;
+  const aspectRatio = ['16:9', '4:3', '1:1', '3:4', '9:16', '21:9'].includes(body.aspectRatio) ? body.aspectRatio : models.aspectRatio;
+  const endpoint =
+    typeof body.endpoint === 'string' && body.endpoint.trim()
+      ? body.endpoint.trim()
+      : mode === 'reference'
+        ? models.referenceEndpoint
+        : models.imageEndpoint;
+
+  if (!image) throw httpError(400, 'image is required');
+  if (mode === 'reference' && !audio) throw httpError(400, 'audio is required for lip-sync (reference) mode');
+  if (!/^[a-z0-9][a-z0-9._/-]*$/i.test(endpoint)) throw httpError(400, 'Invalid model endpoint');
+
+  // The provider rejects empty prompts; meaningful fallbacks keep b-roll usable.
+  const finalPrompt =
+    prompt ||
+    (mode === 'reference'
+      ? 'The presenter speaks directly to camera with natural expression and precise lip-sync to the supplied narration audio.'
+      : 'Cinematic real-estate shot, smooth camera move, natural light, high-end listing footage.');
+
+  function assertLocalMedia(ref, label) {
+    if (!ref || /^https:\/\//i.test(ref)) return;
+    if (/^data:/i.test(ref)) throw httpError(400, `Upload ${label} with /api/media before generating`);
+    if (/^http:\/\//i.test(ref)) throw httpError(400, `${label} must use https`);
+    if (!store.getMedia(ref) && !store.findMediaByPath(ref)) throw httpError(404, `Unknown ${label} reference`);
+  }
+
+  const mock = MOCK_MODE || !higgsfield.isConfigured();
+  if (mock) {
+    // Validate references even without a provider so bad uploads fail fast.
+    assertLocalMedia(image, 'image');
+    if (audio) assertLocalMedia(audio, 'audio');
+    const job = store.createJob({
+      kind: 'video',
+      provider: 'higgsfield',
+      mock: true,
+      mode,
+      endpoint,
+      status: 'queued',
+      readyAt: Date.now() + 6000,
+      posterUrl: mediaUrl(image),
+      input: { prompt: finalPrompt, duration, resolution, aspectRatio },
+      videoUrl: null,
+    });
+    return res.status(202).json({ job: publicJob(job), mock: true });
+  }
+
+  const imageUrl = await resolvePublicMedia(image, 'image');
+  const audioUrl = audio ? await resolvePublicMedia(audio, 'audio') : null;
+
+  const payload =
+    mode === 'reference'
+      ? {
+          image_urls: [imageUrl],
+          audio_urls: [audioUrl],
+          prompt: finalPrompt,
+          duration,
+          resolution,
+          aspect_ratio: aspectRatio,
+          bitrate_mode: models.bitrateMode,
+          // Keep the provider's audio track so the generated lip movement is audible.
+          generate_audio: true,
+        }
+      : {
+          image_url: imageUrl,
+          prompt: finalPrompt,
+          duration,
+          resolution,
+          bitrate_mode: models.bitrateMode,
+          generate_audio: false,
+        };
+
+  const submission = await higgsfield.submit(endpoint, payload);
+  const job = store.createJob({
+    kind: 'video',
+    provider: 'higgsfield',
+    mock: false,
+    mode,
+    endpoint,
+    status: submission.status || 'queued',
+    requestId: submission.request_id || null,
+    statusUrl: submission.status_url || null,
+    cancelUrl: submission.cancel_url || null,
+    posterUrl: mediaUrl(image),
+    input: { prompt, duration, resolution, aspectRatio },
+    videoUrl: null,
+  });
+  ensurePolling(job.id);
+  res.status(202).json({ job: publicJob(job) });
+}));
+
+app.get('/api/jobs/:id', wrap(async (req, res) => {
+  let job = store.getJob(req.params.id);
+  if (!job) throw httpError(404, 'Job not found');
+
+  if (job.mock) {
+    if (!store.isTerminal(job.status) && Date.now() >= Number(job.readyAt || 0)) {
+      job = store.updateJob(job.id, {
+        status: 'completed',
+        videoUrl: null,
+        mock: true,
+        error: null,
+      });
+    }
+  } else if (!store.isTerminal(job.status) && job.statusUrl) {
+    job = (await pollProviderJob(job)) || job;
+  }
+  res.json({ job: publicJob(job) });
+}));
+
+app.post('/api/jobs/:id/cancel', wrap(async (req, res) => {
+  const job = store.getJob(req.params.id);
+  if (!job) throw httpError(404, 'Job not found');
+  if (store.isTerminal(job.status)) return res.json({ job: publicJob(job) });
+
+  if (job.mock) {
+    return res.json({ job: publicJob(store.updateJob(job.id, { status: 'canceled' })) });
+  }
+  if (job.cancelUrl) {
+    try {
+      await higgsfield.cancel(job.cancelUrl);
+    } catch (err) {
+      if (err.status !== 409 && err.status !== 400) throw err;
+    }
+  }
+  res.json({ job: publicJob(store.updateJob(job.id, { status: 'canceled' })) });
+}));
+
+// ── Stitching ──────────────────────────────────────────────────────────
+app.post('/api/stitch', wrap(async (req, res) => {
+  const { urls, title } = req.body || {};
+  const result = await stitcher.stitch({ urls, title });
+  res.json(result);
+}));
+
+// ── Errors ─────────────────────────────────────────────────────────────
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: { message: 'API route not found' } });
+});
+
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err instanceof multer.MulterError) {
+    const message = err.code === 'LIMIT_FILE_SIZE' ? 'File is too large (60 MB max)' : err.message;
+    return res.status(413).json({ error: { message, code: err.code } });
+  }
+  const status = Number(err.status) || 500;
+  if (status >= 500) console.error('[error]', err);
+  res.status(status).json({
+    error: {
+      message: err.message || 'Internal server error',
+      code: err.code || null,
+      detail: process.env.NODE_ENV === 'production' ? undefined : err.detail || undefined,
+    },
+  });
+});
+
+// SPA fallback (never hijack /api, /media or /stitched).
+app.get(/^\/(?!api\/|media\/|stitched\/).*/, (req, res) => {
+  res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
+});
+
+// ── Boot ───────────────────────────────────────────────────────────────
+store.pruneJobs();
+for (const job of store.listJobs(1000)) {
+  if (!job.mock && !store.isTerminal(job.status) && job.statusUrl) ensurePolling(job.id);
+}
+const pruneTimer = setInterval(() => store.pruneJobs(), 6 * 60 * 60 * 1000);
+pruneTimer.unref?.();
+
+const sessionTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [token, expires] of sessions) {
+    if (expires < now) sessions.delete(token);
+  }
+}, 15 * 60 * 1000);
+sessionTimer.unref?.();
+
+const server = app.listen(PORT, HOST, () => {
+  const mode = MOCK_MODE || !higgsfield.isConfigured() ? 'MOCK (no Higgsfield keys)' : 'LIVE (Higgsfield)';
+  console.log('');
+  console.log('  VITOUR — AI real-estate video studio');
+  console.log(`  → http://${HOST}:${PORT}`);
+  console.log(`  Generation: ${mode}`);
+  console.log(`  Scripts:    ${openrouter.isConfigured() ? 'OpenRouter' : 'mock fallback'}`);
+  console.log(`  ffmpeg:     ${'pending check'}`);
+  console.log(`  Admin:      http://${HOST}:${PORT}/#/admin`);
+  console.log('');
+  stitcher.ffmpegAvailable().then((ok) => {
+    if (!ok) console.warn('[stitch] ffmpeg not found — clip stitching will be unavailable until it is installed.');
+  });
+});
+
+function shutdown(signal) {
+  console.log(`\n[server] ${signal} — shutting down`);
+  store.persistJobsNow();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 5000).unref();
+}
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+module.exports = app;

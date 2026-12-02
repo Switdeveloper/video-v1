@@ -1,0 +1,351 @@
+import {
+  api,
+  esc,
+  icon,
+  toast,
+  statusBadge,
+  fmtDateTime,
+} from '../core.js';
+
+export default async function render(root) {
+  let session;
+  try {
+    session = await api.session();
+  } catch (err) {
+    root.innerHTML = `<div class="empty"><div class="empty-icon">${icon('alert')}</div><h3>Server unreachable</h3><p>${esc(err.message)}</p></div>`;
+    return;
+  }
+
+  if (!session.authenticated) {
+    renderLogin(root);
+    return;
+  }
+
+  let settings;
+  try {
+    settings = await api.adminSettings();
+  } catch (err) {
+    if (err.status === 401) return renderLogin(root);
+    root.innerHTML = `<div class="empty"><div class="empty-icon">${icon('alert')}</div><h3>Could not load settings</h3><p>${esc(err.message)}</p></div>`;
+    return;
+  }
+
+  const models = settings.models;
+  const video = models.video;
+  let modelList = [];
+
+  root.innerHTML = `
+    <div class="page-head">
+      <div>
+        <div class="page-kicker">Restricted</div>
+        <h1 class="page-title">Admin console</h1>
+        <p class="page-sub">Provider credentials are encrypted at rest on the server and never sent to the browser. Update keys or switch model versions here.</p>
+      </div>
+      <div class="page-actions">
+        <button class="btn" data-logout>${icon('logout')} Sign out</button>
+      </div>
+    </div>
+
+    <div class="grid grid-2" style="align-items:start">
+      <div class="stack">
+        <div class="card card-pad">
+          <div class="admin-section" style="margin-bottom:0">
+            <div class="between">
+              <div>
+                <h3>Higgsfield (video & lip-sync)</h3>
+                <div class="sub">API key ID and secret used for Seedance 2.5 generation and file uploads.</div>
+              </div>
+              <span class="key-status ${settings.higgsfield.configured ? 'ok' : 'off'}">${settings.higgsfield.configured ? 'configured' : 'not set'}</span>
+            </div>
+            <div class="form-grid mt-2">
+              <label class="field">
+                <span class="label">API key ID</span>
+                <input class="input" data-key="hf-id" autocomplete="off" placeholder="${esc(settings.higgsfield.keyIdMasked || 'key id')}" />
+              </label>
+              <label class="field">
+                <span class="label">API key secret</span>
+                <input class="input" type="password" data-key="hf-secret" autocomplete="new-password" placeholder="${settings.higgsfield.hasSecret ? '•••••••• (unchanged)' : 'key secret'}" />
+              </label>
+            </div>
+            <div class="hint">Leave both blank to keep the current credentials. Saved secrets are masked when read back.</div>
+            <div class="flex wrap mt-2">
+              <button class="btn btn-sm" data-test="higgsfield">${icon('zap')} Test connection</button>
+              ${settings.higgsfield.configured ? '<button class="btn btn-sm btn-ghost" data-clear="higgsfield">Remove keys</button>' : ''}
+            </div>
+          </div>
+        </div>
+
+        <div class="card card-pad">
+          <div class="admin-section" style="margin-bottom:0">
+            <div class="between">
+              <div>
+                <h3>OpenRouter (scriptwriter)</h3>
+                <div class="sub">Server-side key for narration scripts. Never exposed to the browser.</div>
+              </div>
+              <span class="key-status ${settings.openrouter.configured ? 'ok' : 'off'}">${settings.openrouter.configured ? 'configured' : 'not set'}</span>
+            </div>
+            <label class="field mt-2">
+              <span class="label">API key</span>
+              <input class="input" type="password" data-key="or-key" autocomplete="new-password" placeholder="${esc(settings.openrouter.keyMasked || 'sk-or-v1-…')}" />
+            </label>
+            <div class="flex wrap mt-2">
+              <button class="btn btn-sm" data-test="openrouter">${icon('zap')} Test key</button>
+              ${settings.openrouter.configured ? '<button class="btn btn-sm btn-ghost" data-clear="openrouter">Remove key</button>' : ''}
+            </div>
+          </div>
+        </div>
+
+        <div class="callout ${settings.mockMode ? 'mock' : 'info'}">
+          ${icon('info')}
+          ${settings.mockMode
+            ? `Mock mode is ${settings.mockForced ? 'forced by <span class="code">MOCK_MODE=true</span>' : 'active because Higgsfield keys are missing'}. Jobs simulate progress and do not call the provider.`
+            : 'Live generation is active. Each clip is billed by the provider, so test with one short scene first.'}
+        </div>
+      </div>
+
+      <div class="stack">
+        <div class="card card-pad">
+          <div class="admin-section" style="margin-bottom:0">
+            <h3>Script model</h3>
+            <div class="sub">Any OpenRouter chat-completions model that returns JSON.</div>
+            <div class="form-grid">
+              <label class="field full">
+                <span class="label">Model ID</span>
+                <input class="input mono" list="or-models" data-model="script.model" value="${esc(models.script.model)}" />
+                <datalist id="or-models">${modelList.map((m) => `<option value="${esc(m.id)}"></option>`).join('')}</datalist>
+              </label>
+              <label class="field">
+                <span class="label">Temperature</span>
+                <input class="input" type="number" step="0.1" min="0" max="2" data-model="script.temperature" value="${esc(models.script.temperature)}" />
+              </label>
+              <label class="field">
+                <span class="label">Max tokens</span>
+                <input class="input" type="number" min="256" max="32000" step="128" data-model="script.maxTokens" value="${esc(models.script.maxTokens)}" />
+              </label>
+            </div>
+            <div class="flex wrap mt-2">
+              <button class="btn btn-sm" data-load-models>${icon('refresh')} Load OpenRouter models</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card card-pad">
+          <div class="admin-section" style="margin-bottom:0">
+            <h3>Seedance 2.5 video</h3>
+            <div class="sub">Endpoint paths and render defaults. Reference-to-video is the lip-sync path: portrait + narration audio.</div>
+            <div class="form-grid">
+              <label class="field full">
+                <span class="label">Reference (lip-sync) endpoint</span>
+                <input class="input mono" data-model="video.referenceEndpoint" value="${esc(video.referenceEndpoint)}" />
+              </label>
+              <label class="field full">
+                <span class="label">Image-to-video endpoint</span>
+                <input class="input mono" data-model="video.imageEndpoint" value="${esc(video.imageEndpoint)}" />
+              </label>
+              <label class="field full">
+                <span class="label">Text-to-video endpoint</span>
+                <input class="input mono" data-model="video.textEndpoint" value="${esc(video.textEndpoint)}" />
+              </label>
+              <label class="field">
+                <span class="label">Resolution</span>
+                <select class="select" data-model="video.resolution">
+                  ${['480p', '720p', '1080p'].map((r) => `<option ${video.resolution === r ? 'selected' : ''}>${r}</option>`).join('')}
+                </select>
+              </label>
+              <label class="field">
+                <span class="label">Bitrate</span>
+                <select class="select" data-model="video.bitrateMode">
+                  ${['standard', 'high'].map((r) => `<option ${video.bitrateMode === r ? 'selected' : ''}>${r}</option>`).join('')}
+                </select>
+              </label>
+              <label class="field">
+                <span class="label">Default duration (s)</span>
+                <input class="input" type="number" min="4" max="30" data-model="video.duration" value="${esc(video.duration)}" />
+              </label>
+              <label class="field">
+                <span class="label">Aspect ratio</span>
+                <select class="select" data-model="video.aspectRatio">
+                  ${['16:9', '4:3', '1:1', '3:4', '9:16', '21:9'].map((r) => `<option ${video.aspectRatio === r ? 'selected' : ''}>${r}</option>`).join('')}
+                </select>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <button class="btn btn-accent btn-lg btn-block" data-save>${icon('check')} Save all settings</button>
+      </div>
+    </div>
+
+    <div class="card card-pad mt-4">
+      <div class="section-head">
+        <h2 class="section-title">Recent provider jobs</h2>
+        <button class="btn btn-sm" data-refresh-jobs>${icon('refresh')} Refresh</button>
+      </div>
+      <div data-jobs><div class="loading-block"><span class="spinner"></span> Loading jobs…</div></div>
+    </div>
+  `;
+
+  root.querySelector('[data-logout]').addEventListener('click', async () => {
+    await api.logout();
+    toast('Signed out', 'ok');
+    render(root);
+  });
+
+  root.querySelector('[data-save]').addEventListener('click', async () => {
+    const val = (sel) => root.querySelector(sel)?.value?.trim() ?? '';
+    const body = {
+      higgsfield: { keyId: val('[data-key="hf-id"]'), keySecret: val('[data-key="hf-secret"]') },
+      openrouter: { apiKey: val('[data-key="or-key"]') },
+      models: {
+        script: {
+          model: val('[data-model="script.model"]'),
+          temperature: Number(val('[data-model="script.temperature"]')),
+          maxTokens: Number(val('[data-model="script.maxTokens"]')),
+        },
+        video: {
+          referenceEndpoint: val('[data-model="video.referenceEndpoint"]'),
+          imageEndpoint: val('[data-model="video.imageEndpoint"]'),
+          textEndpoint: val('[data-model="video.textEndpoint"]'),
+          resolution: val('[data-model="video.resolution"]'),
+          bitrateMode: val('[data-model="video.bitrateMode"]'),
+          duration: Number(val('[data-model="video.duration"]')),
+          aspectRatio: val('[data-model="video.aspectRatio"]'),
+        },
+      },
+    };
+    if (!body.higgsfield.keyId && !body.higgsfield.keySecret) delete body.higgsfield;
+    if (!body.openrouter.apiKey) delete body.openrouter;
+
+    const btn = root.querySelector('[data-save]');
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner light"></span> Saving…';
+    try {
+      await api.saveAdminSettings(body);
+      toast('Settings saved', 'ok');
+      render(root);
+    } catch (err) {
+      toast(err.message, 'err');
+      btn.disabled = false;
+      btn.innerHTML = `${icon('check')} Save all settings`;
+    }
+  });
+
+  root.querySelectorAll('[data-test]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const which = btn.dataset.test;
+      const original = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner"></span> Testing…';
+      try {
+        const result = which === 'higgsfield' ? await api.testHiggsfield() : await api.testOpenrouter();
+        if (result.ok) toast(`${which === 'higgsfield' ? 'Higgsfield' : 'OpenRouter'} connection OK${result.label ? ` (${result.label})` : ''}`, 'ok');
+        else toast(`Not working: ${result.message || result.reason || 'unknown error'}`, 'err', 7000);
+      } catch (err) {
+        toast(err.message, 'err', 7000);
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = original;
+      }
+    })
+  );
+
+  root.querySelectorAll('[data-clear]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const provider = btn.dataset.clear;
+      try {
+        await api.saveAdminSettings({ clear: [provider] });
+        toast(`${provider === 'higgsfield' ? 'Higgsfield' : 'OpenRouter'} credentials removed`, 'ok');
+        render(root);
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    })
+  );
+
+  root.querySelector('[data-load-models]').addEventListener('click', async (btnEvent) => {
+    const btn = btnEvent.currentTarget;
+    const original = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span> Loading…';
+    try {
+      const { models: list } = await api.openrouterModels();
+      modelList = list;
+      const datalist = root.querySelector('#or-models');
+      datalist.innerHTML = list
+        .filter((m) => !m.outputModalities?.length || m.outputModalities.includes('text'))
+        .map((m) => `<option value="${esc(m.id)}">${esc(m.name || '')}</option>`)
+        .join('');
+      toast(`Loaded ${list.length} models`, 'ok');
+    } catch (err) {
+      toast(err.message, 'err', 7000);
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = original;
+    }
+  });
+
+  const jobsEl = root.querySelector('[data-jobs]');
+  const loadJobs = async () => {
+    try {
+      const { jobs } = await api.adminJobs();
+      if (!jobs.length) {
+        jobsEl.innerHTML = '<p class="small muted">No provider jobs recorded yet.</p>';
+        return;
+      }
+      jobsEl.innerHTML = `<table class="table">
+        <thead><tr><th>Job</th><th>Mode</th><th>Status</th><th>Model</th><th>Updated</th><th></th></tr></thead>
+        <tbody>${jobs
+          .slice(0, 25)
+          .map(
+            (job) => `<tr>
+              <td class="mono tiny">${esc(job.id.slice(0, 8))}</td>
+              <td class="small">${esc(job.mode)}</td>
+              <td>${statusBadge(job.status, { mock: job.mock })}</td>
+              <td class="tiny mono truncate" style="max-width:190px" title="${esc(job.endpoint)}">${esc(job.endpoint || '—')}</td>
+              <td class="tiny muted">${esc(fmtDateTime(job.updatedAt))}</td>
+              <td>${job.videoUrl ? `<a class="btn btn-sm" href="${esc(job.videoUrl)}" target="_blank" rel="noopener">${icon('external')}</a>` : ''}</td>
+            </tr>`
+          )
+          .join('')}</tbody></table>`;
+    } catch (err) {
+      jobsEl.innerHTML = `<p class="small" style="color:var(--err)">${esc(err.message)}</p>`;
+    }
+  };
+  root.querySelector('[data-refresh-jobs]').addEventListener('click', loadJobs);
+  loadJobs();
+}
+
+function renderLogin(root) {
+  root.innerHTML = `
+    <div class="login-wrap">
+      <div class="card login-card">
+        <div class="login-mark">V</div>
+        <h1 class="page-title" style="font-size:28px">Admin access</h1>
+        <p class="page-sub" style="margin-top:6px">Sign in to manage provider keys and model versions.</p>
+        <form class="stack mt-3" data-form>
+          <label class="field">
+            <span class="label">Password</span>
+            <input class="input" type="password" data-password autocomplete="current-password" placeholder="Admin password" required />
+          </label>
+          <button class="btn btn-accent btn-block btn-lg" type="submit">${icon('key')} Sign in</button>
+          <p class="hint">The password is set with <span class="code">ADMIN_PASSWORD</span> in the server’s <span class="code">.env</span> file. Sessions last 12 hours and are stored in memory.</p>
+        </form>
+      </div>
+    </div>`;
+
+  root.querySelector('[data-form]').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = root.querySelector('[data-password]');
+    const btn = root.querySelector('button[type="submit"]');
+    btn.disabled = true;
+    try {
+      await api.login(input.value);
+      toast('Welcome back', 'ok');
+      render(root);
+    } catch (err) {
+      toast(err.message, 'err');
+      input.select();
+      btn.disabled = false;
+    }
+  });
+}

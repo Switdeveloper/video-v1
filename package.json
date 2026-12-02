@@ -1,0 +1,19 @@
+{
+  "name": "vitour",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AI real-estate video tour studio with voice-driven lip-sync (Higgsfield Seedance 2.5)",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "check": "for f in server/*.js; do node --check \"$f\" || exit 1; done"
+  },
+  "engines": {
+    "node": ">=18.17"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "multer": "^1.4.5-lts.2"
+  }
+}

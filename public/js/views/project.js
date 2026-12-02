@@ -1,0 +1,1413 @@
+import {
+  api,
+  dbGet,
+  dbGetAll,
+  saveProject,
+  getAppSettings,
+  projectStats,
+  deriveStatus,
+  statusBadge,
+  esc,
+  icon,
+  toast,
+  confirmDialog,
+  openModal,
+  fmtDuration,
+  fmtBytes,
+  wordCount,
+  estimateSeconds,
+  clamp,
+  dataUrlToBlob,
+  downloadText,
+  safeFileName,
+  go,
+  uid,
+} from '../core.js';
+import { propertyModal, agentModal } from '../forms.js';
+import { VoiceRecorder, audioFileToWav } from '../voice.js';
+
+const STEPS = [
+  { n: 1, name: 'Property', icon: 'home' },
+  { n: 2, name: 'Presenter', icon: 'users' },
+  { n: 3, name: 'Script', icon: 'edit' },
+  { n: 4, name: 'Voice', icon: 'mic' },
+  { n: 5, name: 'Generate', icon: 'sparkles' },
+  { n: 6, name: 'Export', icon: 'film' },
+];
+
+const ACTIVE_STATUSES = ['submitting', 'queued', 'processing', 'in_progress'];
+
+function isDefaultTitle(title) {
+  const value = String(title || '').trim();
+  return !value || value === 'Untitled tour';
+}
+
+export default async function render(root, params) {
+  const project = await dbGet('projects', params.id);
+  if (!project) {
+    root.innerHTML = `<div class="empty">
+      <div class="empty-icon">${icon('alert')}</div>
+      <h3>Tour not found</h3>
+      <p>It may have been deleted from this browser.</p>
+      <button class="btn btn-accent" data-back>Back to dashboard</button>
+    </div>`;
+    root.querySelector('[data-back]').addEventListener('click', () => go('/'));
+    return;
+  }
+
+  project.script = project.script || { settings: {}, scenes: [] };
+  project.script.scenes = Array.isArray(project.script.scenes) ? project.script.scenes : [];
+  project.clips = project.clips || {};
+  project.audio = project.audio || {};
+  project.uploads = project.uploads || {};
+  project.paused = Boolean(project.paused);
+
+  const prefs = await getAppSettings();
+  project.script.settings = { ...prefs, ...(project.script.settings || {}) };
+  if (!project.script.settings.concurrency) project.script.settings.concurrency = 1;
+
+  let properties = await dbGetAllSafe('properties');
+  let agents = await dbGetAllSafe('agents');
+  let config = null;
+  try {
+    config = await api.config();
+  } catch {
+    config = null;
+  }
+
+  const state = {
+    step: clamp(project.step || 1, 1, 6),
+    recorder: null,
+    recScene: null,
+    recTimer: null,
+    saving: false,
+    saveTimer: null,
+    stopped: false,
+    startedToast: false,
+  };
+
+  const scenes = () => project.script.scenes || [];
+  const currentProperty = () => properties.find((p) => p.id === project.propertyId) || null;
+  const currentAgent = () => agents.find((a) => a.id === project.agentId) || null;
+  const sceneIsPresenter = (scene) =>
+    scene.presenter === undefined ? Boolean(project.script.settings.presenterMode) : Boolean(scene.presenter);
+  const save = () => saveProject(project);
+
+  const saveSoon = () => {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = setTimeout(() => {
+      save().then(() => {
+        const el = root.querySelector('[data-save-state]');
+        if (el) el.textContent = 'All changes saved';
+      });
+    }, 450);
+    const el = root.querySelector('[data-save-state]');
+    if (el) el.textContent = 'Saving…';
+  };
+
+  // ── Media helpers ────────────────────────────────────────────────────
+  async function ensureUpload(key, dataUrl, name) {
+    if (project.uploads[key]?.url) return project.uploads[key].url;
+    const blob = dataUrlToBlob(dataUrl);
+    const file = new File([blob], name, { type: blob.type || 'image/jpeg' });
+    const { media } = await api.uploadMedia(file);
+    project.uploads[key] = { id: media.id, url: media.url, contentType: media.contentType };
+    await save();
+    return media.url;
+  }
+
+  function propertyPhotoFor(scene) {
+    const property = currentProperty();
+    const photos = property?.photos || [];
+    if (!photos.length) return null;
+    const index = Math.max(0, scenes().indexOf(scene));
+    return photos[index % photos.length];
+  }
+
+  async function imageForScene(scene) {
+    const presenter = sceneIsPresenter(scene);
+    const agent = currentAgent();
+    if (presenter && agent?.image) {
+      return ensureUpload(`agent:${agent.id}`, agent.image, `presenter-${safeFileName(agent.name)}.jpg`);
+    }
+    const photo = propertyPhotoFor(scene);
+    if (photo) {
+      return ensureUpload(`property:${project.propertyId}:${scene.id}`, photo, `scene-${scene.id.slice(0, 6)}.jpg`);
+    }
+    if (agent?.image) return ensureUpload(`agent:${agent.id}`, agent.image, `presenter-${safeFileName(agent.name)}.jpg`);
+    throw new Error('No reference image for this scene. Add property photos or a presenter portrait.');
+  }
+
+  // ── Generation controller ───────────────────────────────────────────
+  const controller = {
+    timer: null,
+    busy: false,
+    token: 0,
+
+    stop() {
+      this.token += 1;
+      clearInterval(this.timer);
+      this.timer = null;
+    },
+
+    attachIfActive() {
+      const hasActive = scenes().some((s) => ACTIVE_STATUSES.includes(project.clips[s.id]?.status));
+      if (hasActive && !project.paused) {
+        this.ensureTimer();
+        this.tick();
+      }
+    },
+
+    ensureTimer() {
+      if (this.timer) return;
+      const token = ++this.token;
+      this.timer = setInterval(() => {
+        if (token !== this.token) return;
+        this.tick();
+      }, 4000);
+    },
+
+    async start() {
+      project.paused = false;
+      project.autoRun = true;
+      state.startedToast = false;
+      await save();
+      this.ensureTimer();
+      await this.tick();
+      paint();
+    },
+
+    async pause() {
+      project.paused = true;
+      await save();
+      this.stop();
+      paint();
+      toast('Generation paused. Running jobs continue on the server and will be picked up when you resume.', 'info', 6000);
+    },
+
+    activeClips() {
+      return scenes().filter((s) => ACTIVE_STATUSES.includes(project.clips[s.id]?.status));
+    },
+
+    needsJob(scene) {
+      // Only scenes with no job at all are auto-submitted. Failed or canceled
+      // clips stay put until the user explicitly retries them.
+      return !project.clips[scene.id];
+    },
+
+    async tick() {
+      if (this.busy || state.stopped) return;
+      this.busy = true;
+      try {
+        const active = this.activeClips();
+        await Promise.all(
+          active.map(async (scene) => {
+            const clip = project.clips[scene.id];
+            try {
+              const { job } = await api.job(clip.jobId);
+              Object.assign(clip, {
+                status: job.status,
+                videoUrl: job.videoUrl || clip.videoUrl || null,
+                posterUrl: job.posterUrl || clip.posterUrl || null,
+                mock: Boolean(job.mock),
+                error: job.error || null,
+                updatedAt: new Date().toISOString(),
+              });
+            } catch (err) {
+              clip.status = 'failed';
+              clip.error = err.message;
+            }
+          })
+        );
+
+        if (active.length) await save();
+
+        // Fill free slots when the user has started / resumed the queue.
+        if (project.autoRun && !project.paused) {
+          const limit = Math.max(1, Number(project.script.settings.concurrency) || 1);
+          let slots = limit - this.activeClips().length;
+          const queue = scenes().filter((s) => this.needsJob(s));
+          while (slots > 0 && queue.length) {
+            const scene = queue.shift();
+            slots -= 1;
+            await this.submit(scene);
+          }
+        }
+
+        await save();
+
+        const stillActive = this.activeClips().length;
+        const pending = scenes().filter((s) => this.needsJob(s)).length;
+        if (!stillActive && (!project.autoRun || project.paused || pending === 0)) {
+          this.stop();
+          const completed = scenes().length && scenes().every((s) => project.clips[s.id]?.status === 'completed');
+          if (project.autoRun) {
+            project.autoRun = false;
+            project.status = completed ? 'completed' : 'ready';
+            if (completed) project.completedAt = new Date().toISOString();
+            await save();
+            if (!state.startedToast) {
+              state.startedToast = true;
+              if (completed) toast('All clips generated — your tour is ready to export.', 'ok', 6000);
+              else toast('Generation stopped with some clips unfinished. Retry the failed scenes.', 'err', 7000);
+            }
+          }
+        }
+
+        if (project.autoRun && !this.timer && !project.paused) this.ensureTimer();
+        refreshGenerationUI();
+      } finally {
+        this.busy = false;
+      }
+    },
+
+    async submit(scene) {
+      const presenter = sceneIsPresenter(scene);
+      const audio = project.audio[scene.id];
+      project.clips[scene.id] = {
+        status: 'submitting',
+        mode: presenter ? 'reference' : 'image',
+        mock: Boolean(config?.mockMode),
+        videoUrl: null,
+        error: null,
+        updatedAt: new Date().toISOString(),
+      };
+      refreshGenerationUI();
+
+      try {
+        if (presenter && !audio?.url) {
+          throw new Error('No narration audio recorded for this presenter scene.');
+        }
+        const image = await imageForScene(scene);
+        const duration = clamp(scene.duration || project.script.settings.duration, 4, 30);
+        const { job } = await api.video({
+          mode: presenter ? 'reference' : 'image',
+          image,
+          audio: presenter ? audio?.url : undefined,
+          prompt: scene.visualPrompt || `Cinematic real-estate shot of the ${scene.room}, slow push-in, natural light.`,
+          duration,
+          resolution: project.script.settings.resolution,
+          aspectRatio: project.script.settings.aspectRatio,
+        });
+        project.clips[scene.id] = {
+          jobId: job.id,
+          status: job.status || 'queued',
+          mode: job.mode,
+          mock: Boolean(job.mock),
+          posterUrl: job.posterUrl || null,
+          videoUrl: null,
+          error: null,
+          updatedAt: new Date().toISOString(),
+        };
+      } catch (err) {
+        project.clips[scene.id] = {
+          mode: presenter ? 'reference' : 'image',
+          status: 'failed',
+          error: err.message,
+          mock: Boolean(config?.mockMode),
+          updatedAt: new Date().toISOString(),
+        };
+      }
+      await save();
+      refreshGenerationUI();
+    },
+  };
+
+  // Stop generation polling when leaving the view.
+  const originalStop = controller.stop.bind(controller);
+  controller.stop = (...args) => {
+    clearInterval(state.recTimer);
+    originalStop(...args);
+  };
+
+  // ── Recording ────────────────────────────────────────────────────────
+  async function startRecording(sceneId) {
+    if (state.recorder) return;
+    const scene = scenes().find((s) => s.id === sceneId);
+    if (!scene) return;
+
+    const recorder = new VoiceRecorder({
+      onLevel: (rms) => {
+        const meter = root.querySelector(`[data-level="${sceneId}"]`);
+        if (meter) meter.style.width = `${Math.min(100, Math.round(rms * 900))}%`;
+      },
+    });
+    if (!recorder.supported) {
+      toast('Microphone recording is not available in this browser. Upload an audio file instead.', 'err');
+      return;
+    }
+
+    try {
+      await recorder.start();
+    } catch (err) {
+      toast(err.message || 'Could not access the microphone', 'err', 7000);
+      recorder.cancel();
+      return;
+    }
+
+    state.recorder = recorder;
+    state.recScene = sceneId;
+    paintStepBodyOnly();
+
+    clearInterval(state.recTimer);
+    state.recTimer = setInterval(async () => {
+      const timerEl = root.querySelector(`[data-rec-timer="${sceneId}"]`);
+      if (timerEl) timerEl.textContent = `${recorder.elapsed().toFixed(1)}s`;
+      if (recorder.elapsed() >= 30) await stopRecording();
+    }, 100);
+  }
+
+  async function stopRecording() {
+    const recorder = state.recorder;
+    const sceneId = state.recScene;
+    if (!recorder || !sceneId) return;
+    clearInterval(state.recTimer);
+    state.recTimer = null;
+    state.recorder = null;
+    state.recScene = null;
+
+    let result;
+    try {
+      result = await recorder.stop();
+    } catch (err) {
+      toast(err.message, 'err');
+      paintStepBodyOnly();
+      return;
+    }
+    if (!result) {
+      paintStepBodyOnly();
+      return;
+    }
+    await storeAudio(sceneId, result.blob, `narration-${sceneId.slice(0, 6)}.wav`, result.duration, 'recording');
+  }
+
+  async function storeAudio(sceneId, blob, name, duration, source) {
+    const scene = scenes().find((s) => s.id === sceneId);
+    if (!scene) return;
+    if (!Number.isFinite(duration) || duration < 2) {
+      toast('Narration is too short — record or upload at least 2 seconds of audio.', 'err', 6000);
+      paintStepBodyOnly();
+      return;
+    }
+    const file = new File([blob], name, { type: blob.type || 'audio/wav' });
+    try {
+      const { media } = await api.uploadMedia(file);
+      project.audio[sceneId] = {
+        mediaId: media.id,
+        url: media.url,
+        name,
+        duration: Math.round((duration || 0) * 10) / 10,
+        source,
+        createdAt: new Date().toISOString(),
+      };
+      // Keep the clip duration in the 4–30s provider window and close to the narration.
+      scene.duration = clamp(Math.ceil(duration || scene.duration || 8), 4, 30);
+      await save();
+      toast(`Narration saved (${fmtDuration(duration)})`, 'ok');
+      paintStepBodyOnly();
+    } catch (err) {
+      toast(`Audio upload failed: ${err.message}`, 'err', 7000);
+      paintStepBodyOnly();
+    }
+  }
+
+  // ── Script ───────────────────────────────────────────────────────────
+  async function generateScript() {
+    const property = currentProperty();
+    if (!property) return toast('Choose a property first', 'err');
+    const agent = currentAgent();
+    const settings = project.script.settings;
+    const btn = root.querySelector('[data-gen-script]');
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner light"></span> Writing…';
+    }
+    try {
+      const result = await api.script({
+        property,
+        agent: agent || undefined,
+        options: {
+          sceneCount: settings.sceneCount,
+          duration: settings.duration,
+          language: settings.language,
+          tone: settings.tone,
+          transcript: Object.values(project.audio)
+            .map((a) => a.transcript || '')
+            .filter(Boolean)
+            .join(' '),
+        },
+      });
+
+      const previous = scenes();
+      const oldAudio = previous.map((s) => project.audio[s.id] || null);
+      const nextScenes = (result.scenes || []).map((s, index) => {
+        const scene = { ...s, id: s.id || uid() };
+        if (oldAudio[index] && previous[index]?.room === scene.room) {
+          project.audio[scene.id] = oldAudio[index];
+        }
+        if (project.audio[scene.id]) {
+          scene.duration = clamp(Math.ceil(project.audio[scene.id].duration || scene.duration), 4, 30);
+        }
+        return scene;
+      });
+
+      project.script.scenes = nextScenes;
+      if (result.title && isDefaultTitle(project.title)) project.title = result.title;
+      project.status = 'ready';
+      await save();
+      state.step = 3;
+      paint();
+      if (result.mock) {
+        toast('Script generated locally (mock mode). Add an OpenRouter key in the admin console for AI-written narration.', 'info', 7000);
+      } else {
+        toast('Script ready — review and edit each scene.', 'ok');
+      }
+    } catch (err) {
+      toast(`Script generation failed: ${err.message}`, 'err', 7000);
+    } finally {
+      const again = root.querySelector('[data-gen-script]');
+      if (again) {
+        again.disabled = false;
+        again.innerHTML = `${icon('sparkles')} Generate script`;
+      }
+    }
+  }
+
+  // ── Rendering ────────────────────────────────────────────────────────
+  function shell() {
+    const stats = projectStats(project);
+    const property = currentProperty();
+    const status = deriveStatus(project);
+    const mock = Boolean(config?.mockMode);
+    return `
+      <div class="wizard-head">
+        <div class="project-head">
+          <button class="btn btn-ghost btn-icon" data-back title="Back to dashboard">${icon('left')}</button>
+          <div>
+            <input class="project-name-input" data-project-title value="${esc(project.title || 'Untitled tour')}" aria-label="Tour title" />
+            <div class="flex wrap" style="gap:8px;margin-top:5px">
+              ${statusBadge(status, { mock: mock && status !== 'draft' })}
+              <span class="tiny muted">${property ? `${icon('home')} ${esc(property.title)}` : 'No property selected'}</span>
+              <span class="tiny faint" data-save-state>All changes saved</span>
+            </div>
+          </div>
+        </div>
+        <div class="page-actions">
+          <button class="btn" data-back>${icon('folder')} All tours</button>
+        </div>
+      </div>
+
+      <div class="stepper">
+        ${STEPS.map((s, i) => {
+          const done = s.n < state.step;
+          const active = s.n === state.step;
+          return `${i ? '<span class="step-line"></span>' : ''}
+            <button class="step-item ${done ? 'done' : ''} ${active ? 'active' : ''}" data-step="${s.n}">
+              <span class="num">${done ? '✓' : s.n}</span>
+              <span class="step-name">${s.name}</span>
+            </button>`;
+        }).join('')}
+      </div>
+
+      <div class="wizard-panel">
+        <div class="wizard-body" data-step-body>${stepBody()}</div>
+        <div class="wizard-foot">
+          <div class="flex">
+            ${state.step > 1 ? `<button class="btn" data-prev>${icon('left')} Back</button>` : '<span class="small faint">Step 1 — choose the listing</span>'}
+          </div>
+          <div class="flex">
+            ${state.step === 5 && stats.done ? `<button class="btn" data-step="6">Review export ${icon('right')}</button>` : ''}
+            ${state.step < 5 ? `<button class="btn btn-primary" data-next>Save &amp; continue ${icon('right')}</button>` : ''}
+            ${state.step === 5 ? `<button class="btn btn-primary" data-start>${icon('sparkles')} ${stats.done || stats.failed ? 'Generate / resume' : 'Start generation'}</button>` : ''}
+            ${state.step === 6 ? `<button class="btn btn-primary" data-back>Done ${icon('right')}</button>` : ''}
+          </div>
+        </div>
+      </div>
+
+      <input type="file" accept="audio/*" data-audio-input class="hidden" />
+    `;
+  }
+
+  function stepBody() {
+    switch (state.step) {
+      case 1:
+        return stepProperty();
+      case 2:
+        return stepPresenter();
+      case 3:
+        return stepScript();
+      case 4:
+        return stepVoice();
+      case 5:
+        return stepGenerate();
+      case 6:
+        return stepExport();
+      default:
+        return stepProperty();
+    }
+  }
+
+  function stepProperty() {
+    const selected = currentProperty();
+    return `
+      <h2 class="wizard-title">Choose the property</h2>
+      <p class="wizard-desc">The listing description and specs become the source material for every word the presenter says.</p>
+      ${
+        properties.length
+          ? `<div class="select-grid">
+              ${properties
+                .map(
+                  (p) => `<article class="select-card ${project.propertyId === p.id ? 'selected' : ''}" data-select-property="${p.id}">
+                    <div class="select-check">${icon('check')}</div>
+                    <div class="thumb">${p.photos?.[0] ? `<img src="${p.photos[0]}" alt="" />` : `<div class="thumb placeholder">${icon('home')}</div>`}</div>
+                    <div class="body">
+                      <div class="name truncate">${esc(p.title)}</div>
+                      <div class="meta truncate">${esc(p.address || 'No address')}</div>
+                      <div class="meta">${[p.beds && `${p.beds} bd`, p.baths && `${p.baths} ba`, p.sqft && `${p.sqft} sq ft`].filter(Boolean).map(esc).join(' · ') || 'Add specs'}</div>
+                    </div>
+                  </article>`
+                )
+                .join('')}
+            </div>`
+          : `<div class="empty">
+              <div class="empty-icon">${icon('home')}</div>
+              <h3>No properties yet</h3>
+              <p>Add a listing with a detailed description, specs and photos. You only need to do this once — reuse it for future tours.</p>
+              <button class="btn btn-accent" data-add-property>${icon('plus')} Add property</button>
+            </div>`
+      }
+      <div class="flex wrap mt-3">
+        <button class="btn" data-add-property>${icon('plus')} New property</button>
+        ${selected ? `<button class="btn" data-edit-property="${selected.id}">${icon('edit')} Edit “${esc(selected.title)}”</button>` : ''}
+      </div>
+      ${
+        selected
+          ? `<div class="callout info mt-3">${icon('info')} <strong>${esc(selected.title)}</strong>${
+              selected.price ? ` · ${esc(selected.price)}` : ''
+            }${selected.beds ? ` · ${esc(selected.beds)} bd` : ''}${selected.baths ? ` · ${esc(selected.baths)} ba` : ''}${
+              selected.sqft ? ` · ${esc(selected.sqft)} sq ft` : ''
+            }. ${esc((selected.description || '').slice(0, 220))}${(selected.description || '').length > 220 ? '…' : ''}</div>`
+          : ''
+      }
+    `;
+  }
+
+  function stepPresenter() {
+    const selected = currentAgent();
+    const usingPresenter = project.script.settings.presenterMode !== false;
+    return `
+      <h2 class="wizard-title">Choose the presenter</h2>
+      <p class="wizard-desc">A presenter portrait enables lip-synced delivery. Their bio and voice notes shape how the script is written.</p>
+      <div class="gen-toolbar" style="margin-bottom:18px">
+        <label class="switch">
+          <input type="checkbox" data-presenter-mode ${usingPresenter ? 'checked' : ''} />
+          <span class="switch-track"></span>
+          <span class="switch-label">Presenter-led lip-sync</span>
+        </label>
+        <span class="hint">${usingPresenter ? 'Each scene can be a talking-head lip-sync shot or a property b-roll shot.' : 'All scenes render as property b-roll without lip-sync. Narration audio is optional.'}</span>
+      </div>
+      ${
+        agents.length
+          ? `<div class="select-grid">
+              <article class="select-card ${!project.agentId ? 'selected' : ''}" data-select-agent="none">
+                <div class="select-check">${icon('check')}</div>
+                <div class="thumb placeholder">${icon('video')}</div>
+                <div class="body">
+                  <div class="name">No presenter — b-roll only</div>
+                  <div class="meta">Cinematic property shots with narration captions optional</div>
+                </div>
+              </article>
+              ${agents
+                .map(
+                  (a) => `<article class="select-card ${project.agentId === a.id ? 'selected' : ''}" data-select-agent="${a.id}">
+                    <div class="select-check">${icon('check')}</div>
+                    <div class="thumb">${a.image ? `<img src="${a.image}" alt="" />` : `<div class="thumb placeholder">${icon('user')}</div>`}</div>
+                    <div class="body">
+                      <div class="name truncate">${esc(a.name)}</div>
+                      <div class="meta truncate">${esc(a.role || 'Presenter')}</div>
+                      <div class="meta truncate">${esc((a.bio || '').slice(0, 70))}</div>
+                    </div>
+                  </article>`
+                )
+                .join('')}
+            </div>`
+          : `<div class="empty">
+              <div class="empty-icon">${icon('users')}</div>
+              <h3>No presenters yet</h3>
+              <p>Add a presenter with a clear front-facing portrait, a biography and delivery notes. This is what makes the tour feel like a real host is showing the home.</p>
+              <button class="btn btn-accent" data-add-agent>${icon('plus')} Add presenter</button>
+            </div>`
+      }
+      <div class="flex wrap mt-3">
+        <button class="btn" data-add-agent>${icon('plus')} New presenter</button>
+        ${selected ? `<button class="btn" data-edit-agent="${selected.id}">${icon('edit')} Edit “${esc(selected.name)}”</button>` : ''}
+      </div>
+      ${
+        selected
+          ? `<div class="callout info mt-3">${icon('user')} <strong>${esc(selected.name)}</strong> — ${esc(selected.role || 'Presenter')}. ${
+              selected.bio ? `${esc(selected.bio.slice(0, 260))}${selected.bio.length > 260 ? '…' : ''}` : ''
+            }${selected.voiceStyle ? ` <em>Delivery: ${esc(selected.voiceStyle)}</em>` : ''}</div>`
+          : ''
+      }
+    `;
+  }
+
+  function stepScript() {
+    const settings = project.script.settings;
+    const list = scenes();
+    const mock = Boolean(config?.mockMode) || !config?.features?.openrouter;
+    return `
+      <div class="between wrap" style="align-items:flex-start;gap:14px">
+        <div>
+          <h2 class="wizard-title">Script studio</h2>
+          <p class="wizard-desc" style="margin-bottom:0">Generate a room-by-room walkthrough, then edit every line. Narration is the audio script for lip-sync.</p>
+        </div>
+        <button class="btn btn-accent" data-gen-script>${icon('sparkles')} Generate script</button>
+      </div>
+
+      <div class="gen-toolbar mt-3">
+        <label class="field" style="min-width:110px">
+          <span class="label">Scenes</span>
+          <input class="input" type="number" min="3" max="12" value="${esc(settings.sceneCount)}" data-setting="sceneCount" />
+        </label>
+        <label class="field" style="min-width:120px">
+          <span class="label">Seconds / scene</span>
+          <input class="input" type="number" min="4" max="30" value="${esc(settings.duration)}" data-setting="duration" />
+        </label>
+        <label class="field grow" style="min-width:150px">
+          <span class="label">Language</span>
+          <input class="input" value="${esc(settings.language)}" data-setting="language" />
+        </label>
+        <label class="field grow" style="min-width:220px">
+          <span class="label">Tone</span>
+          <input class="input" value="${esc(settings.tone)}" data-setting="tone" />
+        </label>
+        <label class="field" style="min-width:130px">
+          <span class="label">Resolution</span>
+          <select class="select" data-setting="resolution">
+            ${['480p', '720p', '1080p'].map((r) => `<option ${settings.resolution === r ? 'selected' : ''}>${r}</option>`).join('')}
+          </select>
+        </label>
+      </div>
+
+      ${mock ? `<div class="callout mock mt-2">${icon('info')} Script generation is running in mock mode. Add an OpenRouter API key in the admin console to write narration with a real model. You can still edit everything manually.</div>` : ''}
+
+      ${
+        list.length
+          ? `<div class="scene-list mt-3">
+              ${list.map((scene, index) => sceneCard(scene, index)).join('')}
+            </div>
+            <div class="flex wrap mt-3">
+              <button class="btn" data-add-scene>${icon('plus')} Add scene</button>
+              <span class="hint">Tip: write like you speak. Around ${Math.round(Number(settings.duration) * 2.4)} words fits ${esc(settings.duration)} seconds.</span>
+            </div>`
+          : `<div class="empty mt-3">
+              <div class="empty-icon">${icon('edit')}</div>
+              <h3>No script yet</h3>
+              <p>Generate a script from the property description, or build the scenes by hand. Each scene becomes one video clip.</p>
+              <button class="btn btn-accent" data-gen-script>${icon('sparkles')} Generate script</button>
+              <button class="btn mt-2" data-add-scene>${icon('plus')} Start from scratch</button>
+            </div>`
+      }
+    `;
+  }
+
+  function sceneCard(scene, index) {
+    const words = wordCount(scene.narration);
+    const seconds = estimateSeconds(scene.narration);
+    const target = Number(scene.duration) || project.script.settings.duration;
+    const tooLong = seconds > target + 2.5;
+    const presenter = sceneIsPresenter(scene);
+    return `<article class="scene-card" data-scene-card="${scene.id}">
+      <div class="scene-head">
+        <span class="scene-index">${index + 1}</span>
+        <input class="input" style="max-width:180px;padding:5px 9px;font-weight:650;font-size:12.5px" value="${esc(scene.room)}" data-scene-field="room" data-scene-id="${scene.id}" aria-label="Room name" />
+        <span class="spacer"></span>
+        <label class="switch" title="Render this scene as a talking-head lip-sync shot">
+          <input type="checkbox" data-scene-field="presenter" data-scene-id="${scene.id}" ${presenter ? 'checked' : ''} />
+          <span class="switch-track"></span>
+          <span class="switch-label tiny">${presenter ? 'Lip-sync' : 'B-roll'}</span>
+        </label>
+        <div class="flex" style="gap:2px">
+          <button class="btn btn-sm btn-icon btn-ghost" data-move-scene="${scene.id}:up" ${index === 0 ? 'disabled' : ''} title="Move up">${icon('up')}</button>
+          <button class="btn btn-sm btn-icon btn-ghost" data-move-scene="${scene.id}:down" ${index === scenes().length - 1 ? 'disabled' : ''} title="Move down">${icon('down')}</button>
+          <button class="btn btn-sm btn-icon btn-ghost" data-del-scene="${scene.id}" title="Delete scene" style="color:var(--err)">${icon('trash')}</button>
+        </div>
+      </div>
+      <div class="scene-body">
+        <label class="field full">
+          <span class="label">Narration <span class="words ${tooLong ? 'warn' : ''}" data-words="${scene.id}">${words} words · ~${seconds}s${tooLong ? ` — too long for ${target}s` : ''}</span></span>
+          <textarea class="textarea" rows="3" data-scene-field="narration" data-scene-id="${scene.id}" placeholder="What the presenter says, in their own voice…">${esc(scene.narration)}</textarea>
+        </label>
+        <label class="field">
+          <span class="label">Visual direction</span>
+          <textarea class="textarea" rows="2" data-scene-field="visualPrompt" data-scene-id="${scene.id}" placeholder="Slow push-in, soft window light…">${esc(scene.visualPrompt || '')}</textarea>
+        </label>
+        <div class="stack" style="gap:12px">
+          <label class="field">
+            <span class="label">Camera move</span>
+            <input class="input" value="${esc(scene.camera || '')}" data-scene-field="camera" data-scene-id="${scene.id}" placeholder="slow dolly-in" />
+          </label>
+          <label class="field">
+            <span class="label">Shot length (4–30s)</span>
+            <input class="input" type="number" min="4" max="30" value="${esc(scene.duration || 8)}" data-scene-field="duration" data-scene-id="${scene.id}" />
+          </label>
+        </div>
+      </div>
+    </article>`;
+  }
+
+  function stepVoice() {
+    const list = scenes();
+    const presenterMode = project.script.settings.presenterMode !== false;
+    const ready = list.filter((s) => project.audio[s.id]?.url).length;
+    return `
+      <div class="between wrap" style="align-items:flex-start;gap:14px">
+        <div>
+          <h2 class="wizard-title">Record the narration</h2>
+          <p class="wizard-desc" style="margin-bottom:0">Record in the browser or upload pre-recorded audio. Each clip uses its own track for precise lip-sync. 2–30 seconds per scene; recording auto-stops at 30.</p>
+        </div>
+        <span class="badge ${ready === list.length && list.length ? 'completed' : 'draft'}">${ready}/${list.length} narrated</span>
+      </div>
+
+      ${
+        presenterMode
+          ? `<div class="callout info mt-3">${icon('mic')} In lip-sync mode every presenter scene needs audio. Scenes marked <strong>B-roll</strong> can stay silent. If you upload a long take, it is trimmed to 30 seconds.</div>`
+          : `<div class="callout mt-3">${icon('info')} B-roll mode is on, so audio is optional. Turn on presenter lip-sync in the Presenter step to use narration for lip movement.</div>`
+      }
+
+      ${
+        list.length
+          ? `<div class="mt-3">${list.map((scene, index) => voiceRow(scene, index)).join('')}</div>`
+          : `<div class="empty mt-3">
+              <div class="empty-icon">${icon('mic')}</div>
+              <h3>No scenes to narrate</h3>
+              <p>Generate or add scenes in the Script step first.</p>
+              <button class="btn" data-step="3">Go to script ${icon('right')}</button>
+            </div>`
+      }
+    `;
+  }
+
+  function voiceRow(scene, index) {
+    const audio = project.audio[scene.id];
+    const active = state.recScene === scene.id && state.recorder;
+    const presenter = sceneIsPresenter(scene);
+    return `<div class="voice-row" data-voice-row="${scene.id}">
+      <div class="voice-script">
+        <div class="flex" style="gap:7px">
+          <span class="scene-index">${index + 1}</span>
+          <strong>${esc(scene.room)}</strong>
+          <span class="badge ${presenter ? 'ready' : 'draft'}">${presenter ? 'lip-sync' : 'b-roll'}</span>
+          ${
+            audio?.url
+              ? `<span class="badge completed">${icon('check')} ${esc(fmtDuration(audio.duration))}</span>`
+              : presenter
+                ? '<span class="badge queued">needs audio</span>'
+                : ''
+          }
+        </div>
+        <p class="mt-1" style="color:var(--ink-2);font-size:12.5px;line-height:1.5">${esc(scene.narration || 'No narration text for this scene yet.')}</p>
+      </div>
+      <div class="voice-side">
+        ${
+          active
+            ? `<div class="audio-box">
+                <div class="between"><span class="flex small" style="gap:6px"><span class="rec-dot"></span> Recording</span><span class="timer" data-rec-timer="${scene.id}">0.0s</span></div>
+                <div class="level mt-2"><div class="level-fill" data-level="${scene.id}" style="width:0%"></div></div>
+              </div>
+              <button class="btn btn-danger btn-block" data-stop-rec>${icon('stop')} Stop &amp; use take</button>`
+            : audio?.url
+              ? `<div class="audio-box"><audio controls preload="metadata" src="${esc(audio.url)}"></audio></div>
+                <div class="flex" style="gap:6px">
+                  <button class="btn btn-sm grow" data-record="${scene.id}">${icon('mic')} Re-record</button>
+                  <button class="btn btn-sm" data-upload-audio="${scene.id}">${icon('upload')} Replace</button>
+                  <button class="btn btn-sm btn-icon btn-danger" data-remove-audio="${scene.id}" title="Remove audio">${icon('trash')}</button>
+                </div>
+                <span class="tiny faint">${esc(audio.source === 'recording' ? 'Recorded in browser' : `Uploaded: ${audio.name}`)}</span>`
+              : `<button class="btn btn-accent btn-block" data-record="${scene.id}">${icon('mic')} Record narration</button>
+                <button class="btn btn-block" data-upload-audio="${scene.id}">${icon('upload')} Upload audio file</button>
+                <span class="tiny faint">WAV, MP3, M4A or WebM · trimmed to 30s</span>`
+        }
+      </div>
+    </div>`;
+  }
+
+  function stepGenerate() {
+    const stats = projectStats(project);
+    const list = scenes();
+    const active = controller.activeClips().length;
+    const mock = Boolean(config?.mockMode);
+    return `
+      <div class="between wrap" style="align-items:flex-start;gap:14px">
+        <div>
+          <h2 class="wizard-title">Generate the clips</h2>
+          <p class="wizard-desc" style="margin-bottom:0">Each scene becomes one HD clip. Lip-sync scenes send the presenter portrait plus your narration to Seedance 2.5; b-roll scenes use property photos.</p>
+        </div>
+        <div class="flex wrap">
+          ${
+            project.paused
+              ? `<button class="btn btn-accent" data-resume>${icon('play')} Resume</button>`
+              : `<button class="btn" data-pause ${active ? '' : 'disabled'}>${icon('pause')} Pause</button>`
+          }
+          <button class="btn" data-retry-failed ${stats.failed ? '' : 'disabled'}>${icon('refresh')} Retry failed</button>
+        </div>
+      </div>
+
+      ${mock ? `<div class="callout mock mt-3">${icon('info')} Mock mode: clips simulate progress and finish without a video file. Add Higgsfield keys in the admin console to render real lip-synced video.</div>` : ''}
+      ${project.paused ? `<div class="callout warn mt-3">${icon('pause')} Generation is paused. Running provider jobs continue in the background; resume to keep polling and fan out the rest.</div>` : ''}
+
+      <div class="gen-toolbar mt-3">
+        <div class="grow">
+          <div class="between" style="margin-bottom:6px">
+            <span class="small" style="font-weight:650" data-gen-count>${stats.done} of ${stats.total} clips complete${stats.failed ? ` · ${stats.failed} failed` : ''}</span>
+            <span class="tiny faint">${esc(project.script.settings.resolution)} · ${esc(project.script.settings.aspectRatio)} · ${esc(project.script.settings.concurrency)} parallel</span>
+          </div>
+          <div class="progress-bar"><span data-gen-progress style="width:${stats.percent}%"></span></div>
+        </div>
+        <button class="btn btn-accent" data-start>${icon('sparkles')} ${stats.done ? 'Continue' : 'Generate all'}</button>
+      </div>
+
+      ${
+        list.length
+          ? `<div class="clip-grid">${list.map((scene, index) => clipCard(scene, index)).join('')}</div>`
+          : `<div class="empty mt-3">
+              <div class="empty-icon">${icon('film')}</div>
+              <h3>No scenes yet</h3>
+              <p>Add scenes and narration before generating clips.</p>
+              <button class="btn" data-step="3">Go to script ${icon('right')}</button>
+            </div>`
+      }
+    `;
+  }
+
+  function clipCard(scene, index) {
+    const clip = project.clips[scene.id];
+    const status = clip?.status || 'pending';
+    const presenter = sceneIsPresenter(scene);
+    const property = currentProperty();
+    const agent = currentAgent();
+    const photos = property?.photos || [];
+    const indexPhoto = photos.length ? photos[index % photos.length] : null;
+    const preview = presenter ? agent?.image || indexPhoto : indexPhoto || agent?.image;
+    const canCancel = ACTIVE_STATUSES.includes(status);
+    const canRetry = ['failed', 'nsfw', 'canceled'].includes(status);
+    const isMockDone = clip?.mock && status === 'completed' && !clip.videoUrl;
+
+    return `<article class="clip-card" data-clip="${scene.id}">
+      <div class="clip-media" style="aspect-ratio:${project.script.settings.aspectRatio === '9:16' ? '9/16' : '16/9'}">
+        ${
+          clip?.videoUrl
+            ? `<video src="${esc(clip.videoUrl)}" controls preload="metadata" poster="${esc(preview || '')}"></video>`
+            : preview
+              ? `<img src="${esc(preview)}" alt="" />`
+              : `<div class="fallback">${icon('image')} No reference image</div>`
+        }
+        ${status !== 'pending' ? `<span class="badge ${esc(status)}">${esc(String(status).replace(/_/g, ' '))}</span>` : ''}
+        ${clip?.mock ? '<span class="badge mock mockflag">mock</span>' : ''}
+      </div>
+      <div class="clip-body">
+        <div class="between" style="align-items:flex-start">
+          <div class="grow">
+            <div class="clip-room truncate">${index + 1}. ${esc(scene.room)}</div>
+            <div class="clip-narr">${esc(scene.narration || '')}</div>
+          </div>
+        </div>
+        <div class="clip-foot">
+          <div class="flex wrap" style="gap:5px">
+            <span class="chip">${presenter ? icon('mic') + ' Lip-sync' : icon('video') + ' B-roll'}</span>
+            <span class="chip">${esc(scene.duration || 8)}s</span>
+          </div>
+          <div class="flex" style="gap:4px">
+            ${canCancel ? `<button class="btn btn-sm" data-cancel-job="${scene.id}">Cancel</button>` : ''}
+            ${canRetry ? `<button class="btn btn-sm" data-retry-scene="${scene.id}">${icon('refresh')} Retry</button>` : ''}
+            ${clip?.videoUrl ? `<a class="btn btn-sm btn-icon" href="${esc(clip.videoUrl)}" target="_blank" rel="noopener" title="Open clip">${icon('external')}</a>` : ''}
+            ${isMockDone ? '<span class="tiny faint">Simulated render</span>' : ''}
+          </div>
+        </div>
+        ${clip?.error ? `<div class="callout warn mt-2" style="font-size:11px">${icon('alert')} ${esc(clip.error)}</div>` : ''}
+      </div>
+    </article>`;
+  }
+
+  function stepExport() {
+    const stats = projectStats(project);
+    const list = scenes();
+    const property = currentProperty();
+    const stitched = project.stitched;
+    const videoClips = list.filter((s) => project.clips[s.id]?.videoUrl);
+    const canStitch = videoClips.length >= 2;
+    const totalDuration = list.reduce((sum, s) => sum + (Number(project.clips[s.id]?.duration || s.duration) || 0), 0);
+
+    return `
+      <div class="between wrap" style="align-items:flex-start;gap:14px">
+        <div>
+          <h2 class="wizard-title">Review &amp; export</h2>
+          <p class="wizard-desc" style="margin-bottom:0">Stitch the clips into one continuous tour, or download each scene. The final file is rendered on the server with ffmpeg.</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn" data-download-project>${icon('download')} Project JSON</button>
+          <button class="btn" data-download-script>${icon('list')} Script</button>
+        </div>
+      </div>
+
+      <div class="stats" style="grid-template-columns:repeat(4,minmax(0,1fr));margin:18px 0 20px">
+        <div class="stat accent"><div class="stat-label">Scenes</div><div class="stat-value">${stats.total}</div></div>
+        <div class="stat"><div class="stat-label">Rendered</div><div class="stat-value">${stats.done}</div></div>
+        <div class="stat"><div class="stat-label">Tour length</div><div class="stat-value" style="font-size:24px">${fmtDuration(totalDuration)}</div></div>
+        <div class="stat"><div class="stat-label">Property</div><div class="stat-value" style="font-size:18px;font-family:var(--sans);font-weight:650;line-height:1.3">${esc(property?.title || '—')}</div></div>
+      </div>
+
+      ${
+        stitched
+          ? `<div class="result-box">
+              <div class="between">
+                <div><strong>${icon('check')} Final tour ready</strong><div class="small muted">${esc(stitched.filename)} · ${esc(fmtBytes(stitched.size))} · ${stitched.clips} clips</div></div>
+                <a class="btn btn-accent" href="${esc(stitched.url)}" download="${esc(stitched.filename)}">${icon('download')} Download MP4</a>
+              </div>
+              <video src="${esc(stitched.url)}" controls preload="metadata"></video>
+            </div>`
+          : `<div class="gen-toolbar">
+              <div class="grow small">${canStitch ? `${videoClips.length} rendered clips are ready to stitch in scene order.` : 'At least two rendered clips with video files are needed to stitch a tour.'}</div>
+              <button class="btn btn-accent" data-stitch ${canStitch ? '' : 'disabled'}>${icon('scissors')} Stitch final tour</button>
+            </div>`
+      }
+
+      ${
+        !config?.features?.stitch
+          ? `<div class="callout warn mt-2">${icon('alert')} ffmpeg is not installed on this server, so stitching will return an error. Install it (<span class="code">sudo apt-get install -y ffmpeg</span>) and restart the server. You can still download each clip below.</div>`
+          : ''
+      }
+
+      <h3 class="section-title mt-4 mb-2">Scene timeline</h3>
+      <div class="timeline">
+        ${list
+          .map((scene, index) => {
+            const clip = project.clips[scene.id];
+            const preview = project.audio[scene.id] ? null : null;
+            const propertyPhotos = property?.photos || [];
+            const thumb = clip?.posterUrl || (sceneIsPresenter(scene) ? currentAgent()?.image : propertyPhotos[index % Math.max(1, propertyPhotos.length)]);
+            void preview;
+            return `<div class="timeline-row" data-timeline="${scene.id}">
+              <div class="timeline-reorder">
+                <button class="btn btn-sm btn-icon btn-ghost" data-move-scene="${scene.id}:up" ${index === 0 ? 'disabled' : ''}>${icon('up')}</button>
+                <button class="btn btn-sm btn-icon btn-ghost" data-move-scene="${scene.id}:down" ${index === list.length - 1 ? 'disabled' : ''}>${icon('down')}</button>
+              </div>
+              <div class="timeline-thumb">
+                ${thumb ? `<img src="${esc(thumb)}" alt="" />` : ''}
+                <span class="num">${index + 1}</span>
+              </div>
+              <div class="grow">
+                <div class="clip-room">${esc(scene.room)}</div>
+                <div class="small muted truncate">${esc(scene.narration || '')}</div>
+                <div class="flex wrap mt-1" style="gap:5px">
+                  ${statusBadge(clip?.status || 'pending', { mock: clip?.mock })}
+                  <span class="chip">${esc(scene.duration || 8)}s</span>
+                  ${project.audio[scene.id]?.url ? `<span class="chip">${icon('music')} narrated</span>` : ''}
+                </div>
+              </div>
+              <div class="row-actions flex" style="gap:5px">
+                ${clip?.videoUrl ? `<a class="btn btn-sm" href="${esc(clip.videoUrl)}" target="_blank" rel="noopener" download>${icon('download')} Clip</a>` : ''}
+                ${['failed', 'nsfw', 'canceled'].includes(clip?.status) ? `<button class="btn btn-sm" data-retry-scene="${scene.id}">${icon('refresh')} Retry</button>` : ''}
+              </div>
+            </div>`;
+          })
+          .join('') || '<p class="small muted">No scenes yet.</p>'}
+      </div>
+    `;
+  }
+
+  function refreshGenerationUI() {
+    if (state.step === 6) {
+      paint();
+      return;
+    }
+    if (state.step !== 5) return;
+
+    const stats = projectStats(project);
+    const count = root.querySelector('[data-gen-count]');
+    if (count) count.textContent = `${stats.done} of ${stats.total} clips complete${stats.failed ? ` · ${stats.failed} failed` : ''}`;
+    const progress = root.querySelector('[data-gen-progress]');
+    if (progress) progress.style.width = `${stats.percent}%`;
+
+    for (const scene of scenes()) {
+      const el = root.querySelector(`[data-clip="${scene.id}"]`);
+      if (el) {
+        const temp = document.createElement('div');
+        temp.innerHTML = clipCard(scene, scenes().indexOf(scene));
+        const next = temp.firstElementChild;
+        if (next) el.replaceWith(next);
+      }
+    }
+
+    const retry = root.querySelector('[data-retry-failed]');
+    if (retry) retry.disabled = !stats.failed;
+    const pause = root.querySelector('[data-pause]');
+    if (pause) pause.disabled = !controller.activeClips().length;
+  }
+
+  function paintStepBodyOnly() {
+    const body = root.querySelector('[data-step-body]');
+    if (body) body.innerHTML = stepBody();
+  }
+
+  function paint() {
+    if (state.stopped) return;
+    root.innerHTML = shell();
+  }
+
+  // ── Wizard actions ───────────────────────────────────────────────────
+  async function setStep(next) {
+    state.step = clamp(next, 1, 6);
+    project.step = state.step;
+    await save();
+    paint();
+  }
+
+  async function selectProperty(id) {
+    project.propertyId = id;
+    const property = properties.find((p) => p.id === id);
+    if (property && isDefaultTitle(project.title)) project.title = `${property.title} tour`;
+    await save();
+    paint();
+  }
+
+  async function selectAgent(id) {
+    project.agentId = id === 'none' ? null : id;
+    await save();
+    paint();
+  }
+
+  function findScene(id) {
+    return scenes().find((s) => s.id === id);
+  }
+
+  async function moveScene(id, direction) {
+    const list = scenes();
+    const index = list.findIndex((s) => s.id === id);
+    const target = direction === 'up' ? index - 1 : index + 1;
+    if (index < 0 || target < 0 || target >= list.length) return;
+    [list[index], list[target]] = [list[target], list[index]];
+    await save();
+    paint();
+  }
+
+  async function deleteScene(id) {
+    if (!(await confirmDialog({ title: 'Delete this scene?', message: 'The script line, narration audio reference and generated clip for this scene will be removed.', confirmLabel: 'Delete scene', danger: true }))) return;
+    project.script.scenes = scenes().filter((s) => s.id !== id);
+    delete project.clips[id];
+    delete project.audio[id];
+    await save();
+    paint();
+  }
+
+  async function stitchTour() {
+    const list = scenes();
+    const urls = list.map((s) => project.clips[s.id]?.videoUrl).filter(Boolean);
+    if (urls.length < 2) return toast('At least two rendered clips are needed', 'err');
+    const btn = root.querySelector('[data-stitch]');
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner light"></span> Stitching…';
+    }
+    try {
+      const result = await api.stitch({ urls, title: project.title });
+      project.stitched = result;
+      project.status = 'completed';
+      project.completedAt = new Date().toISOString();
+      await save();
+      toast('Final tour stitched', 'ok');
+      paint();
+    } catch (err) {
+      toast(err.code === 'NO_FFMPEG' ? 'ffmpeg is not installed on the server, so the tour cannot be stitched yet.' : err.message, 'err', 9000);
+      if (btn) {
+        btn.disabled = false;
+        btn.innerHTML = `${icon('scissors')} Stitch final tour`;
+      }
+    }
+  }
+
+  function downloadScript() {
+    const property = currentProperty();
+    const agent = currentAgent();
+    const lines = [
+      `VITOUR — ${project.title || 'Property tour'}`,
+      property ? `${property.title}${property.address ? ` · ${property.address}` : ''}` : '',
+      agent ? `Presenter: ${agent.name}${agent.role ? ` (${agent.role})` : ''}` : '',
+      property ? `Price: ${property.price || '—'} · ${property.beds || '—'} bd · ${property.baths || '—'} ba · ${property.sqft || '—'} sq ft` : '',
+      '',
+      ...scenes().flatMap((s, i) => [
+        `SCENE ${i + 1} — ${s.room} (${s.duration || 8}s)`,
+        s.narration || '',
+        s.visualPrompt ? `Visual: ${s.visualPrompt}` : '',
+        '',
+      ]),
+    ].filter((line) => line !== undefined);
+    downloadText(`${safeFileName(project.title)}-script.txt`, lines.join('\n'));
+  }
+
+  function downloadProject() {
+    downloadText(`${safeFileName(project.title)}.json`, JSON.stringify(project, null, 2), 'application/json');
+  }
+
+  // ── Event wiring (attached once per mount) ───────────────────────────
+  root.addEventListener('click', async (e) => {
+    const stepBtn = e.target.closest('[data-step]');
+    if (stepBtn) return setStep(Number(stepBtn.dataset.step));
+
+    if (e.target.closest('[data-back]')) return go('/');
+    if (e.target.closest('[data-next]')) return setStep(state.step + 1);
+    if (e.target.closest('[data-prev]')) return setStep(state.step - 1);
+
+    const propBtn = e.target.closest('[data-select-property]');
+    if (propBtn) return selectProperty(propBtn.dataset.selectProperty);
+
+    if (e.target.closest('[data-add-property]')) {
+      const created = await propertyModal();
+      if (created) {
+        properties = await dbGetAllSafe('properties');
+        project.propertyId = created.id;
+        await save();
+        paint();
+      }
+      return;
+    }
+    const editProp = e.target.closest('[data-edit-property]');
+    if (editProp) {
+      const existing = properties.find((p) => p.id === editProp.dataset.editProperty);
+      const updated = await propertyModal(existing);
+      if (updated) {
+        properties = await dbGetAllSafe('properties');
+        paint();
+      }
+      return;
+    }
+
+    const agentBtn = e.target.closest('[data-select-agent]');
+    if (agentBtn) return selectAgent(agentBtn.dataset.selectAgent);
+
+    if (e.target.closest('[data-add-agent]')) {
+      const created = await agentModal();
+      if (created) {
+        agents = await dbGetAllSafe('agents');
+        project.agentId = created.id;
+        await save();
+        paint();
+      }
+      return;
+    }
+    const editAgent = e.target.closest('[data-edit-agent]');
+    if (editAgent) {
+      const existing = agents.find((a) => a.id === editAgent.dataset.editAgent);
+      const updated = await agentModal(existing);
+      if (updated) {
+        agents = await dbGetAllSafe('agents');
+        paint();
+      }
+      return;
+    }
+
+    if (e.target.closest('[data-gen-script]')) return generateScript();
+
+    if (e.target.closest('[data-add-scene]')) {
+      scenes().push({
+        id: uid(),
+        room: 'New room',
+        narration: '',
+        visualPrompt: '',
+        camera: 'slow push-in',
+        duration: Number(project.script.settings.duration) || 8,
+        presenter: undefined,
+      });
+      await save();
+      paint();
+      return;
+    }
+
+    const delBtn = e.target.closest('[data-del-scene]');
+    if (delBtn) return deleteScene(delBtn.dataset.delScene);
+
+    const moveBtn = e.target.closest('[data-move-scene]');
+    if (moveBtn) {
+      const [id, direction] = moveBtn.dataset.moveScene.split(':');
+      return moveScene(id, direction);
+    }
+
+    // Voice.
+    const recBtn = e.target.closest('[data-record]');
+    if (recBtn) return startRecording(recBtn.dataset.record);
+    if (e.target.closest('[data-stop-rec]')) return stopRecording();
+
+    const uploadAudio = e.target.closest('[data-upload-audio]');
+    if (uploadAudio) {
+      const input = root.querySelector('[data-audio-input]');
+      input.dataset.scene = uploadAudio.dataset.uploadAudio;
+      input.value = '';
+      input.click();
+      return;
+    }
+
+    const removeAudio = e.target.closest('[data-remove-audio]');
+    if (removeAudio) {
+      delete project.audio[removeAudio.dataset.removeAudio];
+      await save();
+      paintStepBodyOnly();
+      toast('Narration removed', 'ok');
+      return;
+    }
+
+    // Generation.
+    if (e.target.closest('[data-start]')) {
+      if (!scenes().length) return toast('Add scenes first', 'err');
+      const presenter = project.script.settings.presenterMode !== false;
+      if (presenter) {
+        const missing = scenes().filter((s) => sceneIsPresenter(s) && !project.audio[s.id]?.url);
+        if (missing.length) {
+          toast(`${missing.length} lip-sync scene${missing.length === 1 ? '' : 's'} still need narration audio. Generate the rest, or record them first.`, 'info', 8000);
+        }
+        if (!currentAgent()?.image) {
+          toast('The selected presenter has no portrait, so lip-sync scenes will fall back to property photos. Add a portrait for precise lip-sync.', 'info', 8000);
+        }
+      }
+      return controller.start();
+    }
+    if (e.target.closest('[data-pause]')) return controller.pause();
+    if (e.target.closest('[data-resume]')) return controller.start();
+
+    const retryScene = e.target.closest('[data-retry-scene]');
+    if (retryScene) {
+      delete project.clips[retryScene.dataset.retryScene];
+      await save();
+      project.paused = false;
+      project.autoRun = true;
+      await controller.start();
+      return;
+    }
+
+    if (e.target.closest('[data-retry-failed]')) {
+      for (const scene of scenes()) {
+        if (['failed', 'nsfw', 'canceled'].includes(project.clips[scene.id]?.status)) delete project.clips[scene.id];
+      }
+      await save();
+      return controller.start();
+    }
+
+    const cancelBtn = e.target.closest('[data-cancel-job]');
+    if (cancelBtn) {
+      const scene = findScene(cancelBtn.dataset.cancelJob);
+      const clip = project.clips[scene?.id];
+      if (!clip?.jobId) return;
+      try {
+        const { job } = await api.cancelJob(clip.jobId);
+        Object.assign(clip, { status: job.status, updatedAt: new Date().toISOString() });
+        await save();
+        refreshGenerationUI();
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+      return;
+    }
+
+    if (e.target.closest('[data-stitch]')) return stitchTour();
+    if (e.target.closest('[data-download-script]')) return downloadScript();
+    if (e.target.closest('[data-download-project]')) return downloadProject();
+  });
+
+  root.addEventListener('input', (e) => {
+    const title = e.target.closest('[data-project-title]');
+    if (title) {
+      project.title = title.value;
+      saveSoon();
+      return;
+    }
+
+    const setting = e.target.closest('[data-setting]');
+    if (setting) {
+      const key = setting.dataset.setting;
+      let value = setting.value;
+      if (['sceneCount', 'duration'].includes(key)) value = Number(value);
+      if (key === 'sceneCount') value = clamp(value, 3, 12);
+      if (key === 'duration') value = clamp(value, 4, 30);
+      project.script.settings[key] = value;
+      saveSoon();
+      return;
+    }
+
+    const field = e.target.closest('[data-scene-field]');
+    if (field) {
+      const scene = findScene(field.dataset.sceneId);
+      if (!scene) return;
+      const key = field.dataset.sceneField;
+      if (key === 'presenter') {
+        scene.presenter = field.checked;
+        const label = field.parentElement?.querySelector('.switch-label');
+        if (label) label.textContent = field.checked ? 'Lip-sync' : 'B-roll';
+      } else if (key === 'duration') {
+        scene.duration = clamp(field.value, 4, 30);
+      } else {
+        scene[key] = field.value;
+      }
+      if (key === 'narration') {
+        const words = wordCount(field.value);
+        const seconds = estimateSeconds(field.value);
+        const target = Number(scene.duration) || project.script.settings.duration;
+        const badge = root.querySelector(`[data-words="${scene.id}"]`);
+        if (badge) {
+          badge.textContent = `${words} words · ~${seconds}s${seconds > target + 2.5 ? ` — too long for ${target}s` : ''}`;
+          badge.classList.toggle('warn', seconds > target + 2.5);
+        }
+      }
+      saveSoon();
+    }
+  });
+
+  root.addEventListener('change', async (e) => {
+    const presenterToggle = e.target.closest('[data-presenter-mode]');
+    if (presenterToggle) {
+      project.script.settings.presenterMode = presenterToggle.checked;
+      await save();
+      paint();
+      return;
+    }
+
+    const audioInput = e.target.closest('[data-audio-input]');
+    if (audioInput) {
+      const sceneId = audioInput.dataset.scene;
+      const file = audioInput.files?.[0];
+      audioInput.value = '';
+      if (!file || !sceneId) return;
+      try {
+        toast('Preparing audio…', 'info', 1800);
+        const { blob, duration, truncated } = await audioFileToWav(file, 30);
+        if (truncated) toast('Audio was trimmed to 30 seconds to match the provider limit.', 'info', 6000);
+        await storeAudio(sceneId, blob, `narration-${sceneId.slice(0, 6)}.wav`, duration, 'upload');
+      } catch (err) {
+        toast(err.message, 'err', 7000);
+      }
+    }
+  });
+
+  // ── Mount ────────────────────────────────────────────────────────────
+  paint();
+  controller.attachIfActive();
+
+  return () => {
+    state.stopped = true;
+    controller.stop();
+    clearTimeout(state.saveTimer);
+    try {
+      state.recorder?.cancel();
+    } catch {
+      /* noop */
+    }
+  };
+}
+
+// Local helper so a single failed DB read never blocks the wizard.
+async function dbGetAllSafe(storeName) {
+  try {
+    return await dbGetAll(storeName);
+  } catch {
+    return [];
+  }
+}
