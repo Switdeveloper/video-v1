@@ -47,6 +47,25 @@ Open <http://127.0.0.1:8787>. The app boots in **mock mode** when no Higgsfield 
 
 Keys can also be supplied through `.env` on first run; the admin console is the preferred way to rotate them.
 
+### Opening the app from another device
+
+`127.0.0.1` means "this machine". On a phone or laptop it points at the phone/laptop, not at the server. The app also binds to `127.0.0.1` by default (`HOST`), so it only accepts local connections.
+
+**Recommended — SSH tunnel.** Keeps the app private and gives the browser a secure `localhost` origin, so microphone recording works:
+
+```bash
+# Run on your own device, keep the session open
+ssh -N -L 8787:127.0.0.1:8787 <server-user>@<server-ip>
+```
+
+Then open <http://127.0.0.1:8787> on your device.
+
+**Same-LAN access.** Set `HOST=0.0.0.0` in `.env`, restart, allow TCP 8787 in the host firewall, and browse to `http://<server-lan-ip>:8787`. A cloud VM also needs the port opened in its security group.
+
+> Exposing the app directly is risky: the main API has no user login, so anyone who can reach it can spend your provider credits. Prefer the SSH tunnel, or put the app behind HTTPS and authentication (Caddy/nginx) before opening a port.
+
+Browsers only allow microphone capture on `localhost` or HTTPS. Over plain `http://<lan-ip>` narration recording is blocked — upload an audio file instead, or use the tunnel/HTTPS.
+
 ---
 
 ## Environment variables
