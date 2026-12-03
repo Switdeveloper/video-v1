@@ -42,7 +42,7 @@ Open <http://127.0.0.1:8787>. The app boots in **mock mode** when no Higgsfield 
 
 1. Sign in at `/#/admin` with `ADMIN_PASSWORD`.
 2. Paste your Higgsfield **key ID** and **key secret** (from the Higgsfield console).
-3. Add an **ElevenLabs** key for AI narration, choose a default voice, and optionally add an **OpenRouter** key for AI-written scripts.
+3. Add an **ElevenLabs** key for AI narration, choose a default voice, and optionally add an **OpenRouter** key for AI-written scripts. The default script model is `openrouter/free` (OpenRouter’s free-model router); change it in the admin console if you want a specific model.
 4. Test each connection, save, and reload.
 
 Keys can also be supplied through `.env` on first run; the admin console is the preferred way to rotate them.

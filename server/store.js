@@ -147,7 +147,7 @@ function maskSecret(value, visible = 4) {
 const DEFAULT_MODELS = {
   script: {
     provider: 'openrouter',
-    model: 'openai/gpt-4o-mini',
+    model: 'openrouter/free',
     temperature: 0.7,
     maxTokens: 4096,
   },
