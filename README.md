@@ -111,6 +111,8 @@ In **Presenters → Add presenter** (or **Edit**), the optional **Voice input** 
 
 As soon as the sample is submitted the modal shows an explicit receipt with the file name, duration/size and a **Sample received** badge. The server saves the audio under `data/uploads/` and sends it to `POST /v1/voices/add` on ElevenLabs (instant voice cloning). The returned voice ID is written to `presenter.voiceId`, and the presenter card shows **Cloned voice**. That ID is used automatically on every `/api/tts` call and therefore on the Seedance lip-sync render; no manual voice selection is needed.
 
+Once cloning succeeds, VITOUR automatically synthesizes a short test line with the cloned voice through ElevenLabs and shows an inline player in the receipt. Edit the sample text if needed, listen to the result, and press **Regenerate sample** as many times as you like before saving. If the voice does not match, re-record or upload a cleaner sample and clone it again; the old test sample is cleared when the voice ID changes.
+
 If no ElevenLabs key is configured, or cloning fails, the sample and receipt are still kept. Add/fix the key in the admin console and use **Clone voice** on the presenter to retry without re-recording. The manual **ElevenLabs voice** field remains as an override and fallback.
 
 ---

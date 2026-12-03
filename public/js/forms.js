@@ -172,6 +172,7 @@ export function propertyModal(existing = null) {
 
 const MAX_PRESENTER_SAMPLE_SECONDS = 60;
 const MAX_PRESENTER_SAMPLE_BYTES = 25 * 1024 * 1024;
+const DEFAULT_VOICE_TEST_TEXT = 'Welcome to this property tour. I’m delighted to show you around and highlight the details that make this home special.';
 
 function voiceSampleStatus(value) {
   const sample = value.voiceSample;
@@ -196,6 +197,26 @@ function voiceSampleStatus(value) {
       ? esc(clone?.message || 'The sample is saved, but ElevenLabs could not clone it. Try again after checking the API key.')
       : esc(clone?.message || 'Add an ElevenLabs key in the admin console, then clone this sample.');
 
+  const preview = value.voicePreview;
+  const previewMatches = cloned && preview?.voiceId === clone.voiceId && preview?.url;
+  const previewBlock = cloned
+    ? `<div class="voice-test-block" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--line)">
+        <div class="between wrap" style="gap:8px;margin-bottom:8px">
+          <div>
+            <strong class="small">Test the cloned voice</strong>
+            <div class="tiny muted">Generate a sample with ElevenLabs to confirm it sounds right before saving.</div>
+          </div>
+          <button type="button" class="btn btn-sm ${previewMatches ? '' : 'btn-accent'}" data-generate-voice-test>${icon(previewMatches ? 'refresh' : 'play')} ${previewMatches ? 'Regenerate sample' : 'Generate sample'}</button>
+        </div>
+        <label class="field full" style="margin:0">
+          <span class="label">Sample text</span>
+          <textarea class="textarea" rows="2" data-voice-test-text placeholder="Type a short sample for the cloned voice…">${esc(preview?.text || DEFAULT_VOICE_TEST_TEXT)}</textarea>
+        </label>
+        <div data-voice-test-status class="tiny muted" style="margin-top:8px">${previewMatches ? `Last sample generated ${esc(new Date(preview.generatedAt || Date.now()).toLocaleString())}.` : 'No test sample generated yet.'}</div>
+        <audio data-voice-test-audio controls preload="none" class="voice-sample-audio ${previewMatches ? '' : 'hidden'}" style="margin-top:8px" ${previewMatches ? `src="${esc(preview.url)}"` : ''}></audio>
+      </div>`
+    : '';
+
   return `<div class="voice-receipt">
     <div class="between wrap" style="gap:8px">
       <div><strong>${esc(sample.name)}</strong> <span class="tiny muted">received and saved on the server</span></div>
@@ -207,6 +228,7 @@ function voiceSampleStatus(value) {
       ${cloned ? '' : `<button type="button" class="btn btn-sm" data-clone-voice>${icon('sparkles')} Clone voice</button>`}
       <button type="button" class="btn btn-sm btn-ghost" data-remove-voice>Remove sample</button>
     </div>
+    ${previewBlock}
   </div>`;
 }
 
@@ -395,6 +417,7 @@ export async function agentModal(existing = null) {
 
         const applyCloneResult = (result) => {
           if (result.cloned && result.voiceId) {
+            const previousId = value.voiceClone?.voiceId;
             value.voiceId = result.voiceId;
             const input = root.querySelector('[data-field="voiceId"]');
             if (input) input.value = result.voiceId;
@@ -406,6 +429,7 @@ export async function agentModal(existing = null) {
               sampleMediaId: value.voiceSample?.mediaId || null,
               clonedAt: new Date().toISOString(),
             };
+            if (previousId !== result.voiceId) value.voicePreview = null;
           } else {
             value.voiceClone = {
               status: result.reason === 'clone_failed' || result.reason === 'invalid_key' ? 'failed' : 'pending',
@@ -415,8 +439,65 @@ export async function agentModal(existing = null) {
               sampleMediaId: value.voiceSample?.mediaId || null,
               checkedAt: new Date().toISOString(),
             };
+            value.voicePreview = null;
           }
         };
+
+        async function generateVoiceTest({ announce = true } = {}) {
+          const voiceId = value.voiceClone?.status === 'cloned' ? value.voiceClone.voiceId : value.voiceId;
+          if (!voiceId) {
+            if (announce) toast('Clone the voice before generating a sample.', 'err');
+            return null;
+          }
+          const text = root.querySelector('[data-voice-test-text]')?.value.trim() || DEFAULT_VOICE_TEST_TEXT;
+          if (text.length < 8) {
+            if (announce) toast('Enter a short sentence for the test sample.', 'err');
+            return null;
+          }
+
+          const busyBtn = root.querySelector('[data-generate-voice-test]');
+          if (busyBtn) {
+            busyBtn.disabled = true;
+            busyBtn.innerHTML = `${icon('refresh')} Generating…`;
+          }
+          const statusEl = root.querySelector('[data-voice-test-status]');
+          if (statusEl) statusEl.textContent = 'Generating sample with ElevenLabs…';
+
+          let ok = false;
+          try {
+            const result = await api.tts({ text, voiceId });
+            value.voicePreview = {
+              mediaId: result.media?.id || null,
+              url: result.media?.url || '',
+              text,
+              voiceId,
+              model: result.model || '',
+              generatedAt: new Date().toISOString(),
+            };
+            repaintVoice();
+            ok = true;
+            const audio = root.querySelector('[data-voice-test-audio]');
+            if (audio?.src) {
+              const played = audio.play();
+              if (played && typeof played.catch === 'function') played.catch(() => {});
+            }
+            if (announce) toast('Voice sample generated. Listen and regenerate if needed.', 'ok', 5000);
+            return result;
+          } catch (err) {
+            const el = root.querySelector('[data-voice-test-status]');
+            if (el) el.textContent = `Could not generate sample: ${err.message}`;
+            if (announce) toast(`Voice sample generation failed: ${err.message}`, 'err', 7000);
+            return null;
+          } finally {
+            if (!ok) {
+              const btn = root.querySelector('[data-generate-voice-test]');
+              if (btn) {
+                btn.disabled = false;
+                btn.innerHTML = `${icon('play')} ${value.voicePreview?.url ? 'Regenerate sample' : 'Generate sample'}`;
+              }
+            }
+          }
+        }
 
         const submitVoiceSample = async (file, knownDuration = 0) => {
           if (voiceBusy) return;
@@ -435,6 +516,7 @@ export async function agentModal(existing = null) {
 
           voiceBusy = true;
           repaintVoice();
+          let cloned = false;
           try {
             const presenterName = readField(root, 'name') || 'Presenter';
             const result = await api.presenterVoice(file, presenterName, readField(root, 'bio').slice(0, 400));
@@ -448,18 +530,23 @@ export async function agentModal(existing = null) {
               receivedAt: result.media.createdAt || new Date().toISOString(),
             };
             applyCloneResult(result);
-            toast(
-              result.cloned
-                ? 'Voice sample received — cloned voice ID assigned to this presenter.'
-                : 'Voice sample received and saved on the server.',
-              result.cloned ? 'ok' : 'info',
-              6000
-            );
+            cloned = Boolean(result.cloned && result.voiceId);
+            if (!cloned) toast('Voice sample received and saved on the server.', 'info', 6000);
           } catch (err) {
             toast(`Voice sample upload failed: ${err.message}`, 'err', 7000);
           } finally {
             voiceBusy = false;
             repaintVoice();
+          }
+          if (cloned) {
+            const preview = await generateVoiceTest({ announce: false });
+            toast(
+              preview
+                ? 'Voice cloned and a test sample is ready — listen and regenerate if needed.'
+                : 'Voice cloned. Generate a sample to confirm the match.',
+              preview ? 'ok' : 'info',
+              7000
+            );
           }
         };
 
@@ -562,13 +649,14 @@ export async function agentModal(existing = null) {
             if (!value.voiceSample?.mediaId) return toast('Upload or record a voice sample first.', 'err');
             voiceBusy = true;
             repaintVoice();
+            let cloned = false;
             try {
               const result = await api.clonePresenterVoice(
                 value.voiceSample.mediaId,
                 readField(root, 'name') || 'Presenter'
               );
               applyCloneResult({ ...result, cloned: true });
-              toast('Voice cloned — the new voice ID is assigned to this presenter.', 'ok', 6000);
+              cloned = Boolean(result.voiceId);
             } catch (err) {
               value.voiceClone = {
                 status: 'failed',
@@ -577,11 +665,29 @@ export async function agentModal(existing = null) {
                 sampleMediaId: value.voiceSample.mediaId,
                 checkedAt: new Date().toISOString(),
               };
+              value.voicePreview = null;
               toast(`Voice cloning failed: ${err.message}`, 'err', 7000);
             } finally {
               voiceBusy = false;
               repaintVoice();
             }
+            if (cloned) {
+              const preview = await generateVoiceTest({ announce: false });
+              toast(
+                preview
+                  ? 'Voice cloned and a test sample is ready — listen and regenerate if needed.'
+                  : 'Voice cloned. Generate a sample to confirm the match.',
+                preview ? 'ok' : 'info',
+                7000
+              );
+            }
+            return;
+          }
+
+          const testBtn = e.target.closest('[data-generate-voice-test]');
+          if (testBtn) {
+            if (voiceBusy || testBtn.disabled) return;
+            await generateVoiceTest();
             return;
           }
 
@@ -590,6 +696,7 @@ export async function agentModal(existing = null) {
             const clonedId = value.voiceClone?.status === 'cloned' ? value.voiceClone.voiceId : '';
             value.voiceSample = null;
             value.voiceClone = null;
+            value.voicePreview = null;
             if (clonedId && value.voiceId === clonedId) {
               value.voiceId = '';
               const input = root.querySelector('[data-field="voiceId"]');
