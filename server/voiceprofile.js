@@ -121,6 +121,41 @@ function encodePcm16Wav(samples, sampleRate = 24000) {
   return Buffer.concat([header, data]);
 }
 
+// Leading/trailing room silence is not delivery. Trimming it keeps pause ratio
+// and syllable rate focused on the presenter's actual speech, which otherwise
+// makes short recordings look slow and under-matched.
+function trimSilence(samples, sampleRate) {
+  const block = Math.max(1, Math.round(sampleRate * 0.02));
+  const count = Math.floor(samples.length / block);
+  if (count < 3) return samples;
+
+  const levels = new Float64Array(count);
+  let peak = 0;
+  for (let b = 0; b < count; b += 1) {
+    let sum = 0;
+    for (let i = 0; i < block; i += 1) {
+      const value = samples[b * block + i] || 0;
+      sum += value * value;
+    }
+    const rms = Math.sqrt(sum / block);
+    levels[b] = rms;
+    if (rms > peak) peak = rms;
+  }
+  if (peak < 0.004) return samples;
+
+  const threshold = Math.max(0.002, peak * 0.04);
+  let first = 0;
+  while (first < count && levels[first] < threshold) first += 1;
+  let last = count - 1;
+  while (last > first && levels[last] < threshold) last -= 1;
+  if (first === 0 && last === count - 1) return samples;
+
+  const padding = Math.round(sampleRate * 0.12);
+  const start = Math.max(0, first * block - padding);
+  const end = Math.min(samples.length, (last + 1) * block + padding);
+  return end - start >= sampleRate * 0.4 ? samples.subarray(start, end) : samples;
+}
+
 function flattenToMono(wav) {
   const { samples, sampleRate } = wav;
   const seconds = Math.min(MAX_ANALYZE_SECONDS, samples.length / sampleRate);
@@ -440,7 +475,7 @@ function analyzeBuffer(buffer, options = {}) {
     };
   }
 
-  const mono = flattenToMono(wav);
+  const mono = trimSilence(flattenToMono(wav), ANALYSIS_RATE);
   if (mono.length < ANALYSIS_RATE * 1.5) {
     return {
       supported: false,
