@@ -12,7 +12,7 @@ import {
   fmtDuration,
   icon,
 } from './core.js';
-import { VoiceRecorder, audioDuration } from './voice.js';
+import { VoiceRecorder, audioDuration, microphoneStatus } from './voice.js';
 
 function field({ label, name, value = '', type = 'text', placeholder = '', full = false, required = false, rows = 0, hint = '' }) {
   const input =
@@ -217,6 +217,8 @@ export async function agentModal(existing = null) {
   } catch {
     voices = [];
   }
+  const mic = microphoneStatus();
+  const origin = typeof location !== 'undefined' ? location.origin : 'this address';
 
   return new Promise((resolve) => {
     const value = existing
@@ -283,10 +285,10 @@ export async function agentModal(existing = null) {
               <span class="voice-source-title">Upload audio</span>
               <span class="voice-source-sub">WAV, MP3, M4A or WebM</span>
             </button>
-            <button type="button" class="voice-source" data-voice-mode="record">
+            <button type="button" class="voice-source ${mic.available ? '' : 'voice-source-limited'}" data-voice-mode="record">
               <span class="voice-source-icon">${icon('mic')}</span>
               <span class="voice-source-title">Record direct</span>
-              <span class="voice-source-sub">Use this device’s microphone</span>
+              <span class="voice-source-sub">${mic.available ? 'Use this device’s microphone' : 'Needs HTTPS or localhost'}</span>
             </button>
           </div>
           <input type="file" accept="audio/*" data-voice-file class="hidden" />
@@ -295,14 +297,33 @@ export async function agentModal(existing = null) {
             <span class="hint">Read naturally for 10–60 seconds. After upload the sample is sent to ElevenLabs and the returned voice ID is assigned to this presenter.</span>
           </div>
           <div class="voice-sample-panel hidden" data-voice-panel="record">
-            <div class="record-row">
-              <span class="rec-dot hidden" data-record-dot></span>
-              <button type="button" class="btn btn-sm btn-accent" data-record-start>${icon('mic')} Start recording</button>
-              <button type="button" class="btn btn-sm btn-danger hidden" data-record-stop>${icon('stop')} Stop & save</button>
-              <span class="timer" data-record-timer>0:00</span>
-            </div>
-            <div class="level"><div class="level-fill" data-record-level></div></div>
-            <span class="hint">Speak for at least 10 seconds. Recording stops automatically at 60 seconds.</span>
+            ${
+              mic.available
+                ? `<div class="record-row">
+                    <span class="rec-dot hidden" data-record-dot></span>
+                    <button type="button" class="btn btn-sm btn-accent" data-record-start>${icon('mic')} Start recording</button>
+                    <button type="button" class="btn btn-sm btn-danger hidden" data-record-stop>${icon('stop')} Stop & save</button>
+                    <span class="timer" data-record-timer>0:00</span>
+                  </div>
+                  <div class="level"><div class="level-fill" data-record-level></div></div>
+                  <span class="hint">Speak for at least 10 seconds. Recording stops automatically at 60 seconds.</span>`
+                : `<div class="callout warn voice-mic-warning">
+                    ${icon('alert')}
+                    <div>
+                      <strong>Microphone blocked on this address.</strong>
+                      <div class="small" style="margin-top:3px">Browsers only allow <code>getUserMedia</code> on HTTPS or localhost. This page is open at <span class="mono">${esc(origin)}</span> over plain HTTP, so direct recording is unavailable.</div>
+                      <div class="flex wrap" style="gap:6px;margin-top:8px">
+                        <button type="button" class="btn btn-sm btn-accent" data-use-upload>${icon('upload')} Upload audio instead</button>
+                      </div>
+                      <details class="mic-details">
+                        <summary>How to enable in-browser recording</summary>
+                        <div class="small" style="margin-top:5px">
+                          Open <span class="mono">chrome://flags/#unsafely-treat-insecure-origin-as-secure</span>, add <span class="mono">${esc(origin)}</span>, set it to <strong>Enabled</strong>, then relaunch Chrome. Alternatively, open VITOUR via <span class="mono">http://127.0.0.1:8787</span> (localhost) or an HTTPS address.
+                        </div>
+                      </details>
+                    </div>
+                  </div>`
+            }
           </div>
           <div class="voice-sample-status" data-voice-status>${voiceSampleStatus(value)}</div>
           <audio data-voice-audio controls preload="none" class="voice-sample-audio ${value.voiceSample?.url ? '' : 'hidden'}" ${value.voiceSample?.url ? `src="${esc(value.voiceSample.url)}"` : ''}></audio>
@@ -448,11 +469,11 @@ export async function agentModal(existing = null) {
           recorder = null;
           clearInterval(recordTimer);
           recordTimer = null;
-          timerEl.textContent = '0:00';
-          levelEl.style.width = '0%';
-          recordDot.classList.add('hidden');
-          startBtn.classList.remove('hidden');
-          stopBtn.classList.add('hidden');
+          if (timerEl) timerEl.textContent = '0:00';
+          if (levelEl) levelEl.style.width = '0%';
+          recordDot?.classList.add('hidden');
+          startBtn?.classList.remove('hidden');
+          stopBtn?.classList.add('hidden');
           try {
             const result = await active.stop();
             if (result.duration < 2) {
@@ -503,30 +524,36 @@ export async function agentModal(existing = null) {
           await submitVoiceSample(file);
         });
 
-        startBtn.addEventListener('click', async () => {
-          if (voiceBusy || recorder) return;
-          recorder = new VoiceRecorder({
-            onLevel: (rms) => {
-              levelEl.style.width = `${Math.min(100, Math.round(rms * 320))}%`;
-            },
-          });
-          try {
-            await recorder.start();
-          } catch (err) {
-            recorder = null;
-            return toast(err.message, 'err', 6000);
-          }
-          startBtn.classList.add('hidden');
-          stopBtn.classList.remove('hidden');
-          recordDot.classList.remove('hidden');
-          const startedAt = Date.now();
-          recordTimer = setInterval(() => {
-            const seconds = (Date.now() - startedAt) / 1000;
-            timerEl.textContent = fmtDuration(seconds);
-            if (seconds >= MAX_PRESENTER_SAMPLE_SECONDS) void stopRecording();
-          }, 250);
+        root.querySelector('[data-use-upload]')?.addEventListener('click', () => {
+          setMode('upload', { openPicker: true });
         });
-        stopBtn.addEventListener('click', () => void stopRecording());
+
+        if (mic.available && startBtn && stopBtn) {
+          startBtn.addEventListener('click', async () => {
+            if (voiceBusy || recorder) return;
+            recorder = new VoiceRecorder({
+              onLevel: (rms) => {
+                if (levelEl) levelEl.style.width = `${Math.min(100, Math.round(rms * 320))}%`;
+              },
+            });
+            try {
+              await recorder.start();
+            } catch (err) {
+              recorder = null;
+              return toast(err.message, 'err', 6000);
+            }
+            startBtn.classList.add('hidden');
+            stopBtn.classList.remove('hidden');
+            recordDot?.classList.remove('hidden');
+            const startedAt = Date.now();
+            recordTimer = setInterval(() => {
+              const seconds = (Date.now() - startedAt) / 1000;
+              if (timerEl) timerEl.textContent = fmtDuration(seconds);
+              if (seconds >= MAX_PRESENTER_SAMPLE_SECONDS) void stopRecording();
+            }, 250);
+          });
+          stopBtn.addEventListener('click', () => void stopRecording());
+        }
 
         voiceStatus.addEventListener('click', async (e) => {
           const cloneBtn = e.target.closest('[data-clone-voice]');

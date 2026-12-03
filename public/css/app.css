@@ -472,6 +472,12 @@ p { margin: 0; }
 }
 .voice-source:hover { border-color: var(--line-2); background: var(--surface-3); }
 .voice-source.active { border-color: var(--brand); background: var(--brand-soft, #fdf3ef); box-shadow: 0 0 0 2px rgba(194, 65, 12, 0.08); }
+.voice-source-limited { border-style: dashed; }
+.voice-source-limited .voice-source-icon { color: var(--warn); }
+.voice-mic-warning { margin: 0; }
+.mic-details { margin-top: 8px; font-size: 11px; }
+.mic-details summary { cursor: pointer; font-weight: 650; }
+.mic-details code, .callout code { font-family: var(--mono, ui-monospace, monospace); font-size: 10.5px; background: rgba(0, 0, 0, 0.05); padding: 1px 4px; border-radius: 4px; }
 .voice-source-icon { width: 30px; height: 30px; border-radius: 9px; display: grid; place-content: center; background: var(--surface); color: var(--brand); border: 1px solid var(--line); }
 .voice-source-icon .icon { width: 16px; height: 16px; }
 .voice-source-title { font-weight: 650; font-size: 12.5px; }

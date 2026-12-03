@@ -2,6 +2,30 @@
 
 const TARGET_RATE = 24000;
 
+// getUserMedia is a "powerful feature": browsers only expose it on secure
+// origins (HTTPS or localhost). Plain-HTTP origins such as a public LAN IP
+// cannot record, even when the browser supports the Web Audio API.
+export function microphoneStatus() {
+  const insecure = typeof window !== 'undefined' && window.isSecureContext === false;
+  if (insecure) {
+    return {
+      available: false,
+      reason: 'insecure-context',
+      message:
+        'Microphone recording requires HTTPS or localhost. This page is open over plain HTTP, so the browser blocks microphone access. Upload an audio file, or open VITOUR through an HTTPS URL or an SSH tunnel to 127.0.0.1.',
+    };
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    return {
+      available: false,
+      reason: 'unsupported',
+      message:
+        'This browser does not expose microphone capture. Use a recent Chrome, Edge, Firefox or Safari, or upload an audio file instead.',
+    };
+  }
+  return { available: true, reason: 'ok', message: '' };
+}
+
 export function encodeWav(samples, sampleRate) {
   const length = samples.length;
   const buffer = new ArrayBuffer(44 + length * 2);
@@ -68,12 +92,13 @@ export class VoiceRecorder {
   }
 
   get supported() {
-    return Boolean(navigator.mediaDevices?.getUserMedia);
+    return microphoneStatus().available;
   }
 
   async start() {
     if (this.recording) return;
-    if (!this.supported) throw new Error('Microphone recording is not supported in this browser.');
+    const mic = microphoneStatus();
+    if (!mic.available) throw new Error(mic.message);
 
     this.stream = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },

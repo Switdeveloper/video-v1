@@ -107,7 +107,7 @@ Project history, properties, presenters and preferences are stored in the browse
 In **Presenters → Add presenter** (or **Edit**), the optional **Voice input** field sits directly below the biography. Two capture options are available:
 
 - **Upload audio** — WAV, MP3, M4A or WebM up to 25 MB. Read 10–60 seconds of natural speech.
-- **Record direct** — records from the device microphone and converts the take to 24 kHz mono WAV. Recording auto-stops at 60 seconds.
+- **Record direct** — records from the device microphone and converts the take to 24 kHz mono WAV. Recording auto-stops at 60 seconds. Browsers only expose the microphone on secure origins, so this option requires HTTPS or `localhost`. On a plain-HTTP address such as `http://179.236.79.200:8787` the modal explains the restriction and points to **Upload audio** instead.
 
 As soon as the sample is submitted the modal shows an explicit receipt with the file name, duration/size and a **Sample received** badge. The server saves the audio under `data/uploads/` and sends it to `POST /v1/voices/add` on ElevenLabs (instant voice cloning). The returned voice ID is written to `presenter.voiceId`, and the presenter card shows **Cloned voice**. That ID is used automatically on every `/api/tts` call and therefore on the Seedance lip-sync render; no manual voice selection is needed.
 
@@ -207,7 +207,14 @@ Admin credentials are never included in any response — only masked suffixes an
 
 ## Troubleshooting
 
-**Microphone doesn’t work** — browsers only expose `getUserMedia` on `localhost` or HTTPS. Use `http://127.0.0.1:8787` rather than a LAN IP, or serve over HTTPS.
+**Microphone doesn’t work / “Microphone blocked on this address”** — browsers only expose `getUserMedia` on secure origins: HTTPS, `http://localhost` or `http://127.0.0.1`. A public address such as `http://179.236.79.200:8787` is not a secure origin, even though the server is reachable. Options:
+
+1. **Upload audio** (recommended, no setup). Record a voice memo with the phone or computer’s native recorder and upload the file; it follows the same ElevenLabs cloning path.
+2. **Chrome/Edge flag** (keeps the same origin and browser data). Open `chrome://flags/#unsafely-treat-insecure-origin-as-secure`, add `http://179.236.79.200:8787`, set it to **Enabled**, relaunch the browser, then reload the page.
+3. **Use localhost** through an SSH tunnel from your computer: `ssh -L 8787:127.0.0.1:8787 newuser@179.236.79.200`, then open `http://127.0.0.1:8787`.
+4. **Serve the app over HTTPS** behind a reverse proxy with a trusted certificate.
+
+Note that projects, presenters and properties are stored in the browser’s IndexedDB per origin. Changing from `http://179.236.79.200:8787` to `http://127.0.0.1:8787` or HTTPS gives you a fresh origin; use **Settings → Export backup** and import it there first.
 
 **Scripts are generic** — mock mode is active. Add an OpenRouter key in the admin console and test it.
 

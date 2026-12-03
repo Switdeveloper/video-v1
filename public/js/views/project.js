@@ -24,7 +24,7 @@ import {
   uid,
 } from '../core.js';
 import { propertyModal, agentModal } from '../forms.js';
-import { VoiceRecorder, audioFileToWav } from '../voice.js';
+import { VoiceRecorder, audioFileToWav, microphoneStatus } from '../voice.js';
 
 const STEPS = [
   { n: 1, name: 'Property', icon: 'home' },
@@ -334,7 +334,14 @@ export default async function render(root, params) {
       },
     });
     if (!recorder.supported) {
-      toast('Microphone recording is not available in this browser. Upload an audio file instead.', 'err');
+      const mic = microphoneStatus();
+      const input = root.querySelector('[data-audio-input]');
+      if (input) {
+        input.dataset.scene = sceneId;
+        input.value = '';
+        input.click();
+      }
+      toast(`${mic.message} Choose an audio file to upload instead.`, 'err', 9000);
       return;
     }
 
@@ -859,6 +866,7 @@ export default async function render(root, params) {
     const ready = list.filter((s) => project.audio[s.id]?.url).length;
     const ttsReady = config?.features?.tts !== false;
     const ttsLive = Boolean(config?.models?.voice?.configured) && !config?.models?.voice?.mockMode;
+    const mic = microphoneStatus();
     const agent = currentAgent();
     const voiceName = agent?.voiceId
       ? agent.voiceClone?.status === 'cloned'
@@ -881,6 +889,12 @@ export default async function render(root, params) {
         presenterMode
           ? `<div class="callout info mt-3">${icon('mic')} In lip-sync mode every presenter scene needs audio. Scenes marked <strong>B-roll</strong> can stay silent. If you upload a long take, it is trimmed to 30 seconds.</div>`
           : `<div class="callout mt-3">${icon('info')} B-roll mode is on, so audio is optional. Turn on presenter lip-sync in the Presenter step to use narration for lip movement.</div>`
+      }
+
+      ${
+        mic.available
+          ? ''
+          : `<div class="callout warn mt-2">${icon('alert')} <div><strong>In-browser recording needs HTTPS or localhost.</strong><div class="small" style="margin-top:3px">This page is open at <span class="mono">${esc(typeof location !== 'undefined' ? location.origin : '')}</span> over plain HTTP, so the browser blocks the microphone. Clicking <strong>Record</strong> opens the upload picker instead — choose a WAV, MP3, M4A or WebM file. To record directly, use <span class="mono">http://127.0.0.1:8787</span> or an HTTPS address.</div></div></div>`
       }
 
       ${
