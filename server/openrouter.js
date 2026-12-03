@@ -26,16 +26,16 @@ function isConfigured() {
 }
 
 async function httpJson(path, options = {}) {
-  const { method = 'GET', body, timeout = 120000, auth = true } = options;
+  const { method = 'GET', body, timeout = 120000, auth = true, apiKey = '' } = options;
   const creds = credentials();
-  if (auth && !creds) throw new LlmError('OpenRouter API key is not configured', 401);
+  if (auth && !apiKey && !creds) throw new LlmError('OpenRouter API key is not configured', 401);
 
   const headers = {
     Accept: 'application/json',
     'HTTP-Referer': SITE_URL,
     'X-Title': SITE_NAME,
   };
-  if (auth) headers.Authorization = `Bearer ${creds.apiKey}`;
+  if (auth) headers.Authorization = `Bearer ${apiKey || creds.apiKey}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
 
   let res;
@@ -102,11 +102,11 @@ function parseJsonLoose(text) {
   }
 }
 
-async function testKey() {
-  const creds = credentials();
-  if (!creds) return { ok: false, reason: 'not_configured' };
+async function testKey(apiKey) {
+  const key = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (!key && !credentials()) return { ok: false, reason: 'not_configured' };
   try {
-    const payload = await httpJson('/key', { timeout: 20000 });
+    const payload = await httpJson('/key', { timeout: 20000, apiKey: key });
     return { ok: true, label: payload?.data?.label || 'key', usage: payload?.data?.usage ?? null };
   } catch (err) {
     return { ok: false, reason: err.status === 401 ? 'invalid_key' : 'error', message: err.message };

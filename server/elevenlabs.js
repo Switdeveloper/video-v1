@@ -57,11 +57,11 @@ function assertVoiceId(voiceId) {
 }
 
 async function http(path, options = {}) {
-  const { method = 'GET', body, timeout = 60000, raw = false } = options;
+  const { method = 'GET', body, timeout = 60000, raw = false, apiKey = '' } = options;
   const creds = credentials();
-  if (!creds) throw new VoiceError('ElevenLabs API key is not configured', 401);
+  if (!apiKey && !creds) throw new VoiceError('ElevenLabs API key is not configured', 401);
 
-  const headers = { Accept: raw ? 'audio/pcm' : 'application/json', 'xi-api-key': creds.apiKey };
+  const headers = { Accept: raw ? 'audio/pcm' : 'application/json', 'xi-api-key': apiKey || creds.apiKey };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
 
   let res;
@@ -209,9 +209,10 @@ function clearVoicesCache() {
   voicesCache = null;
 }
 
-async function listVoices({ fresh = false } = {}) {
-  if (!fresh && voicesCache && voicesCache.expires > Date.now()) return voicesCache.value;
-  const payload = await http('/v1/voices', { timeout: 30000 });
+async function listVoices({ fresh = false, apiKey = '' } = {}) {
+  const key = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (!key && !fresh && voicesCache && voicesCache.expires > Date.now()) return voicesCache.value;
+  const payload = await http('/v1/voices', { timeout: 30000, apiKey: key });
   const voices = (payload?.voices || [])
     .map((voice) => ({
       id: voice.voice_id,
@@ -221,15 +222,15 @@ async function listVoices({ fresh = false } = {}) {
       description: voice.description || '',
     }))
     .filter((voice) => voice.id);
-  voicesCache = { value: voices, expires: Date.now() + 10 * 60 * 1000 };
+  if (!key) voicesCache = { value: voices, expires: Date.now() + 10 * 60 * 1000 };
   return voices;
 }
 
-async function testKey() {
-  const creds = credentials();
-  if (!creds) return { ok: false, reason: 'not_configured' };
+async function testKey(apiKey) {
+  const key = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (!key && !credentials()) return { ok: false, reason: 'not_configured' };
   try {
-    const voices = await listVoices({ fresh: true });
+    const voices = await listVoices({ fresh: true, apiKey: key });
     return { ok: true, label: `${voices.length} voice${voices.length === 1 ? '' : 's'} available` };
   } catch (err) {
     return { ok: false, reason: err.status === 401 ? 'invalid_key' : 'error', message: err.message };

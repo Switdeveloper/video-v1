@@ -132,8 +132,13 @@ async function upload(buffer, contentType) {
   return upload.public_url;
 }
 
-async function testCredentials() {
-  const creds = credentials();
+async function testCredentials(overrides = {}) {
+  const keyId = typeof overrides.keyId === 'string' ? overrides.keyId.trim() : '';
+  const keySecret = typeof overrides.keySecret === 'string' ? overrides.keySecret.trim() : '';
+  if ((keyId && !keySecret) || (!keyId && keySecret)) {
+    return { ok: false, reason: 'incomplete', message: 'Provide both the key ID and key secret' };
+  }
+  const creds = keyId && keySecret ? { keyId, keySecret } : credentials();
   if (!creds) return { ok: false, reason: 'not_configured' };
   try {
     const res = await fetch(`${BASE}/requests/00000000-0000-0000-0000-000000000000/status`, {

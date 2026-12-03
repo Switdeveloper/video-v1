@@ -522,15 +522,18 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
 });
 
 app.post('/api/admin/test/higgsfield', requireAdmin, wrap(async (req, res) => {
-  res.json(await higgsfield.testCredentials());
+  res.json(await higgsfield.testCredentials({
+    keyId: req.body?.keyId,
+    keySecret: req.body?.keySecret,
+  }));
 }));
 
 app.post('/api/admin/test/openrouter', requireAdmin, wrap(async (req, res) => {
-  res.json(await openrouter.testKey());
+  res.json(await openrouter.testKey(req.body?.apiKey));
 }));
 
 app.post('/api/admin/test/elevenlabs', requireAdmin, wrap(async (req, res) => {
-  res.json(await elevenlabs.testKey());
+  res.json(await elevenlabs.testKey(req.body?.apiKey));
 }));
 
 app.get('/api/admin/openrouter/models', requireAdmin, wrap(async (req, res) => {

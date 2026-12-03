@@ -33,6 +33,7 @@ export default async function render(root) {
   const models = settings.models;
   const video = models.video;
   const voice = models.voice || {};
+  const val = (sel) => root.querySelector(sel)?.value?.trim() ?? '';
   let modelList = [];
 
   // Pull the ElevenLabs voice catalogue once the key is configured.
@@ -265,7 +266,6 @@ export default async function render(root) {
   });
 
   root.querySelector('[data-save]').addEventListener('click', async () => {
-    const val = (sel) => root.querySelector(sel)?.value?.trim() ?? '';
     const body = {
       higgsfield: { keyId: val('[data-key="hf-id"]'), keySecret: val('[data-key="hf-secret"]') },
       openrouter: { apiKey: val('[data-key="or-key"]') },
@@ -320,15 +320,39 @@ export default async function render(root) {
       btn.disabled = true;
       btn.innerHTML = '<span class="spinner"></span> Testing…';
       try {
+        const entered = {
+          higgsfield: { keyId: val('[data-key="hf-id"]'), keySecret: val('[data-key="hf-secret"]') },
+          elevenlabs: val('[data-key="el-key"]'),
+          openrouter: val('[data-key="or-key"]'),
+        };
+        const hasEntered =
+          (which === 'higgsfield' && (entered.higgsfield.keyId || entered.higgsfield.keySecret)) ||
+          (which !== 'higgsfield' && entered[which]);
+
         const result =
           which === 'higgsfield'
-            ? await api.testHiggsfield()
+            ? await api.testHiggsfield(entered.higgsfield)
             : which === 'elevenlabs'
-              ? await api.testElevenlabs()
-              : await api.testOpenrouter();
+              ? await api.testElevenlabs(entered.elevenlabs)
+              : await api.testOpenrouter(entered.openrouter);
         const label = which === 'higgsfield' ? 'Higgsfield' : which === 'elevenlabs' ? 'ElevenLabs' : 'OpenRouter';
-        if (result.ok) toast(`${label} connection OK${result.label ? ` (${result.label})` : ''}`, 'ok');
-        else toast(`${label} not working: ${result.message || result.reason || 'unknown error'}`, 'err', 7000);
+        if (result.ok) {
+          toast(
+            `${label} key works${result.label ? ` (${result.label})` : ''}${hasEntered ? ' — click Save all settings to keep it' : ''}`,
+            'ok',
+            6000
+          );
+        } else {
+          const detail =
+            result.reason === 'not_configured'
+              ? 'no key is saved yet — enter one above, then test or save'
+              : result.reason === 'invalid_key'
+                ? 'the provider rejected the key'
+                : result.reason === 'incomplete'
+                  ? 'provide both the key ID and key secret'
+                  : result.message || result.reason || 'unknown error';
+          toast(`${label} not working: ${detail}`, 'err', 7000);
+        }
       } catch (err) {
         toast(err.message, 'err', 7000);
       } finally {
