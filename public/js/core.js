@@ -74,8 +74,9 @@ export const api = {
     if (notes) form.append('notes', notes);
     return request('/presenter-voice', { method: 'POST', form });
   },
-  clonePresenterVoice: (mediaId, name) =>
-    request(`/presenter-voice/${encodeURIComponent(mediaId)}/clone`, { method: 'POST', body: { name } }),
+  clonePresenterVoice: (mediaId, name = '', notes = '') =>
+    request(`/presenter-voice/${encodeURIComponent(mediaId)}/clone`, { method: 'POST', body: { name, notes } }),
+  analyzeVoice: (body) => request('/voice/analyze', { method: 'POST', body }),
   script: (body) => request('/script', { method: 'POST', body }),
   tts: (body) => request('/tts', { method: 'POST', body }),
   voices: () => request('/voices'),

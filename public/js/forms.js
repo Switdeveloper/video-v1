@@ -174,6 +174,88 @@ const MAX_PRESENTER_SAMPLE_SECONDS = 60;
 const MAX_PRESENTER_SAMPLE_BYTES = 25 * 1024 * 1024;
 const DEFAULT_VOICE_TEST_TEXT = 'Welcome to this property tour. I’m delighted to show you around and highlight the details that make this home special.';
 
+function voiceProfileBlock(value, cloned) {
+  if (!cloned) return '';
+  const profile = value.voiceProfile;
+  const settings = value.voiceSettings;
+  const ai = profile?.ai;
+  const supported = profile?.supported;
+
+  const metrics = supported
+    ? `<div class="tiny muted" style="margin-top:4px">
+        Pitch ${esc(String(profile.metrics.medianF0Hz))} Hz ·
+        ${esc(String(profile.metrics.rangeSemitones))} semitone range ·
+        ${esc(String(profile.metrics.syllableRate))} syllables/sec ·
+        ${Math.round((profile.metrics.pauseRatio || 0) * 100)}% pauses
+      </div>`
+    : '';
+
+  const match = profile?.match;
+  const matchBlock = match
+    ? `<div class="small" style="margin-top:7px">
+        Test sample match: <strong>${esc(String(match.score))}/100</strong>
+        <span class="badge ${match.score >= 80 ? 'completed' : match.score >= 65 ? 'processing' : 'failed'}">${esc(match.verdict)}</span>
+        ${match.suggestions?.[0] ? `<div class="tiny muted" style="margin-top:3px">${esc(match.suggestions[0])}</div>` : ''}
+      </div>`
+    : '';
+
+  const settingsLine = settings
+    ? `<div class="tiny" style="margin-top:7px">
+        Tuned settings: stability <span class="mono">${esc(String(settings.stability))}</span> ·
+        similarity <span class="mono">${esc(String(settings.similarityBoost))}</span> ·
+        style <span class="mono">${esc(String(settings.style ?? 0))}</span> ·
+        speaker boost <span class="mono">${settings.speakerBoost === false ? 'off' : 'on'}</span>.
+        These are used for this presenter's AI narration.
+      </div>`
+    : '';
+
+  const notes = supported && profile.notes?.length
+    ? `<ul class="tiny muted" style="margin:6px 0 0 16px;padding:0">${profile.notes.map((note) => `<li>${esc(note)}</li>`).join('')}</ul>`
+    : '';
+
+  const aiBlock = ai
+    ? ai.available
+      ? `<div class="voice-ai-receipt" style="margin-top:9px;padding-top:9px;border-top:1px dashed var(--line)">
+          <div class="small"><strong>AI listening check:</strong> ${esc(ai.accent)}${ai.accentConfidence ? ` <span class="tiny muted">(${esc(ai.accentConfidence)} confidence)</span>` : ''}</div>
+          <div class="tiny muted" style="margin-top:3px">
+            Accent match: ${esc(ai.accentMatch || 'uncertain')} ·
+            same speaker: ${esc(ai.sameSpeaker || 'uncertain')} ·
+            ${ai.matchScore != null ? `match ${esc(String(ai.matchScore))}/100 · ` : ''}
+            AI-style risk: ${esc(ai.aiStyleRisk || 'unknown')} ·
+            <span class="mono">${esc(ai.model || '')}</span>
+          </div>
+          ${ai.whatDiffers?.length ? `<div class="tiny muted" style="margin-top:4px">Differs: ${ai.whatDiffers.map(esc).join('; ')}</div>` : ''}
+          ${ai.recommendation ? `<div class="small" style="margin-top:4px">${esc(ai.recommendation)}</div>` : ''}
+        </div>`
+      : `<div class="tiny muted" style="margin-top:8px">AI accent check: ${esc(ai.message || 'unavailable right now')}</div>`
+    : '';
+
+  return `<div class="voice-match-block" style="margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--surface-2,#f8f8f7)">
+    <div class="between wrap" style="gap:8px">
+      <div>
+        <strong class="small">Accent &amp; delivery match</strong>
+        <div class="tiny muted">Measured from your recording and used to steer the clone away from generic AI delivery.</div>
+      </div>
+      <div class="flex wrap" style="gap:6px">
+        <button type="button" class="btn btn-sm" data-analyze-voice>${icon('refresh')} Re-check delivery</button>
+        <button type="button" class="btn btn-sm btn-accent" data-ai-voice>${icon('sparkles')} AI accent check</button>
+      </div>
+    </div>
+    ${
+      supported
+        ? `<div style="margin-top:8px">
+            <div class="small"><strong>${esc(profile.style?.summary || 'Delivery measured')}</strong></div>
+            ${metrics}
+            ${matchBlock}
+            ${settingsLine}
+            ${notes}
+          </div>`
+        : `<div class="small muted" style="margin-top:8px">${esc(profile?.message || 'Clone the voice, then re-check to measure accent and delivery.')}</div>`
+    }
+    ${aiBlock}
+  </div>`;
+}
+
 function voiceSampleStatus(value) {
   const sample = value.voiceSample;
   const clone = value.voiceClone;
@@ -238,6 +320,7 @@ function voiceSampleStatus(value) {
       ${cloned ? '' : `<button type="button" class="btn btn-sm" data-clone-voice>${icon('sparkles')} Clone voice</button>`}
       <button type="button" class="btn btn-sm btn-ghost" data-remove-voice>Remove sample</button>
     </div>
+    ${voiceProfileBlock(value, cloned)}
     ${previewBlock}
   </div>`;
 }
@@ -264,6 +347,8 @@ export async function agentModal(existing = null) {
           voiceId: '',
           voiceSample: null,
           voiceClone: null,
+          voiceProfile: null,
+          voiceSettings: null,
           image: '',
           createdAt: new Date().toISOString(),
         };
@@ -326,7 +411,7 @@ export async function agentModal(existing = null) {
           <input type="file" accept="audio/*" data-voice-file class="hidden" />
           <div class="voice-sample-panel hidden" data-voice-panel="upload">
             <button type="button" class="btn btn-sm" data-pick-voice>${icon('upload')} Choose audio file</button>
-            <span class="hint">Read naturally for 10–60 seconds. After upload the sample is sent to ElevenLabs and the returned voice ID is assigned to this presenter.</span>
+            <span class="hint">For the closest accent match, read naturally for 30–60 seconds with no music or background noise. The sample is cloned and measured for pitch, pace and tone.</span>
           </div>
           <div class="voice-sample-panel hidden" data-voice-panel="record">
             ${
@@ -338,7 +423,7 @@ export async function agentModal(existing = null) {
                     <span class="timer" data-record-timer>0:00</span>
                   </div>
                   <div class="level"><div class="level-fill" data-record-level></div></div>
-                  <span class="hint">Speak for at least 10 seconds. Recording stops automatically at 60 seconds.</span>`
+                  <span class="hint">Speak for at least 30 seconds so the accent and rhythm are captured. Recording stops automatically at 60 seconds.</span>`
                 : `<div class="callout warn voice-mic-warning">
                     ${icon('alert')}
                     <div>
@@ -426,6 +511,7 @@ export async function agentModal(existing = null) {
         };
 
         const applyCloneResult = (result) => {
+          if (result.profile) value.voiceProfile = result.profile;
           if (result.cloned && result.voiceId) {
             const previousId = value.voiceClone?.voiceId;
             value.voiceId = result.voiceId;
@@ -439,7 +525,10 @@ export async function agentModal(existing = null) {
               sampleMediaId: value.voiceSample?.mediaId || null,
               clonedAt: new Date().toISOString(),
             };
-            if (previousId !== result.voiceId) value.voicePreview = null;
+            if (previousId !== result.voiceId) {
+              value.voicePreview = null;
+              if (!result.profile) value.voiceProfile = null;
+            }
           } else {
             value.voiceClone = {
               status: result.reason === 'clone_failed' || result.reason === 'invalid_key' ? 'failed' : 'pending',
@@ -450,8 +539,66 @@ export async function agentModal(existing = null) {
               checkedAt: new Date().toISOString(),
             };
             value.voicePreview = null;
+            value.voiceProfile = result.profile || null;
           }
         };
+
+        const applyVoiceAnalysis = (result) => {
+          if (!result) return;
+          const previous = value.voiceProfile || {};
+          value.voiceProfile = {
+            ...(result.profile || {}),
+            ai: result.ai !== null && result.ai !== undefined ? result.ai : previous.ai || null,
+            match: result.testMediaId ? result.comparison || null : previous.match || null,
+          };
+          if (result.profile?.recommended) {
+            value.voiceSettings = { ...(value.voiceSettings || {}), ...result.profile.recommended };
+          }
+        };
+
+        async function analyzeSample({ ai = false, testMediaId = null, announce = true } = {}) {
+          const mediaId = value.voiceSample?.mediaId;
+          if (!mediaId) {
+            if (announce) toast('Upload or record a voice sample first.', 'err');
+            repaintVoice();
+            return null;
+          }
+          try {
+            const result = await api.analyzeVoice({
+              mediaId,
+              testMediaId: testMediaId || value.voicePreview?.mediaId || null,
+              ai,
+            });
+            applyVoiceAnalysis(result);
+            repaintVoice();
+            if (announce) {
+              if (ai) {
+                if (result.ai?.available) {
+                  toast(
+                    `AI listening check: ${result.ai.accent || 'accent analysed'} · AI-style risk ${result.ai.aiStyleRisk || 'unknown'}.`,
+                    'ok',
+                    9000
+                  );
+                } else {
+                  toast(result.ai?.message || 'The AI accent check is unavailable right now.', 'info', 9000);
+                }
+              } else {
+                toast(
+                  result.profile?.supported
+                    ? `Delivery measured: ${result.profile.style?.summary || 'your voice profile is ready.'}`
+                    : result.profile?.message || 'Could not measure that sample.',
+                  result.profile?.supported ? 'ok' : 'info',
+                  8000
+                );
+              }
+            }
+            return result;
+          } catch (err) {
+            if (announce) toast(`Voice analysis failed: ${err.message}`, 'err', 7000);
+            repaintVoice();
+            return null;
+          }
+        }
 
         async function generateVoiceTest({ announce = true } = {}) {
           const voiceId = value.voiceClone?.status === 'cloned' ? value.voiceClone.voiceId : value.voiceId;
@@ -475,7 +622,15 @@ export async function agentModal(existing = null) {
 
           let ok = false;
           try {
-            const result = await api.tts({ text, voiceId });
+            const voiceSettings = value.voiceSettings || {};
+            const result = await api.tts({
+              text,
+              voiceId,
+              stability: voiceSettings.stability,
+              similarityBoost: voiceSettings.similarityBoost,
+              style: voiceSettings.style,
+              speakerBoost: voiceSettings.speakerBoost,
+            });
             value.voicePreview = {
               mediaId: result.media?.id || null,
               url: result.media?.url || '',
@@ -485,10 +640,14 @@ export async function agentModal(existing = null) {
               requestedModel: result.requestedModel || '',
               fallback: Boolean(result.modelFallback),
               attemptedModels: result.attemptedModels || [],
+              voiceSettings: { ...voiceSettings },
               generatedAt: new Date().toISOString(),
             };
-            repaintVoice();
             ok = true;
+            if (value.voiceProfile?.supported && result.media?.id) {
+              await analyzeSample({ testMediaId: result.media.id, announce: false });
+            }
+            repaintVoice();
             const audio = root.querySelector('[data-voice-test-audio]');
             if (audio?.src) {
               const played = audio.play();
@@ -498,7 +657,7 @@ export async function agentModal(existing = null) {
               toast(
                 result.modelFallback
                   ? `Selected model was blocked, so the sample used ${result.model}. Listen and regenerate if needed.`
-                  : 'Voice sample generated. Listen and regenerate if needed.',
+                  : 'Voice sample generated with your tuned delivery settings. Listen and regenerate if needed.',
                 'ok',
                 result.modelFallback ? 8000 : 5000
               );
@@ -560,13 +719,15 @@ export async function agentModal(existing = null) {
             repaintVoice();
           }
           if (cloned) {
+            await analyzeSample({ announce: false });
             const preview = await generateVoiceTest({ announce: false });
+            const score = value.voiceProfile?.match?.score;
             toast(
               preview
-                ? 'Voice cloned and a test sample is ready — listen and regenerate if needed.'
-                : 'Voice cloned. Generate a sample to confirm the match.',
+                ? `Voice cloned and tuned to your delivery${score != null ? ` (match ${score}/100)` : ''}. Listen and regenerate if needed.`
+                : 'Voice cloned and delivery settings tuned. Generate a sample to confirm the match.',
               preview ? 'ok' : 'info',
-              7000
+              8000
             );
           }
         };
@@ -693,15 +854,35 @@ export async function agentModal(existing = null) {
               repaintVoice();
             }
             if (cloned) {
+              await analyzeSample({ announce: false });
               const preview = await generateVoiceTest({ announce: false });
+              const score = value.voiceProfile?.match?.score;
               toast(
                 preview
-                  ? 'Voice cloned and a test sample is ready — listen and regenerate if needed.'
-                  : 'Voice cloned. Generate a sample to confirm the match.',
+                  ? `Voice cloned and tuned to your delivery${score != null ? ` (match ${score}/100)` : ''}. Listen and regenerate if needed.`
+                  : 'Voice cloned and delivery settings tuned. Generate a sample to confirm the match.',
                 preview ? 'ok' : 'info',
-                7000
+                8000
               );
             }
+            return;
+          }
+
+          const analyzeBtn = e.target.closest('[data-analyze-voice]');
+          if (analyzeBtn) {
+            if (voiceBusy || analyzeBtn.disabled) return;
+            analyzeBtn.disabled = true;
+            analyzeBtn.innerHTML = `${icon('refresh')} Measuring…`;
+            await analyzeSample();
+            return;
+          }
+
+          const aiBtn = e.target.closest('[data-ai-voice]');
+          if (aiBtn) {
+            if (voiceBusy || aiBtn.disabled) return;
+            aiBtn.disabled = true;
+            aiBtn.innerHTML = `${icon('sparkles')} Listening…`;
+            await analyzeSample({ ai: true });
             return;
           }
 
@@ -718,6 +899,8 @@ export async function agentModal(existing = null) {
             value.voiceSample = null;
             value.voiceClone = null;
             value.voicePreview = null;
+            value.voiceProfile = null;
+            value.voiceSettings = null;
             if (clonedId && value.voiceId === clonedId) {
               value.voiceId = '';
               const input = root.querySelector('[data-field="voiceId"]');

@@ -28,6 +28,8 @@ const store = require('./store');
 const higgsfield = require('./higgsfield');
 const openrouter = require('./openrouter');
 const elevenlabs = require('./elevenlabs');
+const voiceprofile = require('./voiceprofile');
+const accent = require('./accent');
 const scriptEngine = require('./script');
 const stitcher = require('./stitch');
 
@@ -676,18 +678,34 @@ function wavDuration(buffer) {
   return null;
 }
 
+// Measure the presenter's delivery from the stored sample. This runs locally and
+// feeds the per-presenter ElevenLabs settings, so a clone follows the real
+// accent/pace instead of the studio's generic narrator preset.
+function analyzeMedia(media) {
+  if (!media?.filename) return null;
+  const file = path.join(store.UPLOAD_DIR, media.filename);
+  if (!fs.existsSync(file)) return null;
+  try {
+    return voiceprofile.analyzeBuffer(fs.readFileSync(file), { contentType: media.contentType });
+  } catch {
+    return null;
+  }
+}
+
 async function clonePresenterMedia(media, presenterName, description = '') {
+  const profile = analyzeMedia(media);
   if (!elevenlabs.isConfigured()) {
     return {
       cloned: false,
       reason: 'not_configured',
       message: 'Voice sample received and saved. Add an ElevenLabs key in the admin console to finish cloning.',
+      profile,
     };
   }
 
   const file = path.join(store.UPLOAD_DIR, media.filename);
   if (!fs.existsSync(file)) {
-    return { cloned: false, reason: 'missing_file', message: 'The saved voice sample file is missing on the server.' };
+    return { cloned: false, reason: 'missing_file', message: 'The saved voice sample file is missing on the server.', profile };
   }
 
   try {
@@ -704,19 +722,26 @@ async function clonePresenterMedia(media, presenterName, description = '') {
       voiceId: voice.voiceId,
       voiceName: voice.name,
       clonedAt: store.now(),
+      voiceProfile: profile,
     });
     return {
       cloned: true,
       voiceId: voice.voiceId,
       voiceName: voice.name,
       requiresVerification: voice.requiresVerification,
+      profile,
     };
   } catch (err) {
-    store.updateMedia(media.id, { kind: 'presenter-voice', presenterName: cleanPresenterName(presenterName) });
+    store.updateMedia(media.id, {
+      kind: 'presenter-voice',
+      presenterName: cleanPresenterName(presenterName),
+      voiceProfile: profile,
+    });
     return {
       cloned: false,
       reason: err.status === 401 ? 'invalid_key' : 'clone_failed',
       message: `Voice sample received, but cloning failed: ${err.message}`,
+      profile,
     };
   }
 }
@@ -764,6 +789,64 @@ app.post('/api/presenter-voice/:mediaId/clone', wrap(async (req, res) => {
     throw httpError(clone.reason === 'invalid_key' ? 401 : 502, clone.message, clone.reason === 'invalid_key' ? 'NO_VOICE_PROVIDER' : 'VOICE_CLONE_FAILED');
   }
   res.json({ media: store.getMedia(media.id), presenterName, ...clone });
+}));
+
+// ── Voice match: accent/delivery measurement ───────────────────────────
+// Local acoustic profile of the real sample, plus an optional comparison with a
+// generated clone. The AI listening pass only runs when `ai: true` is sent.
+app.post('/api/voice/analyze', wrap(async (req, res) => {
+  const body = req.body || {};
+  const mediaId = String(body.mediaId || '').trim();
+  const media = mediaId ? store.getMedia(mediaId) : null;
+  if (!media) throw httpError(400, 'Upload or record a voice sample first');
+  if (!String(media.contentType || '').startsWith('audio/')) {
+    throw httpError(400, 'That sample is not an audio recording');
+  }
+
+  const file = path.join(store.UPLOAD_DIR, media.filename);
+  if (!fs.existsSync(file)) throw httpError(404, 'The saved voice sample is missing on the server');
+  const audio = fs.readFileSync(file);
+  const profile = voiceprofile.analyzeBuffer(audio, { contentType: media.contentType });
+  store.updateMedia(media.id, { voiceProfile: profile });
+
+  let cloneMedia = null;
+  let cloneAudio = null;
+  let cloneProfile = null;
+  let comparison = null;
+  const testMediaId = String(body.testMediaId || '').trim();
+  if (testMediaId) {
+    cloneMedia = store.getMedia(testMediaId);
+    if (cloneMedia && String(cloneMedia.contentType || '').startsWith('audio/')) {
+      const cloneFile = path.join(store.UPLOAD_DIR, cloneMedia.filename);
+      if (fs.existsSync(cloneFile)) {
+        cloneAudio = fs.readFileSync(cloneFile);
+        cloneProfile = voiceprofile.analyzeBuffer(cloneAudio, { contentType: cloneMedia.contentType });
+        comparison = voiceprofile.compareProfiles(profile, cloneProfile);
+      }
+    }
+  }
+
+  let ai = null;
+  if (body.ai) {
+    ai = await accent.listen({
+      sample: audio,
+      sampleType: media.contentType,
+      clone: cloneAudio,
+      cloneType: cloneMedia?.contentType,
+      sampleProfile: profile,
+      cloneProfile,
+      comparison,
+    });
+  }
+
+  res.json({
+    mediaId: media.id,
+    testMediaId: cloneMedia?.id || null,
+    profile,
+    cloneProfile,
+    comparison,
+    ai,
+  });
 }));
 
 // ── ElevenLabs voice synthesis ─────────────────────────────────────────

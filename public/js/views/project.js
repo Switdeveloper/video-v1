@@ -449,10 +449,16 @@ export default async function render(root, params) {
     state.tts.add(sceneId);
     paintStepBodyOnly();
     try {
+      const agent = currentAgent();
+      const delivery = agent?.voiceId && agent.voiceSettings ? agent.voiceSettings : null;
       const result = await api.tts({
         text,
         voiceId: ttsVoiceId() || undefined,
         modelId: config?.models?.voice?.model || undefined,
+        stability: delivery?.stability,
+        similarityBoost: delivery?.similarityBoost,
+        style: delivery?.style,
+        speakerBoost: delivery?.speakerBoost,
       });
       const source = result.mock ? 'ai-mock' : 'ai';
       await applyServerAudio(scene, result.media, result.duration, source);

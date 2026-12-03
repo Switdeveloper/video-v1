@@ -11,6 +11,7 @@ VITOUR turns a property listing and a presenter profile into a narrated, lip-syn
 | Requirement | How VITOUR handles it |
 | --- | --- |
 | Voice input | Generate narration from the script with **ElevenLabs**, record it in the browser (PCM → WAV), or upload WAV/MP3/M4A/WebM. Audio is normalised to 24 kHz mono WAV and trimmed to 30 s. |
+| Accent matching | The presenter’s own recording is measured for pitch, pace, pauses and tone; ElevenLabs settings are tuned per presenter so the clone keeps their accent and rhythm instead of a generic AI narrator voice. An optional AI listening pass compares the clone back to the real sample. |
 | Model management | Admin console switches the OpenRouter script model, the ElevenLabs voice/model, and the Seedance video endpoints/render defaults. Provider keys are encrypted at rest in `data/vault.json` (AES-256-GCM) and never leave the server. |
 | HD lip-synced video | Higgsfield **Seedance 2.5 reference-to-video** receives the presenter portrait + narration audio. Scenes can be toggled between lip-sync and property b-roll. |
 | Automatic stitching | Completed clips are concatenated server-side with ffmpeg (stream-copy first, 720p re-encode fallback). |
@@ -92,6 +93,7 @@ Browsers only allow microphone capture on `localhost` or HTTPS. Over plain `http
 | `OPENROUTER_BASE` | Override the OpenRouter API base (default `https://openrouter.ai/api/v1`). |
 | `HIGGSFIELD_BASE` | Override the Higgsfield API base (default `https://api.higgsfield.ai`). |
 | `ELEVENLABS_BASE` | Override the ElevenLabs API base (default `https://api.elevenlabs.io`). |
+| `VOICE_ANALYSIS_MODEL` | Optional OpenRouter audio model for **AI accent check** (default `qwen/qwen3.8-omni-flash`). |
 
 `data/` contains private uploads and encrypted credentials and is git-ignored.
 
@@ -120,6 +122,22 @@ As soon as the sample is submitted the modal shows an explicit receipt with the 
 Once cloning succeeds, VITOUR automatically synthesizes a short test line with the cloned voice through ElevenLabs and shows an inline player in the receipt. Edit the sample text if needed, listen to the result, and press **Regenerate sample** as many times as you like before saving. If the voice does not match, re-record or upload a cleaner sample and clone it again; the old test sample is cleared when the voice ID changes.
 
 If no ElevenLabs key is configured, or cloning fails, the sample and receipt are still kept. Add/fix the key in the admin console and use **Clone voice** on the presenter to retry without re-recording. The manual **ElevenLabs voice** field remains as an override and fallback.
+
+### Accent and delivery matching
+
+A clone can copy the timbre and still sound like a generic AI narrator. VITOUR therefore measures the presenter’s real recording and tunes the clone to it. For the best result, record **30–60 seconds** of natural speech with no music or background noise; short samples lose accent detail.
+
+After cloning, the receipt shows **Accent & delivery match** with:
+
+- measured pitch (median and range), syllables per second, pause ratio, brightness and dynamics;
+- a short delivery description such as “low crisp voice, naturally varied pitch movement, measured pace”;
+- the tuned ElevenLabs settings (`stability`, `similarity boost`, `style`, speaker boost), which are saved on the presenter and used for the test sample and every later AI voiceover for that presenter.
+
+**Re-check delivery** re-measures the saved sample. **AI accent check** is the optional listening pass: it sends the real recording and the generated clone to an OpenRouter audio model, which reports the accent/dialect, whether it sounds like the same speaker, accent match, an AI-style risk score, what differs and what to change. The AI check needs an OpenRouter key with audio credit; the measured delivery profile still works without it.
+
+The **test sample match** score compares the clone back to the real recording on pitch, pitch movement, pace, brightness and pauses. It is an acoustic similarity check, not a biometric identity verification. If the score is low, regenerate after editing the sample text or reclone from a longer, cleaner recording; the tuned settings are already applied.
+
+The AI listening model defaults to `qwen/qwen3.8-omni-flash` and falls back to `google/gemini-3.6-flash`. Override it with `VOICE_ANALYSIS_MODEL` if needed.
 
 ---
 
@@ -161,6 +179,8 @@ server/
   store.js       encrypted vault, model registry, jobs, media, shared workspace data
   higgsfield.js  Seedance submit/status/cancel/upload adapter
   elevenlabs.js  TTS + instant voice cloning adapter
+  voiceprofile.js local accent/delivery measurement and clone comparison
+  accent.js      optional AI audio listening check via OpenRouter
   openrouter.js  chat-completions proxy
   script.js      prompt construction, JSON normalisation, mock scripts
   stitch.js      ffmpeg concat + re-encode fallback
@@ -188,6 +208,7 @@ data/            runtime storage (git-ignored)
 | `POST` | `/api/media` | Multipart media upload (60 MB limit). |
 | `POST` | `/api/presenter-voice` | Upload a presenter sample; saves it and, when configured, clones it with ElevenLabs. |
 | `POST` | `/api/presenter-voice/:mediaId/clone` | Retry cloning a previously saved presenter sample. |
+| `POST` | `/api/voice/analyze` | Measure a presenter sample (pitch, pace, pauses, tone), compare it with a generated clone, and optionally run the AI accent check (`ai: true`). |
 | `POST` | `/api/script` | Generate a script (falls back to a local script). |
 | `POST` | `/api/tts` | Synthesize narration with ElevenLabs (mock silence when unconfigured). |
 | `GET` | `/api/voices` | ElevenLabs voice catalogue (empty when unconfigured). |
@@ -234,6 +255,10 @@ Projects, presenters, properties and settings now live on the server, so switchi
 **AI voice creates silence or is disabled** — without an ElevenLabs key the studio writes silent placeholder WAVs in mock mode. Once live video is configured, add an ElevenLabs key in the admin console (or set `ELEVENLABS_API_KEY`) so the AI voice buttons are enabled. Check that the presenter’s optional voice ID belongs to the same ElevenLabs account.
 
 **The selected ElevenLabs model is blocked** — models such as `eleven_v4` may not be enabled on every plan. Press **Check models** in the admin console to see the catalogue for your key, or leave the model field on `eleven_multilingual_v2`. If a model is rejected, VITOUR automatically retries the fallback list and reports the model actually used in the sample status/toast.
+
+**The clone still sounds like generic AI instead of the presenter** — use a 30–60 second clean recording, then press **Re-check delivery** so the presenter’s pitch/pace settings are applied, and regenerate the test sample. Keep `style` at `0` and similarity high; the tuned values are stored on the presenter. **AI accent check** needs OpenRouter audio credit and will say so instead of failing silently.
+
+**AI accent check says it needs audio credit** — OpenRouter audio models require a small balance/limit (the API may require at least $0.50 available for audio). Raise the key limit or add credit, then press **AI accent check** again. The measured delivery profile and tuned ElevenLabs settings continue to work without it.
 
 **Presenter voice sample says “Sample received” but not “Voice cloned”** — the audio was saved but ElevenLabs was unavailable or rejected the sample. Add a valid key and press **Clone voice** in the presenter editor. Use a clean, single-speaker recording of at least a few seconds; instant cloning works best with 30–60 seconds of speech.
 
