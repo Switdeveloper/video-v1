@@ -49,6 +49,12 @@ Keys can also be supplied through `.env` on first run; the admin console is the 
 
 **Keys are server-wide, not browser-local.** Saving a key (with **Save key**, **Test & save**, or **Save all settings**) writes it to the encrypted vault at `data/vault.json` on the server. Every device that opens the same VITOUR URL loads those masked key statuses from the server and can edit them in `/#/admin`. Tours, properties, presenters and workspace defaults are stored on the server too (`data/appdata.json`), so the same workspace appears on every device — no per-browser copy to sync.
 
+### ElevenLabs model selection and fallback
+
+In **Admin → ElevenLabs**, the **Model** field accepts any model ID your plan allows, such as `eleven_v4`, `eleven_v3` or `eleven_multilingual_v2`. Press **Check models** to load the catalogue from `GET /v1/models` for the saved key; the picker shows what is actually available.
+
+If the selected model is blocked, retired or not included in the plan, VITOUR reads the provider error and retries automatically. It tries the comma-separated **Fallback models** list, then its built-in chain, and always ends with `eleven_multilingual_v2` (the default). The generated sample and every AI voiceover report which model was used and when a fallback happened, so the choice is visible instead of silent. Keep `eleven_multilingual_v2` at the end of the list for the widest compatibility.
+
 ### Opening the app from another device
 
 `127.0.0.1` means "this machine". On a phone or laptop it points at the phone/laptop, not at the server. The app also binds to `127.0.0.1` by default (`HOST`), so it only accepts local connections.
@@ -194,6 +200,7 @@ data/            runtime storage (git-ignored)
 | `POST` | `/api/admin/test/higgsfield` · `/test/openrouter` · `/test/elevenlabs` | Credential checks. |
 | `GET` | `/api/admin/openrouter/models` | Model catalogue for the admin datalist. |
 | `GET` | `/api/admin/elevenlabs/voices` | Voice catalogue for the admin picker. |
+| `GET` | `/api/admin/elevenlabs/models` | Models available to the saved ElevenLabs key (plan-aware). |
 | `GET` | `/api/admin/jobs` | Recent jobs. |
 
 Admin credentials are never included in any response — only masked suffixes and booleans.
@@ -225,6 +232,8 @@ Projects, presenters, properties and settings now live on the server, so switchi
 **Scripts are generic** — mock mode is active. Add an OpenRouter key in the admin console and test it.
 
 **AI voice creates silence or is disabled** — without an ElevenLabs key the studio writes silent placeholder WAVs in mock mode. Once live video is configured, add an ElevenLabs key in the admin console (or set `ELEVENLABS_API_KEY`) so the AI voice buttons are enabled. Check that the presenter’s optional voice ID belongs to the same ElevenLabs account.
+
+**The selected ElevenLabs model is blocked** — models such as `eleven_v4` may not be enabled on every plan. Press **Check models** in the admin console to see the catalogue for your key, or leave the model field on `eleven_multilingual_v2`. If a model is rejected, VITOUR automatically retries the fallback list and reports the model actually used in the sample status/toast.
 
 **Presenter voice sample says “Sample received” but not “Voice cloned”** — the audio was saved but ElevenLabs was unavailable or rejected the sample. Add a valid key and press **Clone voice** in the presenter editor. Use a clean, single-speaker recording of at least a few seconds; instant cloning works best with 30–60 seconds of speech.
 

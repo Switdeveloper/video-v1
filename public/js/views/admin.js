@@ -7,6 +7,20 @@ import {
   fmtDateTime,
 } from '../core.js';
 
+// Shown in the model picker even before the plan's catalogue is loaded.
+const KNOWN_VOICE_MODELS = [
+  'eleven_v4',
+  'eleven_v4_turbo',
+  'eleven_v3',
+  'eleven_v3_conversational',
+  'eleven_multilingual_v2',
+  'eleven_turbo_v2_5',
+  'eleven_flash_v2_5',
+  'eleven_turbo_v2',
+  'eleven_flash_v2',
+  'eleven_monolingual_v1',
+];
+
 export default async function render(root) {
   let session;
   try {
@@ -36,15 +50,30 @@ export default async function render(root) {
   const val = (sel) => root.querySelector(sel)?.value?.trim() ?? '';
   let modelList = [];
 
-  // Pull the ElevenLabs voice catalogue once the key is configured.
+  // Pull the ElevenLabs voice and model catalogues once the key is configured.
   let voiceList = [];
+  let elevenlabsModels = [];
   if (settings.elevenlabs?.configured) {
     try {
       voiceList = (await api.elevenlabsVoices())?.voices || [];
     } catch {
       voiceList = [];
     }
+    try {
+      elevenlabsModels = (await api.elevenlabsModels())?.models || [];
+    } catch {
+      elevenlabsModels = [];
+    }
   }
+
+  const voiceModelChoices = [
+    ...new Set([
+      ...elevenlabsModels.map((model) => model.id),
+      ...KNOWN_VOICE_MODELS,
+      voice.model,
+      ...(Array.isArray(voice.fallbackModels) ? voice.fallbackModels : []),
+    ]),
+  ].filter(Boolean);
 
   root.innerHTML = `
     <div class="page-head">
@@ -140,7 +169,21 @@ export default async function render(root) {
               </label>
               <label class="field">
                 <span class="label">Model</span>
-                <input class="input mono" data-model="voice.model" value="${esc(voice.model || 'eleven_multilingual_v2')}" placeholder="eleven_multilingual_v2" />
+                <input class="input mono" list="el-model-options" data-model="voice.model" value="${esc(voice.model || 'eleven_multilingual_v2')}" placeholder="eleven_multilingual_v2" />
+                <datalist id="el-model-options">
+                  ${voiceModelChoices
+                    .map((id) => {
+                      const found = elevenlabsModels.find((model) => model.id === id);
+                      return `<option value="${esc(id)}">${esc(found?.name || '')}</option>`;
+                    })
+                    .join('')}
+                </datalist>
+                <span class="hint" data-el-model-status>${elevenlabsModels.length ? `${elevenlabsModels.length} models available on this key.` : settings.elevenlabs?.configured ? 'Model list not loaded — use Check models.' : 'Save an API key to check which models your plan allows.'}</span>
+              </label>
+              <label class="field">
+                <span class="label">Fallback models (in order)</span>
+                <input class="input mono" data-model="voice.fallbackModels" value="${esc((Array.isArray(voice.fallbackModels) ? voice.fallbackModels : []).join(', '))}" placeholder="eleven_multilingual_v2, eleven_turbo_v2_5" />
+                <span class="hint">Tried automatically when the selected model is blocked or not on your plan. <span class="mono">eleven_multilingual_v2</span> is always the final fallback.</span>
               </label>
               <label class="field">
                 <span class="label">Stability (0–1)</span>
@@ -167,6 +210,7 @@ export default async function render(root) {
               <button class="btn btn-sm" data-test="elevenlabs">${icon('zap')} Test &amp; save</button>
               <button class="btn btn-sm btn-accent" data-save-key="elevenlabs">${icon('check')} Save key</button>
               <button class="btn btn-sm" data-load-voices>${icon('refresh')} Refresh voices</button>
+              <button class="btn btn-sm" data-load-el-models>${icon('refresh')} Check models</button>
               ${settings.elevenlabs?.configured ? '<button class="btn btn-sm btn-ghost" data-clear="elevenlabs">Remove key</button>' : ''}
             </div>
           </div>
@@ -290,6 +334,10 @@ export default async function render(root) {
         },
         voice: {
           model: val('[data-model="voice.model"]'),
+          fallbackModels: val('[data-model="voice.fallbackModels"]')
+            .split(',')
+            .map((model) => model.trim())
+            .filter(Boolean),
           voiceId: val('[data-model="voice.voiceId"]'),
           stability: Number(val('[data-model="voice.stability"]')),
           similarityBoost: Number(val('[data-model="voice.similarityBoost"]')),
@@ -455,6 +503,54 @@ export default async function render(root) {
       render(root);
     } catch (err) {
       toast(err.message, 'err', 7000);
+      btn.disabled = false;
+      btn.innerHTML = original;
+    }
+  });
+
+  root.querySelector('[data-load-el-models]')?.addEventListener('click', async (btnEvent) => {
+    const btn = btnEvent.currentTarget;
+    const original = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span> Checking…';
+    try {
+      const result = await api.elevenlabsModels(true);
+      if (!result.configured) {
+        toast('Save an ElevenLabs API key first, then check models.', 'info', 6000);
+      } else {
+        elevenlabsModels = result.models || [];
+        const entered = val('[data-model="voice.model"]');
+        const fallbacks = val('[data-model="voice.fallbackModels"]')
+          .split(',')
+          .map((model) => model.trim())
+          .filter(Boolean);
+        const choices = [...new Set([...elevenlabsModels.map((model) => model.id), ...KNOWN_VOICE_MODELS, entered, ...fallbacks])].filter(Boolean);
+        const datalist = root.querySelector('#el-model-options');
+        if (datalist) {
+          datalist.innerHTML = choices
+            .map((id) => {
+              const found = elevenlabsModels.find((model) => model.id === id);
+              return `<option value="${esc(id)}">${esc(found?.name || '')}</option>`;
+            })
+            .join('');
+        }
+        const status = root.querySelector('[data-el-model-status]');
+        if (status) {
+          status.textContent = elevenlabsModels.length
+            ? `${elevenlabsModels.length} models available on this key.`
+            : 'ElevenLabs returned no models for this key.';
+        }
+        toast(
+          elevenlabsModels.length
+            ? `Loaded ${elevenlabsModels.length} ElevenLabs model${elevenlabsModels.length === 1 ? '' : 's'}`
+            : 'No ElevenLabs models returned for this key',
+          elevenlabsModels.length ? 'ok' : 'err',
+          6000
+        );
+      }
+    } catch (err) {
+      toast(`Could not load ElevenLabs models: ${err.message}`, 'err', 7000);
+    } finally {
       btn.disabled = false;
       btn.innerHTML = original;
     }

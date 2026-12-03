@@ -165,6 +165,8 @@ const DEFAULT_MODELS = {
   voice: {
     provider: 'elevenlabs',
     model: 'eleven_multilingual_v2',
+    // Tried in order when the selected model is blocked or missing from the plan.
+    fallbackModels: ['eleven_multilingual_v2', 'eleven_turbo_v2_5', 'eleven_flash_v2_5'],
     voiceId: '21m00Tcm4TlvDq8ikWAM', // ElevenLabs "Rachel"
     stability: 0.5,
     similarityBoost: 0.75,

@@ -12,6 +12,9 @@ const MAX_CLONE_BYTES = 25 * 1024 * 1024;
 
 const DEFAULT_VOICE_ID = '21m00Tcm4TlvDq8ikWAM'; // ElevenLabs "Rachel"
 const DEFAULT_MODEL_ID = 'eleven_multilingual_v2';
+// Safe order used if a selected model is unavailable on the account's plan.
+// The admin console can override this list, but multilingual v2 is always last.
+const FALLBACK_MODEL_IDS = ['eleven_multilingual_v2', 'eleven_turbo_v2_5', 'eleven_flash_v2_5'];
 
 class VoiceError extends Error {
   constructor(message, status = 502, detail = null) {
@@ -55,6 +58,49 @@ function assertVoiceId(voiceId) {
     throw new VoiceError('A valid ElevenLabs voice ID is required', 400);
   }
   return voiceId;
+}
+
+function cleanModelId(value) {
+  return String(value || '').replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 100);
+}
+
+// Requested model first, then the admin-configured fallbacks, then the built-in
+// safe defaults. Duplicates are dropped so a model is attempted at most once.
+function modelChain(preferred) {
+  const voice = store.getModels().voice || {};
+  const configured = Array.isArray(voice.fallbackModels) ? voice.fallbackModels : [];
+  const chain = [
+    cleanModelId(preferred),
+    ...configured.map(cleanModelId),
+    ...FALLBACK_MODEL_IDS,
+    DEFAULT_MODEL_ID,
+  ].filter(Boolean);
+  return [...new Set(chain)];
+}
+
+// ElevenLabs rejects models that are not on the account's plan with a 4xx and a
+// message/code mentioning the model. Only those errors are safe to retry with
+// another model; auth (401), rate limit (429) and bad text errors are passed on.
+function errorSearchText(err) {
+  let detail = '';
+  try {
+    detail = JSON.stringify(err?.detail || {});
+  } catch {
+    detail = '';
+  }
+  return `${err?.message || ''} ${detail}`.toLowerCase().slice(0, 2000);
+}
+
+function isModelUnavailable(err) {
+  const status = Number(err?.status);
+  if (![400, 401, 402, 403, 404, 422].includes(status)) return false;
+  const text = errorSearchText(err);
+  if (!text.includes('model')) return false;
+  const accessIssue = /(not available|not supported|no access|does not have access|permission|subscription|plan|tier|entitle|upgrade|blocked|disabled)/.test(text);
+  // A 401 is normally a bad key, so only treat it as a blocked model when the
+  // provider explicitly mentions access/plan limits. Bad-key errors are passed on.
+  if (status === 401) return accessIssue;
+  return accessIssue || /model|invalid|exist|found/.test(text);
 }
 
 async function http(path, options = {}) {
@@ -132,30 +178,54 @@ async function synthesize({ text, voiceId, modelId, stability, similarityBoost, 
   const voice = settings({ voiceId, modelId, stability, similarityBoost, style, speakerBoost });
   assertVoiceId(voice.voiceId);
 
-  const pcm = await http(
-    `/v1/text-to-speech/${encodeURIComponent(voice.voiceId)}?output_format=pcm_${SAMPLE_RATE}`,
-    {
-      method: 'POST',
-      raw: true,
-      timeout: 120000,
-      body: {
-        text: value,
-        model_id: voice.modelId,
-        voice_settings: {
-          stability: voice.stability,
-          similarity_boost: voice.similarityBoost,
-          style: voice.style,
-          use_speaker_boost: voice.speakerBoost,
-        },
-      },
-    }
-  );
+  const chain = modelChain(voice.modelId);
+  const failures = [];
+  let lastError = null;
 
-  return {
-    pcm: normalizePcm(pcm),
-    voiceId: voice.voiceId,
-    modelId: voice.modelId,
-  };
+  for (const candidate of chain) {
+    try {
+      const pcm = await http(
+        `/v1/text-to-speech/${encodeURIComponent(voice.voiceId)}?output_format=pcm_${SAMPLE_RATE}`,
+        {
+          method: 'POST',
+          raw: true,
+          timeout: 120000,
+          body: {
+            text: value,
+            model_id: candidate,
+            voice_settings: {
+              stability: voice.stability,
+              similarity_boost: voice.similarityBoost,
+              style: voice.style,
+              use_speaker_boost: voice.speakerBoost,
+            },
+          },
+        }
+      );
+
+      return {
+        pcm: normalizePcm(pcm),
+        voiceId: voice.voiceId,
+        modelId: candidate,
+        requestedModelId: voice.modelId,
+        fallback: candidate !== voice.modelId,
+        attempts: failures.map((failure) => failure.modelId),
+      };
+    } catch (err) {
+      if (!isModelUnavailable(err)) throw err;
+      failures.push({ modelId: candidate, status: err.status, message: err.message });
+      lastError = err;
+    }
+  }
+
+  const attempted = failures.map((failure) => failure.modelId).join(', ');
+  const error = new VoiceError(
+    `ElevenLabs blocked every available voice model (${attempted || chain.join(', ')}). Last error: ${lastError?.message || 'unknown error'}`,
+    lastError?.status || 502,
+    lastError?.detail || null
+  );
+  error.modelAttempts = failures;
+  throw error;
 }
 
 function normalizePcm(input) {
@@ -206,9 +276,28 @@ function mockPcm(text) {
 }
 
 let voicesCache = null;
+let modelsCache = null;
 
 function clearVoicesCache() {
   voicesCache = null;
+  modelsCache = null;
+}
+
+// ElevenLabs exposes the models the current plan can use at GET /v1/models.
+// The admin console loads this list so a blocked model is visible before use.
+async function listModels({ fresh = false } = {}) {
+  if (!fresh && modelsCache && modelsCache.expires > Date.now()) return modelsCache.value;
+  const payload = await http('/v1/models', { timeout: 30000 });
+  const rows = Array.isArray(payload) ? payload : payload?.models || [];
+  const models = rows
+    .map((model) => ({
+      id: model.model_id || model.modelId || model.id || '',
+      name: model.name || model.model_id || 'ElevenLabs model',
+      description: model.description || '',
+    }))
+    .filter((model) => model.id);
+  modelsCache = { value: models, expires: Date.now() + 10 * 60 * 1000 };
+  return models;
 }
 
 async function listVoices({ fresh = false, apiKey = '' } = {}) {
@@ -299,5 +388,9 @@ module.exports = {
   mockPcm,
   clearVoicesCache,
   listVoices,
+  listModels,
+  modelChain,
+  isModelUnavailable,
+  FALLBACK_MODEL_IDS,
   testKey,
 };

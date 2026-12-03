@@ -460,9 +460,11 @@ export default async function render(root, params) {
         toast(
           result.mock
             ? 'Mock voice track generated (silent). Add an ElevenLabs key in the admin console for a real voice.'
-            : `AI voice generated (${fmtDuration(result.duration)})`,
+            : result.modelFallback
+              ? `AI voice generated with ${result.model} (fallback from ${result.requestedModel})`
+              : `AI voice generated (${fmtDuration(result.duration)})`,
           result.mock ? 'info' : 'ok',
-          result.mock ? 6000 : 4000
+          result.mock || result.modelFallback ? 6000 : 4000
         );
       }
       return true;

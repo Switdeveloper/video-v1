@@ -59,6 +59,7 @@ export const api = {
   testElevenlabs: (apiKey) => request('/admin/test/elevenlabs', { method: 'POST', body: apiKey ? { apiKey } : undefined }),
   openrouterModels: () => request('/admin/openrouter/models'),
   elevenlabsVoices: () => request('/admin/elevenlabs/voices'),
+  elevenlabsModels: (fresh = false) => request(`/admin/elevenlabs/models${fresh ? '?fresh=1' : ''}`),
   adminJobs: () => request('/admin/jobs'),
 
   uploadMedia: (file) => {

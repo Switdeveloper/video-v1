@@ -362,6 +362,7 @@ app.get('/api/config', wrap(async (req, res) => {
         configured: elevenlabs.isConfigured(),
         mockMode: MOCK_MODE || (!elevenlabs.isConfigured() && !higgsfield.isConfigured()),
         model: models.voice.model,
+        fallbackModels: models.voice.fallbackModels || [],
         voiceId: models.voice.voiceId,
         stability: models.voice.stability,
         similarityBoost: models.voice.similarityBoost,
@@ -542,6 +543,19 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
       if (typeof m.voice.model === 'string' && m.voice.model.trim()) {
         next.voice.model = m.voice.model.trim().slice(0, 100);
       }
+      if (m.voice.fallbackModels !== undefined) {
+        const raw = Array.isArray(m.voice.fallbackModels)
+          ? m.voice.fallbackModels
+          : String(m.voice.fallbackModels || '').split(',');
+        const list = [];
+        for (const entry of raw) {
+          const modelId = String(entry || '').trim();
+          if (!modelId) continue;
+          if (!/^[A-Za-z0-9_.:-]{1,100}$/.test(modelId)) throw httpError(400, `Invalid fallback model ID: ${modelId}`);
+          if (!list.includes(modelId)) list.push(modelId);
+        }
+        next.voice.fallbackModels = list.slice(0, 10);
+      }
       if (m.voice.voiceId !== undefined) {
         const voiceId = String(m.voice.voiceId || '').trim();
         if (!/^[A-Za-z0-9_-]{4,64}$/.test(voiceId)) throw httpError(400, 'Invalid ElevenLabs voice ID');
@@ -590,6 +604,16 @@ app.get('/api/admin/openrouter/models', requireAdmin, wrap(async (req, res) => {
 app.get('/api/admin/elevenlabs/voices', requireAdmin, wrap(async (req, res) => {
   if (!elevenlabs.isConfigured()) return res.json({ configured: false, voices: [] });
   res.json({ configured: true, voices: await elevenlabs.listVoices({ fresh: true }) });
+}));
+
+app.get('/api/admin/elevenlabs/models', requireAdmin, wrap(async (req, res) => {
+  if (!elevenlabs.isConfigured()) return res.json({ configured: false, models: [] });
+  res.json({
+    configured: true,
+    models: await elevenlabs.listModels({ fresh: req.query.fresh === '1' }),
+    defaultModel: elevenlabs.DEFAULT_MODEL_ID,
+    fallbackModels: elevenlabs.FALLBACK_MODEL_IDS,
+  });
 }));
 
 app.get('/api/admin/jobs', requireAdmin, (req, res) => {
@@ -770,6 +794,8 @@ app.post('/api/tts', wrap(async (req, res) => {
 
   let pcm;
   let modelId;
+  let modelFallback = false;
+  let attemptedModels = [];
   if (mock) {
     pcm = elevenlabs.normalizePcm(elevenlabs.mockPcm(text));
     modelId = 'mock';
@@ -777,6 +803,8 @@ app.post('/api/tts', wrap(async (req, res) => {
     const result = await elevenlabs.synthesize({ text, ...voice });
     pcm = result.pcm;
     modelId = result.modelId;
+    modelFallback = Boolean(result.fallback);
+    attemptedModels = result.attempts || [];
   }
 
   const wav = elevenlabs.pcmToWav(pcm);
@@ -791,6 +819,9 @@ app.post('/api/tts', wrap(async (req, res) => {
     duration: elevenlabs.pcmDuration(pcm),
     voiceId: voice.voiceId,
     model: modelId,
+    requestedModel: voice.modelId,
+    modelFallback,
+    attemptedModels,
     mock,
   });
 }));

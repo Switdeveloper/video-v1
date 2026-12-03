@@ -212,7 +212,17 @@ function voiceSampleStatus(value) {
           <span class="label">Sample text</span>
           <textarea class="textarea" rows="2" data-voice-test-text placeholder="Type a short sample for the cloned voice…">${esc(preview?.text || DEFAULT_VOICE_TEST_TEXT)}</textarea>
         </label>
-        <div data-voice-test-status class="tiny muted" style="margin-top:8px">${previewMatches ? `Last sample generated ${esc(new Date(preview.generatedAt || Date.now()).toLocaleString())}.` : 'No test sample generated yet.'}</div>
+        <div data-voice-test-status class="tiny muted" style="margin-top:8px">${
+          previewMatches
+            ? `Last sample generated ${esc(new Date(preview.generatedAt || Date.now()).toLocaleString())}${
+                preview.model
+                  ? ` with <span class="mono">${esc(preview.model)}</span>${
+                      preview.fallback ? ` (fallback from <span class="mono">${esc(preview.requestedModel || 'selected model')}</span>)` : ''
+                    }`
+                  : ''
+              }.`
+            : 'No test sample generated yet.'
+        }</div>
         <audio data-voice-test-audio controls preload="none" class="voice-sample-audio ${previewMatches ? '' : 'hidden'}" style="margin-top:8px" ${previewMatches ? `src="${esc(preview.url)}"` : ''}></audio>
       </div>`
     : '';
@@ -472,6 +482,9 @@ export async function agentModal(existing = null) {
               text,
               voiceId,
               model: result.model || '',
+              requestedModel: result.requestedModel || '',
+              fallback: Boolean(result.modelFallback),
+              attemptedModels: result.attemptedModels || [],
               generatedAt: new Date().toISOString(),
             };
             repaintVoice();
@@ -481,7 +494,15 @@ export async function agentModal(existing = null) {
               const played = audio.play();
               if (played && typeof played.catch === 'function') played.catch(() => {});
             }
-            if (announce) toast('Voice sample generated. Listen and regenerate if needed.', 'ok', 5000);
+            if (announce) {
+              toast(
+                result.modelFallback
+                  ? `Selected model was blocked, so the sample used ${result.model}. Listen and regenerate if needed.`
+                  : 'Voice sample generated. Listen and regenerate if needed.',
+                'ok',
+                result.modelFallback ? 8000 : 5000
+              );
+            }
             return result;
           } catch (err) {
             const el = root.querySelector('[data-voice-test-status]');
