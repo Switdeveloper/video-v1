@@ -322,7 +322,7 @@ app.use(express.json({ limit: '25mb' }));
 
 app.use('/media', express.static(store.UPLOAD_DIR, { fallthrough: true, index: false, maxAge: '1h' }));
 app.use('/stitched', express.static(store.STITCH_DIR, { fallthrough: true, index: false, maxAge: '1h' }));
-app.use(express.static(PUBLIC_DIR, { index: 'index.html', maxAge: '5m' }));
+app.use(express.static(PUBLIC_DIR, { index: 'index.html', maxAge: 0 }));
 
 // ── Health & config ────────────────────────────────────────────────────
 app.get('/api/health', wrap(async (req, res) => {
