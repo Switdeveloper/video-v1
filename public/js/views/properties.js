@@ -82,7 +82,7 @@ export default async function render(root) {
       if (!property) return;
       const ok = await confirmDialog({
         title: 'Delete this property?',
-        message: `“${property.title}” will be removed from the local database. Tours that already reference it keep their saved script.`,
+        message: `“${property.title}” will be removed from the shared workspace. Tours that already reference it keep their saved script.`,
         confirmLabel: 'Delete property',
         danger: true,
       });

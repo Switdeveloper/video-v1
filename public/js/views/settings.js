@@ -3,12 +3,14 @@ import {
   getAppSettings,
   saveAppSettings,
   dbGetAll,
+  dbPutMany,
   dbClear,
+  getLegacyBrowserData,
+  deleteLegacyBrowserData,
   toast,
   icon,
   esc,
   downloadText,
-  fmtBytes,
   confirmDialog,
   go,
 } from '../core.js';
@@ -27,7 +29,7 @@ export default async function render(root) {
       <div>
         <div class="page-kicker">Workspace</div>
         <h1 class="page-title">Settings</h1>
-        <p class="page-sub">Defaults for new tours and the data stored in this browser. Provider keys and model versions live in the admin console so they never touch the client.</p>
+        <p class="page-sub">Defaults for new tours and the shared workspace stored on the VITOUR server. Provider keys and model versions live in the admin console so they never touch the client.</p>
       </div>
       <div class="page-actions">
         <button class="btn" data-admin>${icon('shield')} Admin console</button>
@@ -97,8 +99,8 @@ export default async function render(root) {
         </div>
 
         <div class="card card-pad">
-          <div class="section-head"><h2 class="section-title">Local data</h2></div>
-          <p class="small muted mb-2">Tours, properties, presenters and uploads are stored in this browser (IndexedDB). Export a backup before clearing site data.</p>
+          <div class="section-head"><h2 class="section-title">Workspace data</h2></div>
+          <p class="small muted mb-2">Tours, properties, presenters and settings are stored on the server and shared by every device that opens this URL. Export a backup for safekeeping or migration.</p>
           <div class="stack" style="gap:8px">
             <div class="export-actions">
               <button class="btn" data-export>${icon('download')} Export backup</button>
@@ -106,7 +108,16 @@ export default async function render(root) {
               <button class="btn btn-danger" data-reset>${icon('trash')} Clear all data</button>
             </div>
             <input type="file" accept="application/json" data-import-file class="hidden" />
-            <span class="hint" data-storage>Calculating local storage…</span>
+            <span class="hint" data-storage>Counting workspace records…</span>
+          </div>
+        </div>
+
+        <div class="card card-pad hidden" data-legacy-card>
+          <div class="section-head"><h2 class="section-title">Old browser data found</h2></div>
+          <p class="small muted mb-2">This browser still has records from the earlier browser-only version. Move them into the shared server workspace once. Nothing is written back to the browser afterwards.</p>
+          <div class="flex wrap" style="gap:8px">
+            <button class="btn btn-accent" data-legacy-import>${icon('upload')} Move to server</button>
+            <span class="hint" data-legacy-count></span>
           </div>
         </div>
       </div>
@@ -134,7 +145,7 @@ export default async function render(root) {
     toast('Defaults saved', 'ok');
   });
 
-  // Storage estimate + counts.
+  // Shared workspace counts.
   (async () => {
     const el = root.querySelector('[data-storage]');
     const [projects, properties, agents] = await Promise.all([
@@ -142,12 +153,46 @@ export default async function render(root) {
       dbGetAll('properties'),
       dbGetAll('agents'),
     ]);
-    let estimate = '';
-    if (navigator.storage?.estimate) {
-      const { usage } = await navigator.storage.estimate();
-      estimate = usage ? ` Using ${fmtBytes(usage)}.` : '';
+    el.textContent = `On the server: ${projects.length} tours · ${properties.length} properties · ${agents.length} presenters.`;
+  })();
+
+  // Offer a one-time move of data left in the old browser database.
+  (async () => {
+    const legacy = await getLegacyBrowserData();
+    if (!legacy.available) return;
+    const card = root.querySelector('[data-legacy-card]');
+    const count = root.querySelector('[data-legacy-count]');
+    const button = root.querySelector('[data-legacy-import]');
+    if (!card || !button) return;
+    const counts = [];
+    for (const [name, rows] of Object.entries(legacy.data)) {
+      if (rows.length) counts.push(`${rows.length} ${name}`);
     }
-    el.textContent = `${projects.length} tours · ${properties.length} properties · ${agents.length} presenters.${estimate}`;
+    count.textContent = counts.join(' · ');
+    card.classList.remove('hidden');
+    button.addEventListener('click', async () => {
+      const ok = await confirmDialog({
+        title: 'Move old browser data to the server?',
+        message: 'Records with the same id are overwritten in the shared workspace. The old browser database is removed after a successful move.',
+        confirmLabel: 'Move to server',
+      });
+      if (!ok) return;
+      button.disabled = true;
+      try {
+        let moved = 0;
+        for (const name of ['projects', 'properties', 'agents', 'settings']) {
+          const items = (legacy.data[name] || []).filter((item) => item && item.id);
+          if (!items.length) continue;
+          moved += (await dbPutMany(name, items)).length;
+        }
+        await deleteLegacyBrowserData();
+        toast(`Moved ${moved} records to the shared workspace`, 'ok');
+        render(root);
+      } catch (err) {
+        button.disabled = false;
+        toast(`Move failed: ${err.message}`, 'err');
+      }
+    });
   })();
 
   root.querySelector('[data-export]').addEventListener('click', async () => {
@@ -184,17 +229,14 @@ export default async function render(root) {
         confirmLabel: 'Import',
       });
       if (!ok) return;
-      const { dbPut } = await import('../core.js');
       let count = 0;
       for (const store of ['projects', 'properties', 'agents', 'settings']) {
-        for (const item of data[store] || []) {
-          if (item && item.id) {
-            await dbPut(store, item);
-            count += 1;
-          }
-        }
+        const items = (data[store] || []).filter((item) => item && item.id);
+        if (!items.length) continue;
+        const saved = await dbPutMany(store, items);
+        count += saved.length;
       }
-      toast(`Imported ${count} records`, 'ok');
+      toast(`Imported ${count} records into the shared workspace`, 'ok');
       render(root);
     } catch (err) {
       toast(`Import failed: ${err.message}`, 'err');
@@ -203,16 +245,16 @@ export default async function render(root) {
 
   root.querySelector('[data-reset]').addEventListener('click', async () => {
     const ok = await confirmDialog({
-      title: 'Clear all local data?',
-      message: 'Every tour, property, presenter and setting in this browser will be deleted. Export a backup first if you need it.',
+      title: 'Clear all workspace data?',
+      message: 'Every tour, property, presenter and setting will be deleted from the server for every device using this workspace. Export a backup first if you need it.',
       confirmLabel: 'Clear everything',
       danger: true,
     });
     if (!ok) return;
-    for (const store of ['projects', 'properties', 'agents', 'settings', 'media']) {
+    for (const store of ['projects', 'properties', 'agents', 'settings']) {
       await dbClear(store);
     }
-    toast('Local data cleared', 'ok');
+    toast('Workspace data cleared', 'ok');
     render(root);
   });
 }

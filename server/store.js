@@ -315,7 +315,152 @@ function listMedia() {
   return Object.values(media);
 }
 
+// ── Shared workspace data (projects, properties, presenters, settings) ─
+// Stored on the server so every device opening the same VITOUR URL sees the
+// same workspace. Each collection is an id-keyed map inside appdata.json.
+const DATA_FILE = path.join(DATA_DIR, 'appdata.json');
+const DATA_COLLECTIONS = ['projects', 'properties', 'agents', 'settings'];
+const DATA_COLLECTION_SET = new Set(DATA_COLLECTIONS);
+const RECORD_ID_RE = /^[A-Za-z0-9._:-]{1,200}$/;
+
+function blankData() {
+  const out = {};
+  for (const name of DATA_COLLECTIONS) out[name] = Object.create(null);
+  return out;
+}
+
+let appData = null;
+
+function loadAppData() {
+  if (appData) return appData;
+  appData = blankData();
+  const raw = readJson(DATA_FILE, null);
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const name of DATA_COLLECTIONS) {
+      const rows = raw[name];
+      if (!rows || typeof rows !== 'object' || Array.isArray(rows)) continue;
+      for (const [key, value] of Object.entries(rows)) {
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          appData[name][key] = value;
+        }
+      }
+    }
+  }
+  return appData;
+}
+
+function persistAppDataNow() {
+  atomicWrite(DATA_FILE, JSON.stringify(loadAppData(), null, 2));
+}
+
+function assertCollection(collection) {
+  if (!DATA_COLLECTION_SET.has(collection)) {
+    const err = new Error('Unknown data collection');
+    err.status = 404;
+    err.code = 'UNKNOWN_COLLECTION';
+    throw err;
+  }
+  return collection;
+}
+
+function assertRecordId(recordId) {
+  const value = String(recordId == null ? '' : recordId).trim();
+  if (!RECORD_ID_RE.test(value)) {
+    const err = new Error('Invalid record id');
+    err.status = 400;
+    err.code = 'INVALID_ID';
+    throw err;
+  }
+  return value;
+}
+
+function assertRecord(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    const err = new Error('Record must be a JSON object');
+    err.status = 400;
+    err.code = 'INVALID_RECORD';
+    throw err;
+  }
+  return record;
+}
+
+function listRecords(collection) {
+  assertCollection(collection);
+  return Object.values(loadAppData()[collection]);
+}
+
+function getRecord(collection, recordId) {
+  assertCollection(collection);
+  return loadAppData()[collection][assertRecordId(recordId)] || null;
+}
+
+function putRecord(collection, record) {
+  assertCollection(collection);
+  assertRecord(record);
+  const key = assertRecordId(record.id);
+  const saved = { ...record, id: key };
+  loadAppData()[collection][key] = saved;
+  persistAppDataNow();
+  return saved;
+}
+
+function putRecords(collection, records) {
+  assertCollection(collection);
+  if (!Array.isArray(records)) {
+    const err = new Error('Records must be an array');
+    err.status = 400;
+    err.code = 'INVALID_RECORD';
+    throw err;
+  }
+  const staged = records.map((record) => {
+    assertRecord(record);
+    const key = assertRecordId(record.id);
+    return [key, { ...record, id: key }];
+  });
+  for (const [key, saved] of staged) loadAppData()[collection][key] = saved;
+  if (staged.length) persistAppDataNow();
+  return staged.map(([, saved]) => saved);
+}
+
+function deleteRecord(collection, recordId) {
+  assertCollection(collection);
+  const key = assertRecordId(recordId);
+  const rows = loadAppData()[collection];
+  const existed = Object.prototype.hasOwnProperty.call(rows, key);
+  if (existed) {
+    delete rows[key];
+    persistAppDataNow();
+  }
+  return existed;
+}
+
+function clearCollection(collection) {
+  assertCollection(collection);
+  const count = Object.keys(loadAppData()[collection]).length;
+  loadAppData()[collection] = Object.create(null);
+  if (count) persistAppDataNow();
+  return count;
+}
+
+function exportAppData() {
+  const data = loadAppData();
+  const out = {};
+  for (const name of DATA_COLLECTIONS) {
+    out[name] = Object.values(data[name]);
+  }
+  return out;
+}
+
 module.exports = {
+  DATA_COLLECTIONS,
+  listRecords,
+  getRecord,
+  putRecord,
+  putRecords,
+  deleteRecord,
+  clearCollection,
+  exportAppData,
+  persistAppDataNow,
   ROOT,
   DATA_DIR,
   UPLOAD_DIR,

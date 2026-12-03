@@ -91,7 +91,7 @@ export function propertyModal(existing = null) {
           </div>
           <input type="file" accept="image/*" multiple data-photo-input class="hidden" />
           <div class="photo-grid" data-photo-grid>${photoGrid()}</div>
-          <span class="hint">Used for scene reference images and the project cover. Images are resized and stored locally.</span>
+          <span class="hint">Used for scene reference images and the project cover. Images are resized and stored in the shared workspace.</span>
         </div>
       </div>`;
 
@@ -258,7 +258,7 @@ export async function agentModal(existing = null) {
             <div class="stack" style="gap:8px">
               <button type="button" class="btn btn-sm" data-add-image>${icon('upload')} Upload portrait</button>
               <button type="button" class="btn btn-sm btn-ghost ${value.image ? '' : 'hidden'}" data-remove-image>Remove</button>
-              <span class="hint">A clear front-facing portrait works best for lip-sync. Stored locally.</span>
+              <span class="hint">A clear front-facing portrait works best for lip-sync. Stored in the shared workspace.</span>
             </div>
           </div>
           <input type="file" accept="image/*" data-image-input class="hidden" />

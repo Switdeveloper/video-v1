@@ -48,7 +48,7 @@ export default async function render(root, params) {
     root.innerHTML = `<div class="empty">
       <div class="empty-icon">${icon('alert')}</div>
       <h3>Tour not found</h3>
-      <p>It may have been deleted from this browser.</p>
+      <p>It may have been deleted from the shared workspace.</p>
       <button class="btn btn-accent" data-back>Back to dashboard</button>
     </div>`;
     root.querySelector('[data-back]').addEventListener('click', () => go('/'));

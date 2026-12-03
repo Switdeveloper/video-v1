@@ -82,7 +82,7 @@ export default async function render(root) {
       if (!agent) return;
       const ok = await confirmDialog({
         title: 'Delete this presenter?',
-        message: `“${agent.name}” will be removed from the local database. Existing tours keep their saved scripts and clips.`,
+        message: `“${agent.name}” will be removed from the shared workspace. Existing tours keep their saved scripts and clips.`,
         confirmLabel: 'Delete presenter',
         danger: true,
       });

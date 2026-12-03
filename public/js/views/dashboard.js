@@ -159,7 +159,7 @@ export default async function render(root) {
       const project = projects.find((p) => p.id === id);
       const ok = await confirmDialog({
         title: 'Delete this tour?',
-        message: `“${project?.title || 'Untitled tour'}” and its clips will be removed from this browser. This cannot be undone.`,
+        message: `“${project?.title || 'Untitled tour'}” and its clips will be removed from the shared workspace for every device. This cannot be undone.`,
         confirmLabel: 'Delete tour',
         danger: true,
       });

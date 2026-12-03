@@ -1,4 +1,4 @@
-/* VITOUR core: API client, IndexedDB, UI primitives, helpers. */
+/* VITOUR core: API client, shared workspace storage, UI primitives, helpers. */
 
 // ── API ────────────────────────────────────────────────────────────────
 export class ApiError extends Error {
@@ -84,102 +84,120 @@ export const api = {
   stitch: (body) => request('/stitch', { method: 'POST', body }),
 };
 
-// ── IndexedDB ──────────────────────────────────────────────────────────
-const DB_NAME = 'vitour-db';
-const DB_VERSION = 1;
-const STORE_KEYS = {
-  projects: 'id',
-  agents: 'id',
-  properties: 'id',
-  media: 'id',
-  settings: 'id',
-};
+// ── Shared workspace storage ───────────────────────────────────────────
+// Projects, properties, presenters and settings live on the VITOUR server
+// (data/appdata.json). Every device opening the same URL sees the same data.
+// The db* names are kept so the views read naturally and stay unchanged.
 
-let dbPromise = null;
-
-export function openDB() {
-  if (dbPromise) return dbPromise;
-  dbPromise = new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      for (const [store, keyPath] of Object.entries(STORE_KEYS)) {
-        if (!db.objectStoreNames.contains(store)) {
-          db.createObjectStore(store, { keyPath });
-        }
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-  return dbPromise;
-}
-
-function tx(store, mode, fn) {
-  return openDB().then(
-    (db) =>
-      new Promise((resolve, reject) => {
-        const transaction = db.transaction(store, mode);
-        const objectStore = transaction.objectStore(store);
-        let result;
-        try {
-          result = fn(objectStore);
-        } catch (err) {
-          reject(err);
-          return;
-        }
-        transaction.oncomplete = () => resolve(result && result.__req ? result.__req.result : result);
-        transaction.onerror = () => reject(transaction.error);
-        transaction.onabort = () => reject(transaction.error);
-      })
-  );
+function dataPath(store, key) {
+  const base = `/data/${encodeURIComponent(store)}`;
+  return key == null ? base : `${base}/${encodeURIComponent(key)}`;
 }
 
 export async function dbGet(store, key) {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const req = db.transaction(store, 'readonly').objectStore(store).get(key);
-    req.onsuccess = () => resolve(req.result || null);
-    req.onerror = () => reject(req.error);
-  });
+  const { item } = await request(dataPath(store, key));
+  return item || null;
 }
 
 export async function dbGetAll(store) {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const req = db.transaction(store, 'readonly').objectStore(store).getAll();
-    req.onsuccess = () => resolve(req.result || []);
-    req.onerror = () => reject(req.error);
-  });
+  const { items } = await request(dataPath(store));
+  return Array.isArray(items) ? items : [];
 }
 
 export async function dbPut(store, value) {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx2 = db.transaction(store, 'readwrite');
-    tx2.objectStore(store).put(value);
-    tx2.oncomplete = () => resolve(value);
-    tx2.onerror = () => reject(tx2.error);
+  if (!value || !value.id) throw new Error('Cannot save a record without an id');
+  const { item } = await request(dataPath(store, value.id), { method: 'PUT', body: value });
+  return item;
+}
+
+export async function dbPutMany(store, values) {
+  if (!Array.isArray(values) || !values.length) return [];
+  const { items } = await request(`${dataPath(store)}/bulk`, {
+    method: 'POST',
+    body: { items: values },
   });
+  return Array.isArray(items) ? items : [];
 }
 
 export async function dbDelete(store, key) {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx2 = db.transaction(store, 'readwrite');
-    tx2.objectStore(store).delete(key);
-    tx2.oncomplete = () => resolve(true);
-    tx2.onerror = () => reject(tx2.error);
-  });
+  await request(dataPath(store, key), { method: 'DELETE' });
+  return true;
 }
 
 export async function dbClear(store) {
-  const db = await openDB();
+  await request(dataPath(store), { method: 'DELETE' });
+  return true;
+}
+
+// ── Legacy browser data (read-only migration helper) ───────────────────
+// Earlier builds saved everything in the browser's `vitour-db` IndexedDB.
+// These helpers only read that old database so Settings can move it to the
+// server once; new data is never written back to the browser.
+const LEGACY_DB_NAME = 'vitour-db';
+const LEGACY_STORES = ['projects', 'properties', 'agents', 'settings'];
+
+function openLegacyDatabase() {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   return new Promise((resolve, reject) => {
-    const tx2 = db.transaction(store, 'readwrite');
-    tx2.objectStore(store).clear();
-    tx2.oncomplete = () => resolve(true);
-    tx2.onerror = () => reject(tx2.error);
+    let existed = true;
+    const req = indexedDB.open(LEGACY_DB_NAME);
+    req.onupgradeneeded = () => {
+      existed = false;
+      req.transaction.abort();
+    };
+    req.onsuccess = () => {
+      if (!existed) {
+        req.result.close();
+        resolve(null);
+        return;
+      }
+      resolve(req.result);
+    };
+    req.onerror = () => (existed ? reject(req.error) : resolve(null));
+    req.onblocked = () => reject(new Error('Close other VITOUR tabs and try again'));
+  });
+}
+
+function readLegacyStore(db, name) {
+  if (!db.objectStoreNames.contains(name)) return Promise.resolve([]);
+  return new Promise((resolve, reject) => {
+    try {
+      const req = db.transaction(name, 'readonly').objectStore(name).getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+export async function getLegacyBrowserData() {
+  let db;
+  try {
+    db = await openLegacyDatabase();
+    if (!db) return { available: false, data: {}, total: 0 };
+    const data = {};
+    let total = 0;
+    for (const name of LEGACY_STORES) {
+      const rows = await readLegacyStore(db, name);
+      data[name] = rows;
+      total += rows.length;
+    }
+    return { available: total > 0, data, total };
+  } catch (err) {
+    return { available: false, data: {}, total: 0, error: err.message };
+  } finally {
+    db?.close();
+  }
+}
+
+export function deleteLegacyBrowserData() {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const req = indexedDB.deleteDatabase(LEGACY_DB_NAME);
+    req.onsuccess = () => resolve(true);
+    req.onerror = () => resolve(false);
+    req.onblocked = () => resolve(false);
   });
 }
 

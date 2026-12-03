@@ -14,7 +14,7 @@ VITOUR turns a property listing and a presenter profile into a narrated, lip-syn
 | Model management | Admin console switches the OpenRouter script model, the ElevenLabs voice/model, and the Seedance video endpoints/render defaults. Provider keys are encrypted at rest in `data/vault.json` (AES-256-GCM) and never leave the server. |
 | HD lip-synced video | Higgsfield **Seedance 2.5 reference-to-video** receives the presenter portrait + narration audio. Scenes can be toggled between lip-sync and property b-roll. |
 | Automatic stitching | Completed clips are concatenated server-side with ffmpeg (stream-copy first, 720p re-encode fallback). |
-| History + pause/resume | Tours are saved in IndexedDB. Generation runs as a resumable queue — pause closes the polling loop, running provider jobs continue, and resume picks them up. |
+| History + pause/resume | Tours are saved in the shared server workspace, so every device sees the same history. Generation runs as a resumable queue — pause closes the polling loop, running provider jobs continue, and resume picks them up. |
 | Presenter profiles | Portrait, name, role, biography, delivery notes and an optional voice input. Upload an audio sample or record directly in the browser; the server routes it to ElevenLabs instant voice cloning and assigns the returned voice ID to the presenter. |
 | Property database | Detailed description, specs, price, features, notes and photos; the description is the script source material. |
 | Interactive narration | Scriptwriter produces room-by-room first-person walkthroughs with questions, transitions and concrete selling points from the listing. |
@@ -47,7 +47,7 @@ Open <http://127.0.0.1:8787>. The app boots in **mock mode** when no Higgsfield 
 
 Keys can also be supplied through `.env` on first run; the admin console is the preferred way to rotate them.
 
-**Keys are server-wide, not browser-local.** Saving a key (with **Save key**, **Test & save**, or **Save all settings**) writes it to the encrypted vault at `data/vault.json` on the server. Every device that opens the same VITOUR URL loads those masked key statuses from the server and can edit them in `/#/admin`. Tours, properties and presenters are still stored per-browser in IndexedDB — export a backup from **Settings** if you need them on another device.
+**Keys are server-wide, not browser-local.** Saving a key (with **Save key**, **Test & save**, or **Save all settings**) writes it to the encrypted vault at `data/vault.json` on the server. Every device that opens the same VITOUR URL loads those masked key statuses from the server and can edit them in `/#/admin`. Tours, properties, presenters and workspace defaults are stored on the server too (`data/appdata.json`), so the same workspace appears on every device — no per-browser copy to sync.
 
 ### Opening the app from another device
 
@@ -82,7 +82,7 @@ Browsers only allow microphone capture on `localhost` or HTTPS. Over plain `http
 | `ELEVENLABS_API_KEY` | Optional first-run ElevenLabs key for AI narration. |
 | `OPENROUTER_API_KEY` | Optional first-run script key. |
 | `MOCK_MODE` | `true` forces simulated generation even with provider keys. |
-| `DATA_DIR` | Storage root for uploads, stitched files, jobs, media metadata and the vault (default `./data`). |
+| `DATA_DIR` | Storage root for uploads, stitched files, jobs, media metadata, shared workspace data (`appdata.json`) and the vault (default `./data`). |
 | `OPENROUTER_BASE` | Override the OpenRouter API base (default `https://openrouter.ai/api/v1`). |
 | `HIGGSFIELD_BASE` | Override the Higgsfield API base (default `https://api.higgsfield.ai`). |
 | `ELEVENLABS_BASE` | Override the ElevenLabs API base (default `https://api.elevenlabs.io`). |
@@ -100,7 +100,7 @@ Browsers only allow microphone capture on `localhost` or HTTPS. Over plain `http
 5. **Generate** — run the queue with pause/resume and per-scene retry/cancel. Mock jobs finish without a video file.
 6. **Export** — stitch clips into one MP4, download individual clips, export the script or the full project JSON.
 
-Project history, properties, presenters and preferences are stored in the browser (`vitour-db` IndexedDB). Use **Settings → Export backup** before clearing site data.
+Project history, properties, presenters and preferences are stored on the server in `data/appdata.json`, so every device opening the same URL shares them. Use **Settings → Export backup** for an offline copy. If the browser still holds data from the old browser-only build, **Settings → Old browser data found → Move to server** imports it once and removes the local copy.
 
 ### Presenter voice cloning
 
@@ -150,7 +150,7 @@ Notes:
 ```
 server/
   index.js       Express app, auth, media, jobs, routes, static SPA
-  store.js       encrypted vault, model registry, jobs, media metadata
+  store.js       encrypted vault, model registry, jobs, media, shared workspace data
   higgsfield.js  Seedance submit/status/cancel/upload adapter
   elevenlabs.js  TTS + instant voice cloning adapter
   openrouter.js  chat-completions proxy
@@ -160,7 +160,7 @@ public/
   index.html     app shell
   css/app.css    design system
   js/app.js      hash router + shell
-  js/core.js     API client, IndexedDB, UI primitives
+  js/core.js     API client, shared storage, UI primitives
   js/voice.js    WAV recorder and audio conversion
   js/forms.js    property/presenter dialogs
   js/views/      dashboard, properties, agents, project wizard, settings, admin
@@ -173,6 +173,10 @@ data/            runtime storage (git-ignored)
 | --- | --- | --- |
 | `GET` | `/api/health` | Server, provider and ffmpeg status. |
 | `GET` | `/api/config` | Public render defaults and feature flags. |
+| `GET` | `/api/data` | Export every shared workspace collection. |
+| `GET`/`DELETE` | `/api/data/:collection` | List or clear projects, properties, agents or settings. |
+| `GET`/`PUT`/`DELETE` | `/api/data/:collection/:id` | Read, upsert or delete one workspace record. |
+| `POST` | `/api/data/:collection/bulk` | Upsert many records (backup import). |
 | `POST` | `/api/media` | Multipart media upload (60 MB limit). |
 | `POST` | `/api/presenter-voice` | Upload a presenter sample; saves it and, when configured, clones it with ElevenLabs. |
 | `POST` | `/api/presenter-voice/:mediaId/clone` | Retry cloning a previously saved presenter sample. |
@@ -201,7 +205,7 @@ Admin credentials are never included in any response — only masked suffixes an
 - CSP, `X-Frame-Options: DENY`, `nosniff` and a restrictive permissions policy are set on every response.
 - Uploads are type-checked against an allow-list and size-capped.
 - Admin login is rate-limited (10 attempts / 15 minutes per IP), uses timing-safe comparison, and issues an in-memory session cookie.
-- This is a single-user local tool. If you expose it beyond localhost, put it behind HTTPS and a reverse proxy with its own access control.
+- This is a single-user local tool. If you expose it beyond localhost, put it behind HTTPS and a reverse proxy with its own access control. Workspace data (`projects`, `properties`, `agents`, `settings`) is shared by everyone who can reach the URL; the admin password protects provider keys and model settings, not the workspace itself.
 
 ---
 
@@ -214,7 +218,7 @@ Admin credentials are never included in any response — only masked suffixes an
 3. **Use localhost** through an SSH tunnel from your computer: `ssh -L 8787:127.0.0.1:8787 newuser@179.236.79.200`, then open `http://127.0.0.1:8787`.
 4. **Serve the app over HTTPS** behind a reverse proxy with a trusted certificate.
 
-Note that projects, presenters and properties are stored in the browser’s IndexedDB per origin. Changing from `http://179.236.79.200:8787` to `http://127.0.0.1:8787` or HTTPS gives you a fresh origin; use **Settings → Export backup** and import it there first.
+Projects, presenters, properties and settings now live on the server, so switching between `http://179.236.79.200:8787`, `http://127.0.0.1:8787` and an HTTPS tunnel no longer changes which data you see. If a browser still has records from the old browser-only version, open **Settings → Old browser data found → Move to server** once.
 
 **Scripts are generic** — mock mode is active. Add an OpenRouter key in the admin console and test it.
 
@@ -254,7 +258,8 @@ There is no bundler. The front end is native ES modules served from `public/`.
 
 ## Known limits
 
-- IndexedDB is per-browser and can be cleared by the user; export backups for anything important.
+- Workspace data is stored in `data/appdata.json` on the server. Back up `data/` and use **Settings → Export backup** for a portable copy.
+- The workspace has no per-user accounts. Anyone who can open the VITOUR URL can read and edit tours, properties and presenters. The admin password only protects provider keys and model settings.
 - Stitched videos and uploaded media live under `data/` on the server and are not automatically garbage-collected.
 - Mock mode intentionally produces jobs without video files, so stitching is unavailable until real generation is configured.
 - Provider pricing, content moderation and model availability are controlled by Higgsfield, ElevenLabs and OpenRouter. AI narration is billed per character by ElevenLabs; bulk generation only fills scenes that lack audio.

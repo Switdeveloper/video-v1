@@ -318,7 +318,7 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '25mb' }));
 
 app.use('/media', express.static(store.UPLOAD_DIR, { fallthrough: true, index: false, maxAge: '1h' }));
 app.use('/stitched', express.static(store.STITCH_DIR, { fallthrough: true, index: false, maxAge: '1h' }));
@@ -375,6 +375,39 @@ app.get('/api/config', wrap(async (req, res) => {
     },
   });
 }));
+
+// ── Shared workspace data ──────────────────────────────────────────────
+// Projects, properties, presenters and settings live on the server so every
+// device that opens the same VITOUR URL works against the same workspace.
+app.get('/api/data', (req, res) => {
+  res.json({ data: store.exportAppData() });
+});
+
+app.get('/api/data/:collection', (req, res) => {
+  res.json({ items: store.listRecords(req.params.collection) });
+});
+
+app.post('/api/data/:collection/bulk', (req, res) => {
+  const items = store.putRecords(req.params.collection, req.body?.items);
+  res.json({ items, count: items.length });
+});
+
+app.get('/api/data/:collection/:id', (req, res) => {
+  res.json({ item: store.getRecord(req.params.collection, req.params.id) });
+});
+
+app.put('/api/data/:collection/:id', (req, res) => {
+  const record = { ...(req.body || {}), id: req.params.id };
+  res.json({ item: store.putRecord(req.params.collection, record) });
+});
+
+app.delete('/api/data/:collection/:id', (req, res) => {
+  res.json({ ok: true, deleted: store.deleteRecord(req.params.collection, req.params.id) });
+});
+
+app.delete('/api/data/:collection', (req, res) => {
+  res.json({ ok: true, cleared: store.clearCollection(req.params.collection) });
+});
 
 // ── Admin auth ─────────────────────────────────────────────────────────
 const loginAttempts = new Map();
@@ -984,6 +1017,7 @@ const server = app.listen(PORT, HOST, () => {
 function shutdown(signal) {
   console.log(`\n[server] ${signal} — shutting down`);
   store.persistJobsNow();
+  store.persistAppDataNow();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 5000).unref();
 }
