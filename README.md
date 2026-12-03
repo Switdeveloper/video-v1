@@ -47,6 +47,8 @@ Open <http://127.0.0.1:8787>. The app boots in **mock mode** when no Higgsfield 
 
 Keys can also be supplied through `.env` on first run; the admin console is the preferred way to rotate them.
 
+**Keys are server-wide, not browser-local.** Saving a key (with **Save key**, **Test & save**, or **Save all settings**) writes it to the encrypted vault at `data/vault.json` on the server. Every device that opens the same VITOUR URL loads those masked key statuses from the server and can edit them in `/#/admin`. Tours, properties and presenters are still stored per-browser in IndexedDB — export a backup from **Settings** if you need them on another device.
+
 ### Opening the app from another device
 
 `127.0.0.1` means "this machine". On a phone or laptop it points at the phone/laptop, not at the server. The app also binds to `127.0.0.1` by default (`HOST`), so it only accepts local connections.

@@ -51,7 +51,7 @@ export default async function render(root) {
       <div>
         <div class="page-kicker">Restricted</div>
         <h1 class="page-title">Admin console</h1>
-        <p class="page-sub">Provider credentials are encrypted at rest on the server and never sent to the browser. Update keys or switch model versions here.</p>
+        <p class="page-sub">Provider credentials are encrypted at rest on the server and never sent to the browser. Saved keys are shared by every device using this URL; update them here or switch model versions below.</p>
       </div>
       <div class="page-actions">
         <button class="btn" data-logout>${icon('logout')} Sign out</button>
@@ -81,7 +81,8 @@ export default async function render(root) {
             </div>
             <div class="hint">Leave both blank to keep the current credentials. Saved secrets are masked when read back.</div>
             <div class="flex wrap mt-2">
-              <button class="btn btn-sm" data-test="higgsfield">${icon('zap')} Test connection</button>
+              <button class="btn btn-sm" data-test="higgsfield">${icon('zap')} Test &amp; save</button>
+              <button class="btn btn-sm btn-accent" data-save-key="higgsfield">${icon('check')} Save key</button>
               ${settings.higgsfield.configured ? '<button class="btn btn-sm btn-ghost" data-clear="higgsfield">Remove keys</button>' : ''}
             </div>
           </div>
@@ -101,7 +102,8 @@ export default async function render(root) {
               <input class="input" type="password" data-key="or-key" autocomplete="new-password" placeholder="${esc(settings.openrouter.keyMasked || 'sk-or-v1-…')}" />
             </label>
             <div class="flex wrap mt-2">
-              <button class="btn btn-sm" data-test="openrouter">${icon('zap')} Test key</button>
+              <button class="btn btn-sm" data-test="openrouter">${icon('zap')} Test &amp; save</button>
+              <button class="btn btn-sm btn-accent" data-save-key="openrouter">${icon('check')} Save key</button>
               ${settings.openrouter.configured ? '<button class="btn btn-sm btn-ghost" data-clear="openrouter">Remove key</button>' : ''}
             </div>
           </div>
@@ -162,7 +164,8 @@ export default async function render(root) {
             </div>
             <div class="hint">Presenters can override the default voice with their own ElevenLabs voice ID. Without a key, the studio generates silent placeholder audio in mock mode.</div>
             <div class="flex wrap mt-2">
-              <button class="btn btn-sm" data-test="elevenlabs">${icon('zap')} Test key</button>
+              <button class="btn btn-sm" data-test="elevenlabs">${icon('zap')} Test &amp; save</button>
+              <button class="btn btn-sm btn-accent" data-save-key="elevenlabs">${icon('check')} Save key</button>
               <button class="btn btn-sm" data-load-voices>${icon('refresh')} Refresh voices</button>
               ${settings.elevenlabs?.configured ? '<button class="btn btn-sm btn-ghost" data-clear="elevenlabs">Remove key</button>' : ''}
             </div>
@@ -337,11 +340,21 @@ export default async function render(root) {
               : await api.testOpenrouter(entered.openrouter);
         const label = which === 'higgsfield' ? 'Higgsfield' : which === 'elevenlabs' ? 'ElevenLabs' : 'OpenRouter';
         if (result.ok) {
-          toast(
-            `${label} key works${result.label ? ` (${result.label})` : ''}${hasEntered ? ' — click Save all settings to keep it' : ''}`,
-            'ok',
-            6000
-          );
+          if (hasEntered) {
+            const payload =
+              which === 'higgsfield'
+                ? { higgsfield: entered.higgsfield }
+                : { [which]: { apiKey: entered[which] } };
+            try {
+              await api.saveAdminSettings(payload);
+              toast(`${label} key works and was saved to the server — available on all devices`, 'ok', 7000);
+              render(root);
+            } catch (saveErr) {
+              toast(`${label} key works but could not be saved: ${saveErr.message}`, 'err', 7000);
+            }
+          } else {
+            toast(`${label} saved key works${result.label ? ` (${result.label})` : ''}`, 'ok');
+          }
         } else {
           const detail =
             result.reason === 'not_configured'
@@ -356,6 +369,38 @@ export default async function render(root) {
       } catch (err) {
         toast(err.message, 'err', 7000);
       } finally {
+        btn.disabled = false;
+        btn.innerHTML = original;
+      }
+    })
+  );
+
+  root.querySelectorAll('[data-save-key]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const provider = btn.dataset.saveKey;
+      const label = provider === 'higgsfield' ? 'Higgsfield' : provider === 'elevenlabs' ? 'ElevenLabs' : 'OpenRouter';
+      let payload;
+      if (provider === 'higgsfield') {
+        const keyId = val('[data-key="hf-id"]');
+        const keySecret = val('[data-key="hf-secret"]');
+        if (!keyId && !keySecret) return toast('Enter the Higgsfield key ID and secret first', 'err');
+        if (!keyId || !keySecret) return toast('Higgsfield needs both the key ID and key secret', 'err');
+        payload = { higgsfield: { keyId, keySecret } };
+      } else {
+        const apiKey = val(provider === 'elevenlabs' ? '[data-key="el-key"]' : '[data-key="or-key"]');
+        if (!apiKey) return toast(`Enter the ${label} API key first`, 'err');
+        payload = { [provider]: { apiKey } };
+      }
+
+      const original = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner light"></span> Saving…';
+      try {
+        await api.saveAdminSettings(payload);
+        toast(`${label} key saved to the server — available on all devices`, 'ok', 6000);
+        render(root);
+      } catch (err) {
+        toast(err.message, 'err', 7000);
         btn.disabled = false;
         btn.innerHTML = original;
       }
