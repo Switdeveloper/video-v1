@@ -8,6 +8,7 @@ const BYTES_PER_SAMPLE = 2; // signed 16-bit little-endian mono PCM
 const MIN_SECONDS = 2;
 const MAX_SECONDS = 30;
 const MAX_TEXT = 1200;
+const MAX_CLONE_BYTES = 25 * 1024 * 1024;
 
 const DEFAULT_VOICE_ID = '21m00Tcm4TlvDq8ikWAM'; // ElevenLabs "Rachel"
 const DEFAULT_MODEL_ID = 'eleven_multilingual_v2';
@@ -57,7 +58,7 @@ function assertVoiceId(voiceId) {
 }
 
 async function http(path, options = {}) {
-  const { method = 'GET', body, timeout = 60000, raw = false, apiKey = '' } = options;
+  const { method = 'GET', body, form, timeout = 60000, raw = false, apiKey = '' } = options;
   const creds = credentials();
   if (!apiKey && !creds) throw new VoiceError('ElevenLabs API key is not configured', 401);
 
@@ -69,7 +70,8 @@ async function http(path, options = {}) {
     res = await fetch(`${BASE}${path}`, {
       method,
       headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      // FormData sets its own multipart boundary — never add Content-Type here.
+      body: form !== undefined ? form : body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(timeout),
     });
   } catch (err) {
@@ -226,6 +228,46 @@ async function listVoices({ fresh = false, apiKey = '' } = {}) {
   return voices;
 }
 
+// Instant Voice Clone (IVC): upload a presenter sample, get a reusable voice ID.
+// The returned ID is stored on the presenter profile and replaces the default
+// studio voice for that presenter on every future TTS/render call.
+async function cloneVoice({ name, audio, filename = 'presenter-sample.wav', contentType = 'audio/wav', description = '' } = {}) {
+  if (!credentials()) {
+    throw new VoiceError('ElevenLabs API key is not configured, so voice cloning is unavailable', 400);
+  }
+
+  const buffer = Buffer.isBuffer(audio) ? audio : Buffer.from(audio || []);
+  if (!buffer.length) throw new VoiceError('A voice sample is required', 400);
+  if (buffer.length > MAX_CLONE_BYTES) {
+    throw new VoiceError('Voice sample is too large (25 MB max)', 413);
+  }
+
+  const voiceName = String(name || 'Presenter')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80) || 'Presenter';
+  const safeFilename = String(filename || 'presenter-sample.wav')
+    .replace(/[^\w.-]+/g, '-')
+    .slice(-100) || 'presenter-sample.wav';
+
+  const form = new FormData();
+  form.append('name', voiceName);
+  form.append('files', new Blob([buffer], { type: contentType || 'audio/wav' }), safeFilename);
+  const notes = String(description || '').replace(/\s+/g, ' ').trim();
+  if (notes) form.append('description', notes.slice(0, 500));
+
+  const payload = await http('/v1/voices/add', { method: 'POST', form, timeout: 180000 });
+  const voiceId = payload?.voice_id || payload?.voiceId;
+  if (!voiceId) throw new VoiceError('ElevenLabs did not return a cloned voice ID', 502, payload);
+
+  clearVoicesCache();
+  return {
+    voiceId: String(voiceId),
+    name: voiceName,
+    requiresVerification: Boolean(payload?.requires_verification),
+  };
+}
+
 async function testKey(apiKey) {
   const key = typeof apiKey === 'string' ? apiKey.trim() : '';
   if (!key && !credentials()) return { ok: false, reason: 'not_configured' };
@@ -244,11 +286,13 @@ module.exports = {
   MAX_TEXT,
   MAX_SECONDS,
   MIN_SECONDS,
+  MAX_CLONE_BYTES,
   VoiceError,
   credentials,
   isConfigured,
   settings,
   synthesize,
+  cloneVoice,
   normalizePcm,
   pcmDuration,
   pcmToWav,

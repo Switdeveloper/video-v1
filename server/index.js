@@ -204,6 +204,20 @@ const upload = multer({
   },
 });
 
+// Presenter voice samples are capped smaller than general media because they
+// are forwarded to ElevenLabs for instant voice cloning.
+const voiceUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: elevenlabs.MAX_CLONE_BYTES, files: 1 },
+  fileFilter(req, file, cb) {
+    const type = String(file.mimetype || '').toLowerCase().split(';')[0].trim();
+    if (!type.startsWith('audio/') || !MIME_EXT[type]) {
+      return cb(httpError(415, `Upload an audio sample (WAV, MP3, M4A or WebM). Received: ${type || 'unknown'}`));
+    }
+    cb(null, true);
+  },
+});
+
 async function resolvePublicMedia(ref, label) {
   if (!ref || typeof ref !== 'string') throw httpError(400, `${label} is required`);
   if (/^https:\/\//i.test(ref)) return ref;
@@ -579,6 +593,121 @@ app.post('/api/media', upload.single('file'), (req, res) => {
   });
   res.status(201).json({ media: record });
 });
+
+// ── Presenter voice cloning (ElevenLabs IVC) ───────────────────────────
+function cleanPresenterName(value) {
+  return String(value || '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'Presenter';
+}
+
+function wavDuration(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 44) return null;
+  if (buffer.toString('ascii', 0, 4) !== 'RIFF' || buffer.toString('ascii', 8, 12) !== 'WAVE') return null;
+  let offset = 12;
+  let byteRate = 0;
+  while (offset + 8 <= buffer.length) {
+    const chunk = buffer.toString('ascii', offset, offset + 4);
+    const size = buffer.readUInt32LE(offset + 4);
+    if (chunk === 'fmt ' && size >= 16 && offset + 20 <= buffer.length) {
+      byteRate = buffer.readUInt32LE(offset + 16);
+    }
+    if (chunk === 'data') {
+      const dataSize = Math.min(size, buffer.length - offset - 8);
+      return byteRate > 0 && dataSize > 0 ? dataSize / byteRate : null;
+    }
+    offset += 8 + size + (size % 2);
+  }
+  return null;
+}
+
+async function clonePresenterMedia(media, presenterName, description = '') {
+  if (!elevenlabs.isConfigured()) {
+    return {
+      cloned: false,
+      reason: 'not_configured',
+      message: 'Voice sample received and saved. Add an ElevenLabs key in the admin console to finish cloning.',
+    };
+  }
+
+  const file = path.join(store.UPLOAD_DIR, media.filename);
+  if (!fs.existsSync(file)) {
+    return { cloned: false, reason: 'missing_file', message: 'The saved voice sample file is missing on the server.' };
+  }
+
+  try {
+    const voice = await elevenlabs.cloneVoice({
+      name: `${cleanPresenterName(presenterName)} — VITOUR`,
+      audio: fs.readFileSync(file),
+      filename: media.filename,
+      contentType: media.contentType,
+      description: String(description || '').slice(0, 400),
+    });
+    store.updateMedia(media.id, {
+      kind: 'presenter-voice',
+      presenterName: cleanPresenterName(presenterName),
+      voiceId: voice.voiceId,
+      voiceName: voice.name,
+      clonedAt: store.now(),
+    });
+    return {
+      cloned: true,
+      voiceId: voice.voiceId,
+      voiceName: voice.name,
+      requiresVerification: voice.requiresVerification,
+    };
+  } catch (err) {
+    store.updateMedia(media.id, { kind: 'presenter-voice', presenterName: cleanPresenterName(presenterName) });
+    return {
+      cloned: false,
+      reason: err.status === 401 ? 'invalid_key' : 'clone_failed',
+      message: `Voice sample received, but cloning failed: ${err.message}`,
+    };
+  }
+}
+
+app.post('/api/presenter-voice', voiceUpload.single('file'), wrap(async (req, res) => {
+  if (!req.file) throw httpError(400, 'No voice sample uploaded');
+  const contentType = String(req.file.mimetype || '').toLowerCase().split(';')[0].trim();
+  const extension = MIME_EXT[contentType];
+  if (!extension || !contentType.startsWith('audio/')) {
+    throw httpError(415, `Unsupported audio type: ${contentType || 'unknown'}`);
+  }
+
+  const presenterName = cleanPresenterName(req.body?.name);
+  const record = persistMedia(req.file.buffer, {
+    contentType,
+    extension,
+    name: req.file.originalname || `presenter-voice${extension}`,
+  });
+  store.updateMedia(record.id, { kind: 'presenter-voice', presenterName });
+
+  const duration = wavDuration(req.file.buffer);
+  const clone = await clonePresenterMedia(record, presenterName, req.body?.notes);
+
+  res.status(201).json({
+    media: store.getMedia(record.id),
+    duration: duration ? Math.round(duration * 10) / 10 : null,
+    presenterName,
+    ...clone,
+  });
+}));
+
+app.post('/api/presenter-voice/:mediaId/clone', wrap(async (req, res) => {
+  const media = store.getMedia(req.params.mediaId);
+  if (!media) throw httpError(404, 'Voice sample not found');
+  if (!String(media.contentType || '').startsWith('audio/')) {
+    throw httpError(400, 'That upload is not an audio sample');
+  }
+  if (!elevenlabs.isConfigured()) {
+    throw httpError(400, 'ElevenLabs is not configured. Add a key in the admin console first.', 'NO_VOICE_PROVIDER');
+  }
+
+  const presenterName = cleanPresenterName(req.body?.name || media.presenterName || media.name);
+  const clone = await clonePresenterMedia(media, presenterName, req.body?.notes);
+  if (!clone.cloned) {
+    throw httpError(clone.reason === 'invalid_key' ? 401 : 502, clone.message, clone.reason === 'invalid_key' ? 'NO_VOICE_PROVIDER' : 'VOICE_CLONE_FAILED');
+  }
+  res.json({ media: store.getMedia(media.id), presenterName, ...clone });
+}));
 
 // ── ElevenLabs voice synthesis ─────────────────────────────────────────
 app.post('/api/tts', wrap(async (req, res) => {

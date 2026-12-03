@@ -66,6 +66,15 @@ export const api = {
     form.append('file', file, file.name || 'upload');
     return request('/media', { method: 'POST', form });
   },
+  presenterVoice: (file, name = '', notes = '') => {
+    const form = new FormData();
+    form.append('file', file, file.name || 'presenter-sample.wav');
+    form.append('name', name || 'Presenter');
+    if (notes) form.append('notes', notes);
+    return request('/presenter-voice', { method: 'POST', form });
+  },
+  clonePresenterVoice: (mediaId, name) =>
+    request(`/presenter-voice/${encodeURIComponent(mediaId)}/clone`, { method: 'POST', body: { name } }),
   script: (body) => request('/script', { method: 'POST', body }),
   tts: (body) => request('/tts', { method: 'POST', body }),
   voices: () => request('/voices'),

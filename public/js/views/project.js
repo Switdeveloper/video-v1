@@ -481,7 +481,11 @@ export default async function render(root, params) {
       title: live ? `Generate ${targets.length} AI voice clip${targets.length === 1 ? '' : 's'}?` : 'Generate mock voice tracks?',
       message: live
         ? `ElevenLabs will synthesize ${targets.length} scene${targets.length === 1 ? '' : 's'} using ${
-            currentAgent()?.voiceId ? `${currentAgent().name}'s voice` : 'the studio default voice'
+            currentAgent()?.voiceClone?.status === 'cloned'
+              ? `${currentAgent().name}'s cloned voice`
+              : currentAgent()?.voiceId
+                ? `${currentAgent().name}'s voice`
+                : 'the studio default voice'
           }. Each clip is billed by ElevenLabs.`
         : 'No ElevenLabs key is configured, so silent placeholder tracks will be created. Add a key in the admin console for real narration.',
       confirmLabel: live ? 'Generate voice' : 'Create placeholders',
@@ -732,7 +736,13 @@ export default async function render(root, params) {
         selected
           ? `<div class="callout info mt-3">${icon('user')} <strong>${esc(selected.name)}</strong> — ${esc(selected.role || 'Presenter')}. ${
               selected.bio ? `${esc(selected.bio.slice(0, 260))}${selected.bio.length > 260 ? '…' : ''}` : ''
-            }${selected.voiceStyle ? ` <em>Delivery: ${esc(selected.voiceStyle)}</em>` : ''}</div>`
+            }${selected.voiceStyle ? ` <em>Delivery: ${esc(selected.voiceStyle)}</em>` : ''}${
+              selected.voiceClone?.status === 'cloned'
+                ? ' <span class="badge completed">Cloned voice</span>'
+                : selected.voiceSample
+                  ? ' <span class="badge processing">Voice sample saved</span>'
+                  : ''
+            }</div>`
           : ''
       }
     `;
@@ -849,7 +859,12 @@ export default async function render(root, params) {
     const ready = list.filter((s) => project.audio[s.id]?.url).length;
     const ttsReady = config?.features?.tts !== false;
     const ttsLive = Boolean(config?.models?.voice?.configured) && !config?.models?.voice?.mockMode;
-    const voiceName = currentAgent()?.voiceId ? `${currentAgent().name}'s voice` : 'the default studio voice';
+    const agent = currentAgent();
+    const voiceName = agent?.voiceId
+      ? agent.voiceClone?.status === 'cloned'
+        ? `${agent.name}'s cloned voice`
+        : `${agent.name}'s voice`
+      : 'the default studio voice';
     return `
       <div class="between wrap" style="align-items:flex-start;gap:14px">
         <div>

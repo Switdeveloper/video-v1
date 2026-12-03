@@ -104,6 +104,17 @@ function card(agent) {
         <div style="font-family:var(--serif);font-size:19px;line-height:1.2">${esc(agent.name)}</div>
         <div class="small" style="color:var(--brand);font-weight:650">${esc(agent.role || 'Presenter')}</div>
         ${agent.voiceStyle ? `<div class="tiny muted mt-1">${esc(agent.voiceStyle)}</div>` : ''}
+        <div class="mt-1">
+          ${
+            agent.voiceClone?.status === 'cloned'
+              ? '<span class="badge completed">Cloned voice</span>'
+              : agent.voiceSample
+                ? '<span class="badge processing">Voice sample saved</span>'
+                : agent.voiceId
+                  ? '<span class="badge ready">Custom voice</span>'
+                  : '<span class="badge draft">Default voice</span>'
+          }
+        </div>
       </div>
     </div>
     <p class="small muted" style="display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden">${esc(agent.bio || '')}</p>

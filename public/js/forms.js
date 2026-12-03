@@ -8,8 +8,11 @@ import {
   esc,
   toast,
   fileToDataUrl,
+  fmtBytes,
+  fmtDuration,
   icon,
 } from './core.js';
+import { VoiceRecorder, audioDuration } from './voice.js';
 
 function field({ label, name, value = '', type = 'text', placeholder = '', full = false, required = false, rows = 0, hint = '' }) {
   const input =
@@ -167,6 +170,46 @@ export function propertyModal(existing = null) {
   });
 }
 
+const MAX_PRESENTER_SAMPLE_SECONDS = 60;
+const MAX_PRESENTER_SAMPLE_BYTES = 25 * 1024 * 1024;
+
+function voiceSampleStatus(value) {
+  const sample = value.voiceSample;
+  const clone = value.voiceClone;
+  if (!sample) {
+    return '<span class="hint">No voice sample yet. This presenter uses the studio default voice until you upload or record one.</span>';
+  }
+
+  const meta = [sample.duration ? fmtDuration(sample.duration) : '', sample.size ? fmtBytes(sample.size) : '']
+    .filter(Boolean)
+    .join(' · ');
+  const cloned = clone?.status === 'cloned';
+  const failed = clone?.status === 'failed';
+  const badge = cloned
+    ? '<span class="badge completed">Voice cloned</span>'
+    : failed
+      ? '<span class="badge failed">Clone failed</span>'
+      : '<span class="badge processing">Sample received</span>';
+  const detail = cloned
+    ? `Cloned voice ID <span class="mono">${esc(clone.voiceId)}</span> is assigned to this presenter and will replace the default audio during rendering.`
+    : failed
+      ? esc(clone?.message || 'The sample is saved, but ElevenLabs could not clone it. Try again after checking the API key.')
+      : esc(clone?.message || 'Add an ElevenLabs key in the admin console, then clone this sample.');
+
+  return `<div class="voice-receipt">
+    <div class="between wrap" style="gap:8px">
+      <div><strong>${esc(sample.name)}</strong> <span class="tiny muted">received and saved on the server</span></div>
+      ${badge}
+    </div>
+    ${meta ? `<div class="tiny faint">${esc(meta)}</div>` : ''}
+    <div class="small" style="margin-top:5px">${detail}</div>
+    <div class="flex wrap" style="gap:6px;margin-top:9px">
+      ${cloned ? '' : `<button type="button" class="btn btn-sm" data-clone-voice>${icon('sparkles')} Clone voice</button>`}
+      <button type="button" class="btn btn-sm btn-ghost" data-remove-voice>Remove sample</button>
+    </div>
+  </div>`;
+}
+
 export async function agentModal(existing = null) {
   let voices = [];
   try {
@@ -177,7 +220,7 @@ export async function agentModal(existing = null) {
 
   return new Promise((resolve) => {
     const value = existing
-      ? { ...existing }
+      ? { ...existing, voiceSample: existing.voiceSample ? { ...existing.voiceSample } : null }
       : {
           id: uid(),
           name: '',
@@ -185,9 +228,22 @@ export async function agentModal(existing = null) {
           bio: '',
           voiceStyle: '',
           voiceId: '',
+          voiceSample: null,
+          voiceClone: null,
           image: '',
           createdAt: new Date().toISOString(),
         };
+    let settled = false;
+    let recorder = null;
+    let recordTimer = null;
+    let voiceBusy = false;
+    let cancelVoiceRecording = () => {};
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
 
     const body = `
       <div class="form-grid">
@@ -216,6 +272,42 @@ export async function agentModal(existing = null) {
           rows: 4,
           required: true,
         })}
+        <div class="field full">
+          <div class="between wrap" style="gap:8px">
+            <span class="label">Voice input (optional)</span>
+            <span class="tiny muted">ElevenLabs instant voice clone</span>
+          </div>
+          <div class="voice-source-grid">
+            <button type="button" class="voice-source" data-voice-mode="upload">
+              <span class="voice-source-icon">${icon('upload')}</span>
+              <span class="voice-source-title">Upload audio</span>
+              <span class="voice-source-sub">WAV, MP3, M4A or WebM</span>
+            </button>
+            <button type="button" class="voice-source" data-voice-mode="record">
+              <span class="voice-source-icon">${icon('mic')}</span>
+              <span class="voice-source-title">Record direct</span>
+              <span class="voice-source-sub">Use this device’s microphone</span>
+            </button>
+          </div>
+          <input type="file" accept="audio/*" data-voice-file class="hidden" />
+          <div class="voice-sample-panel hidden" data-voice-panel="upload">
+            <button type="button" class="btn btn-sm" data-pick-voice>${icon('upload')} Choose audio file</button>
+            <span class="hint">Read naturally for 10–60 seconds. After upload the sample is sent to ElevenLabs and the returned voice ID is assigned to this presenter.</span>
+          </div>
+          <div class="voice-sample-panel hidden" data-voice-panel="record">
+            <div class="record-row">
+              <span class="rec-dot hidden" data-record-dot></span>
+              <button type="button" class="btn btn-sm btn-accent" data-record-start>${icon('mic')} Start recording</button>
+              <button type="button" class="btn btn-sm btn-danger hidden" data-record-stop>${icon('stop')} Stop & save</button>
+              <span class="timer" data-record-timer>0:00</span>
+            </div>
+            <div class="level"><div class="level-fill" data-record-level></div></div>
+            <span class="hint">Speak for at least 10 seconds. Recording stops automatically at 60 seconds.</span>
+          </div>
+          <div class="voice-sample-status" data-voice-status>${voiceSampleStatus(value)}</div>
+          <audio data-voice-audio controls preload="none" class="voice-sample-audio ${value.voiceSample?.url ? '' : 'hidden'}" ${value.voiceSample?.url ? `src="${esc(value.voiceSample.url)}"` : ''}></audio>
+          <span class="hint">Optional. If a sample is submitted, the server routes it to ElevenLabs, clones the voice, and stores the resulting voice ID on this profile.</span>
+        </div>
         ${field({
           label: 'Voice & delivery',
           name: 'voiceStyle',
@@ -240,7 +332,15 @@ export async function agentModal(existing = null) {
       footer: `<button class="btn" data-cancel>Cancel</button><button class="btn btn-accent" data-save>${icon('check')} Save presenter</button>`,
       onMount: (root, close) => {
         const preview = root.querySelector('[data-agent-preview]');
-        const fileInput = root.querySelector('[data-image-input]');
+        const imageInput = root.querySelector('[data-image-input]');
+        const voiceFileInput = root.querySelector('[data-voice-file]');
+        const voiceStatus = root.querySelector('[data-voice-status]');
+        const voiceAudio = root.querySelector('[data-voice-audio]');
+        const timerEl = root.querySelector('[data-record-timer]');
+        const levelEl = root.querySelector('[data-record-level]');
+        const recordDot = root.querySelector('[data-record-dot]');
+        const startBtn = root.querySelector('[data-record-start]');
+        const stopBtn = root.querySelector('[data-record-stop]');
 
         const repaint = () => {
           preview.innerHTML = value.image ? `<img src="${value.image}" alt="Presenter" />` : icon('user');
@@ -248,14 +348,142 @@ export async function agentModal(existing = null) {
           if (remove) remove.classList.toggle('hidden', !value.image);
         };
 
-        root.querySelector('[data-add-image]').addEventListener('click', () => fileInput.click());
+        const repaintVoice = () => {
+          voiceStatus.innerHTML = voiceBusy
+            ? '<div class="voice-receipt"><span class="spinner"></span> Uploading the sample and requesting an ElevenLabs clone…</div>'
+            : voiceSampleStatus(value);
+          if (value.voiceSample?.url) {
+            voiceAudio.src = value.voiceSample.url;
+            voiceAudio.classList.remove('hidden');
+          } else {
+            voiceAudio.removeAttribute('src');
+            voiceAudio.classList.add('hidden');
+          }
+        };
+        repaintVoice();
+
+        const setMode = (mode, { openPicker = false } = {}) => {
+          root.querySelectorAll('[data-voice-mode]').forEach((btn) => {
+            btn.classList.toggle('active', btn.dataset.voiceMode === mode);
+          });
+          root.querySelectorAll('[data-voice-panel]').forEach((panel) => {
+            panel.classList.toggle('hidden', panel.dataset.voicePanel !== mode);
+          });
+          if (mode === 'upload' && openPicker) voiceFileInput.click();
+        };
+
+        const applyCloneResult = (result) => {
+          if (result.cloned && result.voiceId) {
+            value.voiceId = result.voiceId;
+            const input = root.querySelector('[data-field="voiceId"]');
+            if (input) input.value = result.voiceId;
+            value.voiceClone = {
+              status: 'cloned',
+              provider: 'elevenlabs',
+              voiceId: result.voiceId,
+              voiceName: result.voiceName || '',
+              sampleMediaId: value.voiceSample?.mediaId || null,
+              clonedAt: new Date().toISOString(),
+            };
+          } else {
+            value.voiceClone = {
+              status: result.reason === 'clone_failed' || result.reason === 'invalid_key' ? 'failed' : 'pending',
+              provider: 'elevenlabs',
+              reason: result.reason || '',
+              message: result.message || '',
+              sampleMediaId: value.voiceSample?.mediaId || null,
+              checkedAt: new Date().toISOString(),
+            };
+          }
+        };
+
+        const submitVoiceSample = async (file, knownDuration = 0) => {
+          if (voiceBusy) return;
+          if (!file) return;
+          if (!String(file.type || '').toLowerCase().startsWith('audio/')) {
+            return toast('Choose an audio file (WAV, MP3, M4A or WebM).', 'err');
+          }
+          if (file.size > MAX_PRESENTER_SAMPLE_BYTES) {
+            return toast('That voice sample is larger than 25 MB.', 'err');
+          }
+
+          const duration = knownDuration || (await audioDuration(file).catch(() => 0));
+          if (duration && duration < 2) {
+            return toast('Record or upload at least 2 seconds of clear speech.', 'err');
+          }
+
+          voiceBusy = true;
+          repaintVoice();
+          try {
+            const presenterName = readField(root, 'name') || 'Presenter';
+            const result = await api.presenterVoice(file, presenterName, readField(root, 'bio').slice(0, 400));
+            value.voiceSample = {
+              mediaId: result.media.id,
+              url: result.media.url,
+              name: result.media.name || file.name || 'presenter-sample.wav',
+              size: result.media.size,
+              contentType: result.media.contentType,
+              duration: result.duration || Math.round(duration * 10) / 10 || 0,
+              receivedAt: result.media.createdAt || new Date().toISOString(),
+            };
+            applyCloneResult(result);
+            toast(
+              result.cloned
+                ? 'Voice sample received — cloned voice ID assigned to this presenter.'
+                : 'Voice sample received and saved on the server.',
+              result.cloned ? 'ok' : 'info',
+              6000
+            );
+          } catch (err) {
+            toast(`Voice sample upload failed: ${err.message}`, 'err', 7000);
+          } finally {
+            voiceBusy = false;
+            repaintVoice();
+          }
+        };
+
+        const stopRecording = async () => {
+          if (!recorder) return;
+          const active = recorder;
+          recorder = null;
+          clearInterval(recordTimer);
+          recordTimer = null;
+          timerEl.textContent = '0:00';
+          levelEl.style.width = '0%';
+          recordDot.classList.add('hidden');
+          startBtn.classList.remove('hidden');
+          stopBtn.classList.add('hidden');
+          try {
+            const result = await active.stop();
+            if (result.duration < 2) {
+              toast('Record at least 2 seconds of clear speech.', 'err');
+              return;
+            }
+            const file = new File([result.blob], `presenter-${Date.now()}.wav`, { type: 'audio/wav' });
+            await submitVoiceSample(file, result.duration);
+          } catch (err) {
+            toast(`Recording failed: ${err.message}`, 'err');
+          }
+        };
+
+        const cancelRecording = () => {
+          if (recordTimer) {
+            clearInterval(recordTimer);
+            recordTimer = null;
+          }
+          recorder?.cancel();
+          recorder = null;
+        };
+        cancelVoiceRecording = cancelRecording;
+
+        root.querySelector('[data-add-image]').addEventListener('click', () => imageInput.click());
         root.querySelector('[data-remove-image]')?.addEventListener('click', () => {
           value.image = '';
           repaint();
         });
-        fileInput.addEventListener('change', async () => {
-          const file = fileInput.files?.[0];
-          fileInput.value = '';
+        imageInput.addEventListener('change', async () => {
+          const file = imageInput.files?.[0];
+          imageInput.value = '';
           if (!file) return;
           try {
             value.image = await fileToDataUrl(file, 900, 0.88);
@@ -265,10 +493,86 @@ export async function agentModal(existing = null) {
           }
         });
 
-        root.querySelector('[data-cancel]').addEventListener('click', () => {
-          close();
-          resolve(null);
+        root.querySelectorAll('[data-voice-mode]').forEach((btn) => {
+          btn.addEventListener('click', () => setMode(btn.dataset.voiceMode, { openPicker: btn.dataset.voiceMode === 'upload' }));
         });
+        root.querySelector('[data-pick-voice]').addEventListener('click', () => voiceFileInput.click());
+        voiceFileInput.addEventListener('change', async () => {
+          const file = voiceFileInput.files?.[0];
+          voiceFileInput.value = '';
+          await submitVoiceSample(file);
+        });
+
+        startBtn.addEventListener('click', async () => {
+          if (voiceBusy || recorder) return;
+          recorder = new VoiceRecorder({
+            onLevel: (rms) => {
+              levelEl.style.width = `${Math.min(100, Math.round(rms * 320))}%`;
+            },
+          });
+          try {
+            await recorder.start();
+          } catch (err) {
+            recorder = null;
+            return toast(err.message, 'err', 6000);
+          }
+          startBtn.classList.add('hidden');
+          stopBtn.classList.remove('hidden');
+          recordDot.classList.remove('hidden');
+          const startedAt = Date.now();
+          recordTimer = setInterval(() => {
+            const seconds = (Date.now() - startedAt) / 1000;
+            timerEl.textContent = fmtDuration(seconds);
+            if (seconds >= MAX_PRESENTER_SAMPLE_SECONDS) void stopRecording();
+          }, 250);
+        });
+        stopBtn.addEventListener('click', () => void stopRecording());
+
+        voiceStatus.addEventListener('click', async (e) => {
+          const cloneBtn = e.target.closest('[data-clone-voice]');
+          if (cloneBtn) {
+            if (voiceBusy) return;
+            if (!value.voiceSample?.mediaId) return toast('Upload or record a voice sample first.', 'err');
+            voiceBusy = true;
+            repaintVoice();
+            try {
+              const result = await api.clonePresenterVoice(
+                value.voiceSample.mediaId,
+                readField(root, 'name') || 'Presenter'
+              );
+              applyCloneResult({ ...result, cloned: true });
+              toast('Voice cloned — the new voice ID is assigned to this presenter.', 'ok', 6000);
+            } catch (err) {
+              value.voiceClone = {
+                status: 'failed',
+                provider: 'elevenlabs',
+                message: err.message,
+                sampleMediaId: value.voiceSample.mediaId,
+                checkedAt: new Date().toISOString(),
+              };
+              toast(`Voice cloning failed: ${err.message}`, 'err', 7000);
+            } finally {
+              voiceBusy = false;
+              repaintVoice();
+            }
+            return;
+          }
+
+          const removeBtn = e.target.closest('[data-remove-voice]');
+          if (removeBtn) {
+            const clonedId = value.voiceClone?.status === 'cloned' ? value.voiceClone.voiceId : '';
+            value.voiceSample = null;
+            value.voiceClone = null;
+            if (clonedId && value.voiceId === clonedId) {
+              value.voiceId = '';
+              const input = root.querySelector('[data-field="voiceId"]');
+              if (input) input.value = '';
+            }
+            repaintVoice();
+          }
+        });
+
+        root.querySelector('[data-cancel]').addEventListener('click', () => close());
 
         root.querySelector('[data-save]').addEventListener('click', async () => {
           const name = readField(root, 'name');
@@ -276,6 +580,8 @@ export async function agentModal(existing = null) {
           if (!name) return toast('Give the presenter a name', 'err');
           if (!value.image) return toast('Upload a presenter portrait', 'err');
           if (!bio) return toast('Add a short biography for context', 'err');
+          if (recorder) await stopRecording();
+          if (voiceBusy) return toast('Wait for the voice sample to finish uploading.', 'info');
 
           Object.assign(value, {
             name,
@@ -286,12 +592,16 @@ export async function agentModal(existing = null) {
             updatedAt: new Date().toISOString(),
           });
           await dbPut('agents', value);
+          finish(value);
           close();
           toast(existing ? 'Presenter updated' : 'Presenter saved', 'ok');
-          resolve(value);
         });
+
       },
-      onClose: () => resolve(null),
+      onClose: () => {
+        cancelVoiceRecording();
+        finish(null);
+      },
     });
   });
 }
