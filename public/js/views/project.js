@@ -36,6 +36,7 @@ const STEPS = [
 ];
 
 const ACTIVE_STATUSES = ['submitting', 'queued', 'processing', 'in_progress'];
+const IMAGE_ANALYSIS_LIMIT = 32;
 
 function isDefaultTitle(title) {
   const value = String(title || '').trim();
@@ -85,7 +86,17 @@ export default async function render(root, params) {
     saveTimer: null,
     stopped: false,
     startedToast: false,
+    analyzingImages: false,
+    scriptModels: [],
   };
+
+  project.imageAnalysis = project.imageAnalysis && typeof project.imageAnalysis === 'object' ? project.imageAnalysis : null;
+  try {
+    const modelRes = await api.scriptModels();
+    state.scriptModels = Array.isArray(modelRes?.models) ? modelRes.models : [];
+  } catch {
+    state.scriptModels = [];
+  }
 
   const scenes = () => project.script.scenes || [];
   const currentProperty = () => properties.find((p) => p.id === project.propertyId) || null;
@@ -117,12 +128,34 @@ export default async function render(root, params) {
     return media.url;
   }
 
-  function propertyPhotoFor(scene) {
+  function propertyPhotoFor(scene, indexOverride = null) {
     const property = currentProperty();
     const photos = property?.photos || [];
     if (!photos.length) return null;
-    const index = Math.max(0, scenes().indexOf(scene));
+    const selected = Array.isArray(scene?.photoIndexes) && scene.photoIndexes.length
+      ? Number(scene.photoIndexes[0])
+      : Number.isInteger(scene?.photoIndex)
+        ? scene.photoIndex
+        : null;
+    const index = selected != null && photos[selected]
+      ? selected
+      : indexOverride != null
+        ? indexOverride
+        : Math.max(0, scenes().indexOf(scene));
     return photos[index % photos.length];
+  }
+
+  function propertyPhotoIndex(scene, indexOverride = null) {
+    const property = currentProperty();
+    const photos = property?.photos || [];
+    if (!photos.length) return null;
+    const selected = Array.isArray(scene?.photoIndexes) && scene.photoIndexes.length
+      ? Number(scene.photoIndexes[0])
+      : Number.isInteger(scene?.photoIndex)
+        ? scene.photoIndex
+        : null;
+    if (selected != null && photos[selected]) return selected;
+    return (indexOverride != null ? indexOverride : Math.max(0, scenes().indexOf(scene))) % photos.length;
   }
 
   async function imageForScene(scene) {
@@ -133,10 +166,27 @@ export default async function render(root, params) {
     }
     const photo = propertyPhotoFor(scene);
     if (photo) {
-      return ensureUpload(`property:${project.propertyId}:${scene.id}`, photo, `scene-${scene.id.slice(0, 6)}.jpg`);
+      const photoKey = propertyPhotoIndex(scene);
+      return ensureUpload(`property:${project.propertyId}:photo-${photoKey}`, photo, `scene-${scene.id.slice(0, 6)}.jpg`);
     }
     if (agent?.image) return ensureUpload(`agent:${agent.id}`, agent.image, `presenter-${safeFileName(agent.name)}.jpg`);
     throw new Error('No reference image for this scene. Add property photos or a presenter portrait.');
+  }
+
+  function imagePlan() {
+    const property = currentProperty();
+    const photos = property?.photos || [];
+    const labels = Array.isArray(project.imageAnalysis?.images) ? project.imageAnalysis.images : [];
+    return photos.map((image, index) => ({
+      image,
+      index,
+      label: labels[index]?.label || labels[index]?.room || labels[index]?.category || propertyPhotoLabel(index),
+    }));
+  }
+
+  function propertyPhotoLabel(index) {
+    const labels = Array.isArray(project.imageAnalysis?.images) ? project.imageAnalysis.images : [];
+    return labels[index]?.label || labels[index]?.room || labels[index]?.category || `Photo ${index + 1}`;
   }
 
   // ── Generation controller ───────────────────────────────────────────
@@ -517,6 +567,111 @@ export default async function render(root, params) {
   }
 
   // ── Script ───────────────────────────────────────────────────────────
+  async function analyzePropertyImages({ force = false, quiet = false } = {}) {
+    const property = currentProperty();
+    if (!property) {
+      if (!quiet) toast('Choose a property first', 'err');
+      return null;
+    }
+    const photos = property.photos || [];
+    if (!photos.length) {
+      project.imageAnalysis = null;
+      if (!quiet) toast('Add property images first so the AI can place them into scenes.', 'err');
+      return null;
+    }
+    if (!force && Array.isArray(project.imageAnalysis?.images) && project.imageAnalysis.images.length === Math.min(photos.length, IMAGE_ANALYSIS_LIMIT) && project.imageAnalysis.propertyId === property.id) {
+      return project.imageAnalysis;
+    }
+    state.analyzingImages = true;
+    paint();
+    try {
+      const result = await api.analyzeImages({
+        property,
+        images: photos.map((image, index) => ({ index, image, name: `Photo ${index + 1}` })),
+        model: config?.models?.imageAnalysis?.model || undefined,
+      });
+      project.imageAnalysis = {
+        propertyId: property.id,
+        analyzedAt: new Date().toISOString(),
+        model: result.model || null,
+        mock: Boolean(result.mock),
+        warning: result.warning || '',
+        images: (result.images || []).map((item, index) => ({
+          index,
+          category: item.category || item.room || item.label || `Photo ${index + 1}`,
+          label: item.room || item.label || item.category || `Photo ${index + 1}`,
+          confidence: item.confidence || 'low',
+          reason: item.reason || '',
+        })),
+      };
+      await save();
+      if (!quiet) {
+        toast(result.mock ? 'Image labels suggested. Review them before generating the script.' : 'Images analysed. Review the room labels before generating the script.', result.mock ? 'info' : 'ok', 5000);
+      }
+      return project.imageAnalysis;
+    } catch (err) {
+      if (!quiet) toast(`Image analysis failed: ${err.message}`, 'err', 7000);
+      return null;
+    } finally {
+      state.analyzingImages = false;
+      paint();
+    }
+  }
+
+
+  async function regenerateScene(sceneId) {
+    const scene = findScene(sceneId);
+    const property = currentProperty();
+    if (!scene || !property) return;
+    const agent = currentAgent();
+    const settings = project.script.settings;
+    const btn = root.querySelector(`[data-regenerate-scene="${sceneId}"]`);
+    if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Regenerating…'; }
+    try {
+      const plan = (property.photos || []).map((image, index) => ({
+        index,
+        image,
+        category: project.imageAnalysis?.images?.[index]?.category || propertyPhotoLabel(index),
+        label: project.imageAnalysis?.images?.[index]?.label || propertyPhotoLabel(index),
+      }));
+      const result = await api.script({
+        property,
+        agent: agent || undefined,
+        options: {
+          sceneCount: 1,
+          duration: scene.duration || settings.duration,
+          language: settings.language,
+          tone: settings.tone,
+          model: scene.model || settings.scriptModel || config?.models?.script?.model || undefined,
+          imagePlan: plan,
+          focus: {
+            id: scene.id,
+            room: scene.room,
+            narration: scene.narration,
+            photoIndex: scene.photoIndex,
+          },
+        },
+      });
+      const next = (result.scenes || [])[0];
+      if (!next) throw new Error('No scene returned by the script model');
+      scene.room = next.room || scene.room;
+      scene.narration = next.narration || scene.narration;
+      scene.visualPrompt = next.visualPrompt || scene.visualPrompt;
+      scene.camera = next.camera || scene.camera;
+      scene.duration = clamp(next.duration || scene.duration, 4, 30);
+      if (Number.isInteger(Number(next.photoIndex))) {
+        scene.photoIndex = clamp(Number(next.photoIndex), 0, Math.max(0, (property.photos || []).length - 1));
+        scene.photoIndexes = [scene.photoIndex];
+      }
+      scene.model = scene.model || settings.scriptModel || config?.models?.script?.model || '';
+      await save();
+      paint();
+      toast('Scene regenerated.', 'ok');
+    } catch (err) {
+      toast(`Could not regenerate scene: ${err.message}`, 'err', 7000);
+      paint();
+    }
+  }
   async function generateScript() {
     const property = currentProperty();
     if (!property) return toast('Choose a property first', 'err');
@@ -528,6 +683,17 @@ export default async function render(root, params) {
       btn.innerHTML = '<span class="spinner light"></span> Writing…';
     }
     try {
+      let analysis = project.imageAnalysis;
+      if (!Array.isArray(analysis?.images) || analysis.images.length !== Math.min((property.photos || []).length, IMAGE_ANALYSIS_LIMIT) || analysis.propertyId !== property.id) {
+        analysis = await analyzePropertyImages({ quiet: true });
+      }
+      const plan = (property.photos || []).map((image, index) => ({
+        index,
+        image,
+        category: analysis?.images?.[index]?.category || propertyPhotoLabel(index),
+        label: analysis?.images?.[index]?.label || propertyPhotoLabel(index),
+      }));
+
       const result = await api.script({
         property,
         agent: agent || undefined,
@@ -536,6 +702,8 @@ export default async function render(root, params) {
           duration: settings.duration,
           language: settings.language,
           tone: settings.tone,
+          model: settings.scriptModel || config?.models?.script?.model || undefined,
+          imagePlan: plan,
           transcript: Object.values(project.audio)
             .map((a) => a.transcript || '')
             .filter(Boolean)
@@ -546,7 +714,16 @@ export default async function render(root, params) {
       const previous = scenes();
       const oldAudio = previous.map((s) => project.audio[s.id] || null);
       const nextScenes = (result.scenes || []).map((s, index) => {
-        const scene = { ...s, id: s.id || uid() };
+        const photoIndex = Number.isInteger(Number(s.photoIndex))
+          ? clamp(Number(s.photoIndex), 0, Math.max(0, plan.length - 1))
+          : (plan.length ? index % plan.length : null);
+        const scene = {
+          ...s,
+          id: s.id || uid(),
+          photoIndex,
+          photoIndexes: photoIndex != null ? [photoIndex] : [],
+          model: s.model || settings.scriptModel || config?.models?.script?.model || '',
+        };
         if (oldAudio[index] && previous[index]?.room === scene.room) {
           project.audio[scene.id] = oldAudio[index];
         }
@@ -565,7 +742,7 @@ export default async function render(root, params) {
       if (result.mock) {
         toast('Script generated locally (mock mode). Add an OpenRouter key in the admin console for AI-written narration.', 'info', 7000);
       } else {
-        toast('Script ready — review and edit each scene.', 'ok');
+        toast('Script ready — review labels, wording and images per scene.', 'ok');
       }
     } catch (err) {
       toast(`Script generation failed: ${err.message}`, 'err', 7000);
@@ -767,13 +944,46 @@ export default async function render(root, params) {
     const settings = project.script.settings;
     const list = scenes();
     const mock = Boolean(config?.mockMode) || !config?.features?.openrouter;
+    const property = currentProperty();
+    const photos = property?.photos || [];
+    const labels = Array.isArray(project.imageAnalysis?.images) ? project.imageAnalysis.images : [];
+    const modelOptions = [...new Set([settings.scriptModel || config?.models?.script?.model || '', ...state.scriptModels.map((m) => m.id)])].filter(Boolean);
+
+    const photoPlan = photos.length
+      ? `<div class="card card-pad mt-3" style="background:var(--surface)">
+          <div class="between wrap" style="gap:10px;align-items:flex-start">
+            <div>
+              <h3 style="margin:0;font-size:15px">Property image analysis</h3>
+              <p class="small muted" style="margin:4px 0 0">Before writing the script, the AI labels each photo (exterior, bedroom, kitchen, etc.). Edit any label if it's wrong.</p>
+            </div>
+            <div class="flex wrap" style="gap:8px">
+              <button class="btn btn-sm" data-analyze-images ${state.analyzingImages ? 'disabled' : ''}>${state.analyzingImages ? '<span class="spinner"></span> Analysing…' : icon('sparkles') + ' Analyse images'}</button>
+              <span class="tiny muted">${labels.length ? `Analysed ${labels.length} image${labels.length === 1 ? '' : 's'}` : 'Not analysed yet'}</span>
+            </div>
+          </div>
+          ${project.imageAnalysis?.warning ? `<div class="callout warn mt-2">${icon('alert')} ${esc(project.imageAnalysis.warning)}</div>` : ''}
+          <div class="photo-plan-grid mt-2">
+            ${photos.map((src, index) => {
+              const row = labels[index] || {};
+              const value = row.label || row.category || propertyPhotoLabel(index);
+              return `<label class="photo-plan-item">
+                <div class="photo-plan-thumb"><img src="${esc(src)}" alt="Property image ${index + 1}" /></div>
+                <span class="tiny muted">Image ${index + 1}</span>
+                <input class="input" data-image-label="${index}" value="${esc(value)}" placeholder="e.g. Kitchen" />
+                <span class="tiny faint">${esc(row.category || 'Room label')}${row.confidence ? ` · ${esc(row.confidence)}` : ''}</span>
+              </label>`;
+            }).join('')}
+          </div>
+        </div>`
+      : `<div class="callout warn mt-3">${icon('alert')} This property has no images yet. Add photos in the Property step so each clip can use the right room image.</div>`;
+
     return `
       <div class="between wrap" style="align-items:flex-start;gap:14px">
         <div>
           <h2 class="wizard-title">Script studio</h2>
-          <p class="wizard-desc" style="margin-bottom:0">Generate a room-by-room walkthrough, then edit every line. Narration is the audio script for lip-sync.</p>
+          <p class="wizard-desc" style="margin-bottom:0">Analyse property images, generate a room-by-room walkthrough, then edit wording and choose which image belongs to each clip.</p>
         </div>
-        <button class="btn btn-accent" data-gen-script>${icon('sparkles')} Generate script</button>
+        <button class="btn btn-accent" data-gen-script ${state.analyzingImages ? 'disabled' : ''}>${icon('sparkles')} Generate script</button>
       </div>
 
       <div class="gen-toolbar mt-3">
@@ -799,9 +1009,17 @@ export default async function render(root, params) {
             ${['480p', '720p', '1080p'].map((r) => `<option ${settings.resolution === r ? 'selected' : ''}>${r}</option>`).join('')}
           </select>
         </label>
+        <label class="field grow" style="min-width:260px">
+          <span class="label">Script AI model</span>
+          <input class="input mono" list="script-model-options" data-setting="scriptModel" value="${esc(settings.scriptModel || config?.models?.script?.model || '')}" placeholder="openrouter/free" />
+          <datalist id="script-model-options">${modelOptions.map((id) => `<option value="${esc(id)}"></option>`).join('')}</datalist>
+          <span class="hint">Used for script generation. Leave blank to use the admin default.</span>
+        </label>
       </div>
 
       ${mock ? `<div class="callout mock mt-2">${icon('info')} Script generation is running in mock mode. Add an OpenRouter API key in the admin console to write narration with a real model. You can still edit everything manually.</div>` : ''}
+
+      ${photoPlan}
 
       ${
         list.length
@@ -815,7 +1033,7 @@ export default async function render(root, params) {
           : `<div class="empty mt-3">
               <div class="empty-icon">${icon('edit')}</div>
               <h3>No script yet</h3>
-              <p>Generate a script from the property description, or build the scenes by hand. Each scene becomes one video clip.</p>
+              <p>Analyse the property images, then generate a script. Each scene becomes one clip and can use the right image.</p>
               <button class="btn btn-accent" data-gen-script>${icon('sparkles')} Generate script</button>
               <button class="btn mt-2" data-add-scene>${icon('plus')} Start from scratch</button>
             </div>`
@@ -829,6 +1047,12 @@ export default async function render(root, params) {
     const target = Number(scene.duration) || project.script.settings.duration;
     const tooLong = seconds > target + 2.5;
     const presenter = sceneIsPresenter(scene);
+    const property = currentProperty();
+    const photos = property?.photos || [];
+    const photoIndex = propertyPhotoIndex(scene, index);
+    const photo = photoIndex != null ? photos[photoIndex] : null;
+    const modelOptions = [...new Set([scene.model || project.script.settings.scriptModel || config?.models?.script?.model || '', ...state.scriptModels.map((m) => m.id)])].filter(Boolean);
+
     return `<article class="scene-card" data-scene-card="${scene.id}">
       <div class="scene-head">
         <span class="scene-index">${index + 1}</span>
@@ -850,6 +1074,19 @@ export default async function render(root, params) {
           <span class="label">Narration <span class="words ${tooLong ? 'warn' : ''}" data-words="${scene.id}">${words} words · ~${seconds}s${tooLong ? ` — too long for ${target}s` : ''}</span></span>
           <textarea class="textarea" rows="3" data-scene-field="narration" data-scene-id="${scene.id}" placeholder="What the presenter says, in their own voice…">${esc(scene.narration)}</textarea>
         </label>
+        <div class="scene-tools">
+          <label class="field">
+            <span class="label">Script AI for this clip</span>
+            <input class="input mono" list="script-model-options" data-scene-field="model" data-scene-id="${scene.id}" value="${esc(scene.model || project.script.settings.scriptModel || config?.models?.script?.model || '')}" placeholder="openrouter/free" />
+          </label>
+          <div class="field">
+            <span class="label">Clip actions</span>
+            <div class="flex wrap" style="gap:6px">
+              <button class="btn btn-sm" data-copy-scene="${scene.id}">${icon('copy')} Copy</button>
+              <button class="btn btn-sm" data-regenerate-scene="${scene.id}">${icon('refresh')} Regenerate clip</button>
+            </div>
+          </div>
+        </div>
         <label class="field">
           <span class="label">Visual direction</span>
           <textarea class="textarea" rows="2" data-scene-field="visualPrompt" data-scene-id="${scene.id}" placeholder="Slow push-in, soft window light…">${esc(scene.visualPrompt || '')}</textarea>
@@ -863,6 +1100,20 @@ export default async function render(root, params) {
             <span class="label">Shot length (4–30s)</span>
             <input class="input" type="number" min="4" max="30" value="${esc(scene.duration || 8)}" data-scene-field="duration" data-scene-id="${scene.id}" />
           </label>
+        </div>
+        <div class="field full">
+          <span class="label">Images for this clip</span>
+          <div class="scene-image-picker">
+            <div class="scene-image-preview">${photo ? `<img src="${esc(photo)}" alt="Selected property image" />` : `<div class="thumb placeholder">${icon('image')}</div>`}</div>
+            <div class="grow">
+              <select class="select" data-scene-photo="${scene.id}" ${photos.length ? '' : 'disabled'}>
+                ${photos.length
+                  ? photos.map((_, i) => `<option value="${i}" ${i === photoIndex ? 'selected' : ''}>${esc(propertyPhotoLabel(i))} (image ${i + 1})</option>`).join('')
+                  : '<option>No property images</option>'}
+              </select>
+              <div class="hint" style="margin-top:6px">Pick the photo that matches this room. The selected image is used when this clip is generated.</div>
+            </div>
+          </div>
         </div>
       </div>
     </article>`;
@@ -1047,8 +1298,9 @@ export default async function render(root, params) {
     const property = currentProperty();
     const agent = currentAgent();
     const photos = property?.photos || [];
-    const indexPhoto = photos.length ? photos[index % photos.length] : null;
-    const preview = presenter ? agent?.image || indexPhoto : indexPhoto || agent?.image;
+    const photoIndex = propertyPhotoIndex(scene, index);
+    const scenePhoto = photoIndex != null ? photos[photoIndex] : null;
+    const preview = presenter ? agent?.image || scenePhoto : scenePhoto || agent?.image;
     const canCancel = ACTIVE_STATUSES.includes(status);
     const canRetry = ['failed', 'nsfw', 'canceled'].includes(status);
     const isMockDone = clip?.mock && status === 'completed' && !clip.videoUrl;
@@ -1145,7 +1397,9 @@ export default async function render(root, params) {
             const clip = project.clips[scene.id];
             const preview = project.audio[scene.id] ? null : null;
             const propertyPhotos = property?.photos || [];
-            const thumb = clip?.posterUrl || (sceneIsPresenter(scene) ? currentAgent()?.image : propertyPhotos[index % Math.max(1, propertyPhotos.length)]);
+            const photoIndex = propertyPhotoIndex(scene, index);
+            const scenePhoto = photoIndex != null ? propertyPhotos[photoIndex] : null;
+            const thumb = clip?.posterUrl || (sceneIsPresenter(scene) ? currentAgent()?.image : scenePhoto);
             void preview;
             return `<div class="timeline-row" data-timeline="${scene.id}">
               <div class="timeline-reorder">
@@ -1367,6 +1621,25 @@ export default async function render(root, params) {
     }
 
     if (e.target.closest('[data-gen-script]')) return generateScript();
+    if (e.target.closest('[data-analyze-images]')) return analyzePropertyImages({ force: true });
+
+    const copyBtn = e.target.closest('[data-copy-scene]');
+    if (copyBtn) {
+      const scene = findScene(copyBtn.dataset.copyScene);
+      if (!scene) return;
+      const text = [scene.room, '', scene.narration, '', scene.visualPrompt ? `Visual: ${scene.visualPrompt}` : ''].filter(Boolean).join('\n');
+      try {
+        await navigator.clipboard.writeText(text);
+        toast('Scene copied.', 'ok');
+      } catch {
+        downloadText(`${safeFileName(scene.room || 'scene')}.txt`, text);
+        toast('Clipboard unavailable; downloaded the scene text instead.', 'info', 5000);
+      }
+      return;
+    }
+
+    const regenBtn = e.target.closest('[data-regenerate-scene]');
+    if (regenBtn) return regenerateScene(regenBtn.dataset.regenerateScene);
 
     if (e.target.closest('[data-add-scene]')) {
       scenes().push({
@@ -1496,6 +1769,36 @@ export default async function render(root, params) {
       return;
     }
 
+    const imageLabel = e.target.closest('[data-image-label]');
+    if (imageLabel) {
+      const index = Number(imageLabel.dataset.imageLabel);
+      if (!Number.isInteger(index) || index < 0) return;
+      const property = currentProperty();
+      const photos = property?.photos || [];
+      if (!Array.isArray(project.imageAnalysis?.images) || project.imageAnalysis.images.length !== Math.min(photos.length, IMAGE_ANALYSIS_LIMIT)) {
+        project.imageAnalysis = {
+          propertyId: property?.id || null,
+          analyzedAt: new Date().toISOString(),
+          model: 'manual',
+          mock: false,
+          images: photos.map((_, i) => ({ index: i, category: `Photo ${i + 1}`, label: `Photo ${i + 1}`, confidence: 'low', reason: '' })),
+        };
+      }
+      const row = project.imageAnalysis.images[index];
+      if (row) {
+        const value = imageLabel.value.trim() || `Photo ${index + 1}`;
+        row.label = value;
+        row.category = value;
+        row.confidence = 'manual';
+        row.reason = 'Edited by you';
+        project.imageAnalysis.edited = true;
+        const meta = imageLabel.parentElement?.querySelector('.tiny.faint');
+        if (meta) meta.textContent = `${value} · manual`;
+        saveSoon();
+      }
+      return;
+    }
+
     const field = e.target.closest('[data-scene-field]');
     if (field) {
       const scene = findScene(field.dataset.sceneId);
@@ -1530,6 +1833,22 @@ export default async function render(root, params) {
       project.script.settings.presenterMode = presenterToggle.checked;
       await save();
       paint();
+      return;
+    }
+
+    const photoSelect = e.target.closest('[data-scene-photo]');
+    if (photoSelect) {
+      const scene = findScene(photoSelect.dataset.scenePhoto);
+      if (!scene) return;
+      const next = Number(photoSelect.value);
+      if (!Number.isInteger(next)) return;
+      scene.photoIndex = next;
+      scene.photoIndexes = [next];
+      const hadClip = Boolean(project.clips[scene.id]);
+      if (hadClip) delete project.clips[scene.id];
+      await save();
+      paint();
+      if (hadClip) toast('Image changed. This clip will be regenerated when you start generation again.', 'info', 6000);
       return;
     }
 

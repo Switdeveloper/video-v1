@@ -244,6 +244,11 @@ export default async function render(root) {
                 <input class="input" type="number" min="256" max="32000" step="128" data-model="script.maxTokens" value="${esc(models.script.maxTokens)}" />
               </label>
             </div>
+            <label class="field full mt-2">
+              <span class="label">Image-analysis model (vision)</span>
+              <input class="input mono" list="or-models" data-model="imageAnalysis.model" value="${esc(models.imageAnalysis?.model || 'google/gemini-3.5-flash-lite')}" placeholder="google/gemini-3.5-flash-lite" />
+              <span class="hint">Labels property photos before the script is written. Must accept images.</span>
+            </label>
             <div class="flex wrap mt-2">
               <button class="btn btn-sm" data-load-models>${icon('refresh')} Load OpenRouter models</button>
             </div>
@@ -322,6 +327,9 @@ export default async function render(root) {
           model: val('[data-model="script.model"]'),
           temperature: Number(val('[data-model="script.temperature"]')),
           maxTokens: Number(val('[data-model="script.maxTokens"]')),
+        },
+        imageAnalysis: {
+          model: val('[data-model="imageAnalysis.model"]'),
         },
         video: {
           referenceEndpoint: val('[data-model="video.referenceEndpoint"]'),

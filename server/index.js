@@ -31,6 +31,7 @@ const elevenlabs = require('./elevenlabs');
 const voiceprofile = require('./voiceprofile');
 const accent = require('./accent');
 const scriptEngine = require('./script');
+const imageAnalysis = require('./imageAnalysis');
 const stitcher = require('./stitch');
 
 const PORT = Number(process.env.PORT) || 8787;
@@ -350,6 +351,10 @@ app.get('/api/config', wrap(async (req, res) => {
     mockForced: MOCK_MODE,
     models: {
       script: { model: models.script.model, temperature: models.script.temperature },
+      imageAnalysis: {
+        model: models.imageAnalysis?.model || 'google/gemini-3.5-flash-lite',
+        fallbackModels: models.imageAnalysis?.fallbackModels || [],
+      },
       video: {
         referenceEndpoint: models.video.referenceEndpoint,
         imageEndpoint: models.video.imageEndpoint,
@@ -508,6 +513,14 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
         const mt = Number(m.script.maxTokens);
         if (!Number.isInteger(mt) || mt < 256 || mt > 32000) throw httpError(400, 'maxTokens must be between 256 and 32000');
         next.script.maxTokens = mt;
+      }
+    }
+    if (m.imageAnalysis) {
+      next.imageAnalysis = {};
+      if (typeof m.imageAnalysis.model === 'string' && m.imageAnalysis.model.trim()) {
+        const modelId = m.imageAnalysis.model.trim().slice(0, 200);
+        if (!/^[A-Za-z0-9._:\/-]{1,200}$/.test(modelId)) throw httpError(400, 'Invalid image analysis model ID');
+        next.imageAnalysis.model = modelId;
       }
     }
     if (m.video) {
@@ -918,10 +931,31 @@ app.get('/api/voices', wrap(async (req, res) => {
 }));
 
 // ── Script generation ──────────────────────────────────────────────────
+app.get('/api/script/models', wrap(async (req, res) => {
+  if (!openrouter.isConfigured()) return res.json({ configured: false, models: [] });
+  try {
+    const models = await openrouter.listModels();
+    res.json({
+      configured: true,
+      models: models
+        .filter((m) => (m.inputModalities || []).includes('text'))
+        .slice(0, 300),
+    });
+  } catch (err) {
+    res.json({ configured: true, models: [], warning: err.message });
+  }
+}));
+
 app.post('/api/script', wrap(async (req, res) => {
   const { property, agent, options } = req.body || {};
   if (!property || typeof property !== 'object') throw httpError(400, 'property is required');
   const result = await scriptEngine.generateScript({ property, agent, options });
+  res.json(result);
+}));
+
+app.post('/api/analyze-images', wrap(async (req, res) => {
+  const { images, property, model } = req.body || {};
+  const result = await imageAnalysis.analyzeImages({ images, property, model });
   res.json(result);
 }));
 

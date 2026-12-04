@@ -19,6 +19,7 @@ VITOUR turns a property listing and a presenter profile into a narrated, lip-syn
 | Presenter profiles | Portrait, name, role, biography, delivery notes and an optional voice input. Upload an audio sample or record directly in the browser; the server routes it to ElevenLabs instant voice cloning and assigns the returned voice ID to the presenter. |
 | Property database | Detailed description, specs, price, features, notes and photos; the description is the script source material. |
 | Interactive narration | Scriptwriter produces room-by-room first-person walkthroughs with questions, transitions and concrete selling points from the listing. |
+| Image-aware script planning | Before writing the script, VITOUR can analyze property photos, suggest which room/area each image shows, let you correct the labels, and then assign the right image to each scene. |
 
 ---
 
@@ -89,6 +90,7 @@ Browsers only allow microphone capture on `localhost` or HTTPS. Over plain `http
 | `ELEVENLABS_API_KEY` | Optional first-run ElevenLabs key for AI narration. |
 | `OPENROUTER_API_KEY` | Optional first-run script key. |
 | `MOCK_MODE` | `true` forces simulated generation even with provider keys. |
+| `IMAGE_ANALYSIS_MODEL` | Optional OpenRouter vision model for property-photo labeling (default from admin/model registry, fallback to a Gemini flash vision model). |
 | `DATA_DIR` | Storage root for uploads, stitched files, jobs, media metadata, shared workspace data (`appdata.json`) and the vault (default `./data`). |
 | `OPENROUTER_BASE` | Override the OpenRouter API base (default `https://openrouter.ai/api/v1`). |
 | `HIGGSFIELD_BASE` | Override the Higgsfield API base (default `https://api.higgsfield.ai`). |
@@ -103,7 +105,7 @@ Browsers only allow microphone capture on `localhost` or HTTPS. Over plain `http
 
 1. **Property** — pick or create a listing. Detailed description and specs are required; photos become reference images.
 2. **Presenter** — pick a presenter profile or render b-roll only. Lip-sync needs a clear front-facing portrait.
-3. **Script** — generate room-by-room narration, then edit every scene. Each scene carries narration, visual direction, camera move and duration. Per-scene lip-sync/b-roll toggle.
+3. **Script** — analyze property photos first (AI suggests room/area labels, you can edit them), choose a script AI model, then generate room-by-room narration. Each scene carries narration, visual direction, camera move, duration, a per-clip script model, copy/regenerate actions, and an image picker so the right property photo is used for that clip.
 4. **Voice** — generate AI narration with ElevenLabs, record in the browser, or upload one take per scene. Recordings auto-stop at 30 s; uploads are trimmed. A presenter can override the default ElevenLabs voice, and bulk generation only fills scenes that are still missing audio.
 5. **Generate** — run the queue with pause/resume and per-scene retry/cancel. Mock jobs finish without a video file.
 6. **Export** — stitch clips into one MP4, download individual clips, export the script or the full project JSON.
@@ -209,7 +211,9 @@ data/            runtime storage (git-ignored)
 | `POST` | `/api/presenter-voice` | Upload a presenter sample; saves it and, when configured, clones it with ElevenLabs. |
 | `POST` | `/api/presenter-voice/:mediaId/clone` | Retry cloning a previously saved presenter sample. |
 | `POST` | `/api/voice/analyze` | Measure a presenter sample (pitch, pace, pauses, tone), compare it with a generated clone, and optionally run the AI accent check (`ai: true`). |
-| `POST` | `/api/script` | Generate a script (falls back to a local script). |
+| `GET` | `/api/script/models` | OpenRouter text-model catalogue for script/model pickers (no admin login). |
+| `POST` | `/api/analyze-images` | Analyze property photos and suggest room/area labels (vision model; falls back to editable suggestions). |
+| `POST` | `/api/script` | Generate a full script or regenerate one focused scene. Supports `options.model` and `options.imagePlan`. |
 | `POST` | `/api/tts` | Synthesize narration with ElevenLabs (mock silence when unconfigured). |
 | `GET` | `/api/voices` | ElevenLabs voice catalogue (empty when unconfigured). |
 | `POST` | `/api/video` | Submit a generation job. |

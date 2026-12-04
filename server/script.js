@@ -42,7 +42,9 @@ function agentBrief(agent = {}) {
 }
 
 function buildMessages({ property, agent, options = {} }) {
-  const sceneCount = Math.min(12, Math.max(3, Number(options.sceneCount) || 6));
+  const imagePlan = Array.isArray(options.imagePlan) ? options.imagePlan.slice(0, 32) : [];
+  const focus = options.focus && typeof options.focus === 'object' ? options.focus : null;
+  const sceneCount = focus ? 1 : Math.min(12, Math.max(3, Number(options.sceneCount) || 6));
   const duration = Math.min(30, Math.max(4, Number(options.duration) || 8));
   const language = clean(options.language, 40) || 'English';
   const tone = clean(options.tone, 200) || 'warm, confident, conversational luxury real-estate host';
@@ -54,7 +56,15 @@ function buildMessages({ property, agent, options = {} }) {
     'Return ONLY valid JSON. No markdown fences, no commentary.',
   ].join(' ');
 
-  const user = `Create a ${sceneCount}-scene video tour script.
+  const imageBrief = imagePlan.length
+    ? `AVAILABLE PROPERTY PHOTOS (already analysed):\n${imagePlan
+        .map((photo, index) => `${index + 1}. ${clean(photo.label || photo.room || photo.category, 80) || 'Unlabelled photo'}${photo.category ? ` [${clean(photo.category, 60)}]` : ''}`)
+        .join('\n')}\nUse these exact labelled photos across the scenes in a natural walkthrough order.`
+    : '';
+
+  const singleScene = focus ? ' — regenerate exactly one scene' : '';
+
+  const user = `Create a ${sceneCount}-scene video tour script${singleScene}.
 
 PRESENTER
 ${agentBrief(agent)}
@@ -68,12 +78,15 @@ REQUIREMENTS
 - Make it interactive and conversational: ask the viewer a question, point things out, use natural transitions ("Now, come with me…", "Notice how…", "Picture yourself…").
 - Every scene must highlight at least one concrete selling point taken from the property description/specs. Never invent facts, prices, dimensions or amenities that are not provided.
 - Walk through the home in a logical order: exterior → main living spaces → kitchen → bedrooms → bathrooms → outdoor space, adapting to the property.
+- Use the analysed photo list below to choose each scene's room. Do not invent rooms that are not present in the photos or property description.
+${imageBrief}
 - Narration must be speakable in about ${duration} seconds at ~2.4 words per second (roughly ${Math.round(duration * 2.4)} words). Do not include stage directions, emojis, scene labels or markdown inside narration.
 - visualPrompt: a cinematic camera direction for an image-to-video model. Describe motion only (slow push-in, gentle pan, rack focus), the room, light and mood. Do not mention people unless the scene is the presenter speaking to camera. No on-screen text, captions, logos or watermarks.
 - camera: a short shot label (e.g. "slow dolly-in", "handheld walk-through").
 - duration: integer seconds between 4 and 30.
 
 ${transcript ? `The presenter already recorded this narration. Keep the script aligned to it and reuse its wording where possible:\n"""${transcript}"""` : ''}
+${focus ? `REGENERATE ONE SCENE — keep the same room and photo. Current scene: ${clean(focus.room, 80)}. Current narration: ${clean(focus.narration, 800)}. Rewrite it fresh with a different, natural phrasing while keeping the same facts.${focus.note ? ` Director note: ${clean(focus.note, 500)}` : ''}` : ''}
 
 OUTPUT JSON SHAPE
 {
@@ -81,6 +94,7 @@ OUTPUT JSON SHAPE
   "scenes": [
     {
       "room": "Kitchen",
+      "photoIndex": 2,
       "narration": "spoken words only",
       "visualPrompt": "cinematic visual direction",
       "camera": "shot label",
@@ -95,7 +109,7 @@ OUTPUT JSON SHAPE
   ];
 }
 
-function normalizeScenes(payload, { sceneCount = 6, duration = 8 } = {}) {
+function normalizeScenes(payload, { sceneCount = 6, duration = 8, imagePlan = [] } = {}) {
   const rawScenes = Array.isArray(payload)
     ? payload
     : Array.isArray(payload?.scenes)
@@ -107,9 +121,18 @@ function normalizeScenes(payload, { sceneCount = 6, duration = 8 } = {}) {
       const narration = clean(scene?.narration ?? scene?.script ?? scene?.voiceover, 2000);
       if (!narration) return null;
       const room = clean(scene?.room ?? scene?.location ?? scene?.title, 120) || DEFAULT_ROOMS[index % DEFAULT_ROOMS.length];
+      const photoIndexRaw = Number(scene?.photoIndex ?? scene?.photo_index ?? scene?.imageIndex);
+      const photoIndex = Number.isInteger(photoIndexRaw)
+        ? Math.max(0, Math.min(Math.max(0, imagePlan.length - 1), photoIndexRaw))
+        : imagePlan.length
+          ? index % imagePlan.length
+          : null;
+      const chosenPhoto = photoIndex != null ? imagePlan[photoIndex] : null;
       return {
         id: store.id(),
         room,
+        photoIndex,
+        photoLabel: chosenPhoto ? clean(chosenPhoto.label || chosenPhoto.room || chosenPhoto.category, 80) : '',
         narration,
         visualPrompt:
           clean(scene?.visualPrompt ?? scene?.visual_prompt ?? scene?.prompt, 1500) ||
@@ -129,13 +152,16 @@ function normalizeScenes(payload, { sceneCount = 6, duration = 8 } = {}) {
   );
 }
 
-function mockScenes(property = {}, { sceneCount = 6, duration = 8 } = {}) {
+function mockScenes(property = {}, { sceneCount = 6, duration = 8, imagePlan = [] } = {}) {
   const providedRooms = Array.isArray(property.rooms) && property.rooms.length
     ? property.rooms
     : DEFAULT_ROOMS;
   const count = Math.min(12, Math.max(3, Number(sceneCount) || 6));
   const title = clean(property.title, 200) || 'Property tour';
   const features = Array.isArray(property.features) ? property.features.filter(Boolean) : [];
+  const labels = imagePlan.length
+    ? imagePlan.map((photo) => clean(photo.label || photo.room || photo.category, 80)).filter(Boolean)
+    : providedRooms;
   const feature = features[0] || 'the thoughtful layout';
 
   const lines = [
@@ -149,10 +175,12 @@ function mockScenes(property = {}, { sceneCount = 6, duration = 8 } = {}) {
   ];
 
   return Array.from({ length: count }, (_, index) => {
-    const room = clean(providedRooms[index % providedRooms.length], 120) || DEFAULT_ROOMS[index % DEFAULT_ROOMS.length];
+    const room = clean(labels[index % Math.max(1, labels.length)], 120) || DEFAULT_ROOMS[index % DEFAULT_ROOMS.length];
     return {
       id: store.id(),
       room,
+      photoIndex: imagePlan.length ? index % imagePlan.length : null,
+      photoLabel: room,
       narration: lines[index % lines.length],
       visualPrompt: `Cinematic real-estate shot of the ${room.toLowerCase()}, slow push-in with gentle parallax, soft natural light, elegant high-end listing photography, no people, no text overlays.`,
       camera: index % 2 ? 'gentle pan' : 'slow push-in',
@@ -161,14 +189,37 @@ function mockScenes(property = {}, { sceneCount = 6, duration = 8 } = {}) {
   });
 }
 
+function applyFocus(scenes, focus, imagePlan) {
+  if (!focus || !scenes.length) return scenes;
+  const scene = scenes[0];
+  scene.id = clean(focus.id, 80) || scene.id;
+  scene.room = clean(focus.room, 120) || scene.room;
+  const photoIndex = Number(focus.photoIndex);
+  if (Number.isInteger(photoIndex) && photoIndex >= 0 && photoIndex < Math.max(1, imagePlan.length)) {
+    scene.photoIndex = photoIndex;
+    scene.photoLabel = clean(imagePlan[photoIndex]?.label || imagePlan[photoIndex]?.category, 80) || scene.photoLabel;
+  }
+  return scenes;
+}
+
 async function generateScript({ property, agent, options = {} }) {
   const models = store.getModels().script;
+  const scriptModel = clean(options.model, 200) || models.model;
+  const imagePlan = Array.isArray(options.imagePlan) ? options.imagePlan.slice(0, 32) : [];
+  const focus = options.focus || null;
   const sceneCount = Math.min(12, Math.max(3, Number(options.sceneCount) || 6));
   const duration = Math.min(30, Math.max(4, Number(options.duration) || 8));
 
+  const localScenes = () =>
+    applyFocus(
+      mockScenes(property, { sceneCount, duration, imagePlan }).slice(0, focus ? 1 : undefined),
+      focus,
+      imagePlan
+    );
+
   if (process.env.MOCK_MODE === 'true' || !openrouter.isConfigured()) {
     return {
-      scenes: mockScenes(property, { sceneCount, duration }),
+      scenes: localScenes(),
       model: 'mock',
       mock: true,
       usage: null,
@@ -177,14 +228,14 @@ async function generateScript({ property, agent, options = {} }) {
 
   try {
     const result = await openrouter.chat({
-      model: models.model,
+      model: scriptModel,
       messages: buildMessages({ property, agent, options }),
       temperature: Number(models.temperature) || 0.7,
       maxTokens: Number(models.maxTokens) || 4096,
       jsonMode: true,
     });
     const parsed = openrouter.parseJsonLoose(result.content);
-    const scenes = normalizeScenes(parsed, { sceneCount, duration });
+    const scenes = applyFocus(normalizeScenes(parsed, { sceneCount, duration, imagePlan }), focus, imagePlan).slice(0, focus ? 1 : undefined);
     return {
       title: clean(parsed?.title, 200) || '',
       scenes,
@@ -195,7 +246,7 @@ async function generateScript({ property, agent, options = {} }) {
   } catch (err) {
     // Fall back to a usable local script instead of blocking the wizard.
     return {
-      scenes: mockScenes(property, { sceneCount, duration }),
+      scenes: localScenes(),
       model: 'mock',
       mock: true,
       warning: `Script model failed (${err.message}); generated a local fallback script.`,

@@ -151,6 +151,12 @@ const DEFAULT_MODELS = {
     temperature: 0.7,
     maxTokens: 4096,
   },
+  imageAnalysis: {
+    provider: 'openrouter',
+    // Vision model used to label property photos before script writing.
+    model: 'google/gemini-3.5-flash-lite',
+    fallbackModels: ['google/gemini-3.8-flash', 'google/gemini-3.5-flash', 'inclusionai/lingsante-3.1-air-vl'],
+  },
   video: {
     provider: 'higgsfield',
     // Seedance 2.5 is the lip-sync capable workflow (audio reference).
