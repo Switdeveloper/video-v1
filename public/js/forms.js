@@ -62,7 +62,7 @@ export function propertyModal(existing = null) {
               </div>`
             )
             .join('')
-        : '<div class="hint">No photos yet. The first photo becomes the cover/reference image.</div>';
+        : '<div class="hint">No photos yet. Upload all the property images you have — the first photo becomes the cover/reference image.</div>';
 
     const body = `
       <div class="form-grid">
@@ -85,12 +85,16 @@ export function propertyModal(existing = null) {
         })}
         ${field({ label: 'Agent notes (optional)', name: 'notes', value: value.notes, placeholder: 'Neighbourhood highlights, recent upgrades, ideal buyer…', full: true, rows: 2 })}
         <div class="field full">
-          <div class="between">
-            <span class="label">Photos</span>
-            <button type="button" class="btn btn-sm" data-add-photos>${icon('upload')} Add photos</button>
+          <div class="between" style="gap:10px;align-items:flex-start">
+            <div>
+              <span class="label">Property images</span>
+              <div class="hint" style="margin-top:2px">Select all the photos at once, or add more later.</div>
+            </div>
+            <button type="button" class="btn btn-sm" data-add-photos>${icon('upload')} <span data-photo-btn-label>${value.photos.length ? 'Add more images' : 'Upload images'}</span></button>
           </div>
           <input type="file" accept="image/*" multiple data-photo-input class="hidden" />
-          <div class="photo-grid" data-photo-grid>${photoGrid()}</div>
+          <div class="photo-grid" data-photo-grid style="margin-top:10px">${photoGrid()}</div>
+          <div class="tiny muted" data-photo-status style="margin-top:8px">${value.photos.length ? `${value.photos.length} image${value.photos.length === 1 ? '' : 's'} selected. The first image is the cover.` : ''}</div>
           <span class="hint">Used for scene reference images and the project cover. Images are resized and stored in the shared workspace.</span>
         </div>
       </div>`;
@@ -104,7 +108,7 @@ export function propertyModal(existing = null) {
         const grid = root.querySelector('[data-photo-grid]');
         const fileInput = root.querySelector('[data-photo-input]');
 
-        const repaint = () => {
+        const repaint = (status = '') => {
           grid.innerHTML = photoGrid();
           grid.querySelectorAll('[data-remove-photo]').forEach((btn) => {
             btn.addEventListener('click', () => {
@@ -112,6 +116,16 @@ export function propertyModal(existing = null) {
               repaint();
             });
           });
+          const label = root.querySelector('[data-photo-btn-label]');
+          if (label) label.textContent = value.photos.length ? 'Add more images' : 'Upload images';
+          const count = root.querySelector('[data-photo-status]');
+          if (count) {
+            count.textContent =
+              status ||
+              (value.photos.length
+                ? `${value.photos.length} image${value.photos.length === 1 ? '' : 's'} selected. The first image is the cover.`
+                : 'No images selected yet.');
+          }
         };
         repaint();
 
@@ -119,15 +133,44 @@ export function propertyModal(existing = null) {
         fileInput.addEventListener('change', async () => {
           const files = [...(fileInput.files || [])];
           fileInput.value = '';
-          for (const file of files) {
+          if (!files.length) return;
+
+          const addBtn = root.querySelector('[data-add-photos]');
+          if (addBtn) {
+            addBtn.disabled = true;
+            addBtn.innerHTML = `<span class="spinner"></span> Adding images…`;
+          }
+
+          let added = 0;
+          let failed = 0;
+          for (let i = 0; i < files.length; i += 1) {
+            const file = files[i];
+            repaint(`Adding ${i + 1} of ${files.length} image${files.length === 1 ? '' : 's'}…`);
             try {
+              if (!String(file.type || '').toLowerCase().startsWith('image/')) {
+                throw new Error('not an image file');
+              }
               const dataUrl = await fileToDataUrl(file, 1600, 0.85);
               value.photos.push(dataUrl);
+              added += 1;
             } catch (err) {
+              failed += 1;
               toast(`Could not read ${file.name}: ${err.message}`, 'err');
             }
           }
+
+          if (addBtn) {
+            addBtn.disabled = false;
+            addBtn.innerHTML = `${icon('upload')} <span data-photo-btn-label">${value.photos.length ? 'Add more images' : 'Upload images'}</span>`;
+          }
           repaint();
+
+          if (added) {
+            toast(
+              `${added} image${added === 1 ? '' : 's'} added${failed ? ` (${failed} failed)` : ''}.`,
+              failed ? 'info' : 'ok'
+            );
+          }
         });
 
         root.querySelector('[data-cancel]').addEventListener('click', () => {
