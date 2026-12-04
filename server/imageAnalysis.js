@@ -6,20 +6,21 @@ const store = require('./store');
 const MAX_IMAGES = 32;
 const CATEGORIES = [
   'Exterior',
-  'Living Room',
+  'Front',
+  'Backyard',
+  'Interior',
+  'Living room',
+  'Dining room',
   'Kitchen',
-  'Dining Room',
-  'Primary Bedroom',
   'Bedroom',
   'Bathroom',
-  'Home Office',
-  'Hallway / Entry',
-  'Backyard / Patio',
-  'Pool / Outdoor',
-  'Garage / Parking',
-  'View / Surroundings',
-  'Detail / Feature',
-  'Other',
+  'Toilet',
+  'Staircase',
+  'Hallway',
+  'Balcony',
+  'Garage',
+  'Pool',
+  'Office',
 ];
 
 function clean(value, max = 400) {
@@ -30,69 +31,103 @@ function clean(value, max = 400) {
 }
 
 function normaliseCategory(value) {
-  const raw = clean(value, 60).toLowerCase();
-  if (!raw) return 'Other';
+  const raw = clean(value, 60).toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!raw) return 'Interior';
   const exact = CATEGORIES.find((c) => c.toLowerCase() === raw);
   if (exact) return exact;
+
   const rules = [
-    ['front exterior', 'Exterior'],
-    ['exterior', 'Exterior'],
-    ['facade', 'Exterior'],
-    ['outside', 'Exterior'],
-    ['living', 'Living Room'],
-    ['lounge', 'Living Room'],
-    ['family room', 'Living Room'],
+    ['front exterior', 'Front'],
+    ['front of', 'Front'],
+    ['front', 'Front'],
+    ['facade', 'Front'],
+    ['back yard', 'Backyard'],
+    ['backyard', 'Backyard'],
+    ['garden', 'Backyard'],
+    ['patio', 'Backyard'],
+    ['terrace', 'Balcony'],
+    ['balcony', 'Balcony'],
+    ['pool', 'Pool'],
+    ['living room', 'Living room'],
+    ['living', 'Living room'],
+    ['lounge', 'Living room'],
+    ['family room', 'Living room'],
+    ['dining room', 'Dining room'],
+    ['dining', 'Dining room'],
     ['kitchen', 'Kitchen'],
-    ['dining', 'Dining Room'],
-    ['primary bedroom', 'Primary Bedroom'],
-    ['master bedroom', 'Primary Bedroom'],
     ['bedroom', 'Bedroom'],
+    ['master', 'Bedroom'],
+    ['primary', 'Bedroom'],
+    ['bathroom', 'Bathroom'],
     ['bath', 'Bathroom'],
     ['ensuite', 'Bathroom'],
-    ['office', 'Home Office'],
-    ['study', 'Home Office'],
-    ['hall', 'Hallway / Entry'],
-    ['entry', 'Hallway / Entry'],
-    ['foyer', 'Hallway / Entry'],
-    ['backyard', 'Backyard / Patio'],
-    ['patio', 'Backyard / Patio'],
-    ['garden', 'Backyard / Patio'],
-    ['terrace', 'Backyard / Patio'],
-    ['pool', 'Pool / Outdoor'],
-    ['deck', 'Pool / Outdoor'],
-    ['garage', 'Garage / Parking'],
-    ['parking', 'Garage / Parking'],
-    ['view', 'View / Surroundings'],
-    ['balcony', 'View / Surroundings'],
-    ['detail', 'Detail / Feature'],
-    ['feature', 'Detail / Feature'],
+    ['shower', 'Bathroom'],
+    ['toilet', 'Toilet'],
+    ['powder room', 'Toilet'],
+    ['wc', 'Toilet'],
+    ['staircase', 'Staircase'],
+    ['stairs', 'Staircase'],
+    ['stair', 'Staircase'],
+    ['hallway', 'Hallway'],
+    ['hall', 'Hallway'],
+    ['entry', 'Hallway'],
+    ['foyer', 'Hallway'],
+    ['corridor', 'Hallway'],
+    ['garage', 'Garage'],
+    ['parking', 'Garage'],
+    ['office', 'Office'],
+    ['study', 'Office'],
+    ['workspace', 'Office'],
+    ['interior', 'Interior'],
+    ['inside', 'Interior'],
+    ['exterior', 'Exterior'],
+    ['outside', 'Exterior'],
+    ['outdoor', 'Exterior'],
   ];
   for (const [needle, category] of rules) {
     if (raw.includes(needle)) return category;
   }
-  return CATEGORIES.find((c) => raw.includes(c.toLowerCase().split(' / ')[0])) || 'Other';
+  return 'Interior';
 }
 
 function fallbackAnalyse(images = []) {
-  const defaults = ['Exterior', 'Living Room', 'Kitchen', 'Primary Bedroom', 'Bathroom', 'Backyard / Patio'];
+  const defaults = ['Front', 'Exterior', 'Living room', 'Kitchen', 'Dining room', 'Bedroom', 'Bathroom', 'Backyard'];
   return images.map((image, index) => {
     const name = clean(image.name || image.filename || '', 120).toLowerCase();
     let category = defaults[index % defaults.length];
     for (const candidate of CATEGORIES) {
-      const key = candidate.toLowerCase().split(' / ')[0];
+      const key = candidate.toLowerCase();
       if (name.includes(key)) {
         category = candidate;
         break;
       }
     }
+    // filename hints for common variants
+    if (name.includes('front')) category = 'Front';
+    else if (name.includes('back') || name.includes('yard') || name.includes('garden')) category = 'Backyard';
+    else if (name.includes('living') || name.includes('lounge')) category = 'Living room';
+    else if (name.includes('dining')) category = 'Dining room';
+    else if (name.includes('kitchen')) category = 'Kitchen';
+    else if (name.includes('bed')) category = 'Bedroom';
+    else if (name.includes('bath')) category = 'Bathroom';
+    else if (name.includes('toilet') || name.includes('wc') || name.includes('powder')) category = 'Toilet';
+    else if (name.includes('stair')) category = 'Staircase';
+    else if (name.includes('hall') || name.includes('entry') || name.includes('foyer')) category = 'Hallway';
+    else if (name.includes('balcony') || name.includes('terrace')) category = 'Balcony';
+    else if (name.includes('garage') || name.includes('parking')) category = 'Garage';
+    else if (name.includes('pool')) category = 'Pool';
+    else if (name.includes('office') || name.includes('study')) category = 'Office';
+    else if (name.includes('interior') || name.includes('inside')) category = 'Interior';
+    else if (name.includes('exterior') || name.includes('outside')) category = 'Exterior';
+
     return {
       index,
       category,
       room: category,
       confidence: 'low',
       reason: name
-        ? 'Guessed from the image filename. Please confirm or edit.'
-        : 'Best guess based on common tour order. Please confirm or edit.',
+        ? 'Suggested from the image filename. Please confirm or change.'
+        : 'Suggested default label. Please confirm or change.',
       source: 'fallback',
     };
   });
@@ -109,13 +144,12 @@ function parseResult(content, images) {
   const rows = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.images) ? parsed.images : [];
   return images.map((image, index) => {
     const row = rows.find((r) => Number(r?.index) === index) || rows[index] || {};
-    const category = normaliseCategory(row.category || row.roomType || row.type || row.label);
-    const room = clean(row.room || row.label || row.name || category, 80) || category;
+    const category = normaliseCategory(row.category || row.roomType || row.type || row.label || row.room);
     const confidence = clean(row.confidence, 20).toLowerCase();
     return {
       index,
       category,
-      room,
+      room: category,
       confidence: ['high', 'medium', 'low'].includes(confidence) ? confidence : 'medium',
       reason: clean(row.reason || row.notes || row.description, 220),
       source: 'ai',
@@ -133,16 +167,24 @@ function buildPrompt(property, images) {
         `Address: ${clean(property?.address, 180) || 'unknown'}\n` +
         `Description: ${clean(property?.description, 900) || 'none'}\n\n` +
         `For each image in order, decide what room/area it shows.\n` +
-        `Allowed categories: ${CATEGORIES.join(', ')}.\n` +
+        `You MUST classify each image into exactly ONE of these keywords (use the exact spelling):\n` +
+        `${CATEGORIES.join(', ')}\n\n` +
+        `Rules:\n` +
+        `- Never use "Other". Pick the closest keyword from the list.\n` +
+        `- Use "Front" for the front/main exterior view of the property.\n` +
+        `- Use "Exterior" for general outside shots that are not clearly the front.\n` +
+        `- Use "Backyard" for garden/patio/back outdoor areas.\n` +
+        `- Use "Interior" only when it is clearly an indoor space but the specific room type cannot be identified.\n` +
+        `- Only use "Interior" as a last resort when the image is truly unidentifiable as a specific room.\n\n` +
         `Return ONLY a JSON array with one object per image in the same order:\n` +
-        `[{"index":0,"category":"Kitchen","room":"Kitchen","confidence":"high","reason":"short reason"}]\n` +
-        `Use confidence high|medium|low. Be practical; if unsure choose the closest category and say so in reason.`,
+        `[{"index":0,"category":"Kitchen","confidence":"high","reason":"short reason"}]\n` +
+        `Use confidence high|medium|low.`,
     },
     ...images.flatMap((image, index) => [
       { type: 'text', text: `Image ${index} (${image.name}):` },
       { type: 'image_url', image_url: { url: image.image } },
     ]),
-    { type: 'text', text: 'Return only JSON, with no markdown or commentary.' },
+    { type: 'text', text: 'Return only JSON. No markdown, no commentary.' },
   ];
 }
 
@@ -176,7 +218,7 @@ async function analyzeImages({ images = [], property = {}, model = '' } = {}) {
       images: fallbackAnalyse(safeImages),
       model: 'fallback',
       mock: true,
-      warning: 'AI image analysis is not configured. Edit the suggested labels before generating the script.',
+      warning: 'AI image analysis is not configured. Choose a room label for each photo before generating the script.',
     };
   }
 
@@ -187,7 +229,7 @@ async function analyzeImages({ images = [], property = {}, model = '' } = {}) {
       const result = await openrouter.chat({
         model: selectedModel,
         messages: [
-          { role: 'system', content: 'You classify real-estate photos. Return only valid JSON.' },
+          { role: 'system', content: `You classify real-estate photos. Return only valid JSON. Use only these categories: ${CATEGORIES.join(', ')}.` },
           { role: 'user', content },
         ],
         temperature: 0.1,
@@ -208,7 +250,7 @@ async function analyzeImages({ images = [], property = {}, model = '' } = {}) {
     images: fallbackAnalyse(safeImages),
     model: 'fallback',
     mock: true,
-    warning: `Image analysis unavailable (${errors[0] || 'no vision model responded'}). Edit the suggested labels before generating the script.`,
+    warning: `Image analysis unavailable (${errors[0] || 'no vision model responded'}). Choose a room label for each photo before generating the script.`,
   };
 }
 

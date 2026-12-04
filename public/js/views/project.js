@@ -37,6 +37,10 @@ const STEPS = [
 
 const ACTIVE_STATUSES = ['submitting', 'queued', 'processing', 'in_progress'];
 const IMAGE_ANALYSIS_LIMIT = 32;
+const ROOM_LABELS = [
+  'Exterior', 'Front', 'Backyard', 'Interior', 'Living room', 'Dining room', 'Kitchen',
+  'Bedroom', 'Bathroom', 'Toilet', 'Staircase', 'Hallway', 'Balcony', 'Garage', 'Pool', 'Office',
+];
 
 function isDefaultTitle(title) {
   const value = String(title || '').trim();
@@ -187,6 +191,46 @@ export default async function render(root, params) {
   function propertyPhotoLabel(index) {
     const labels = Array.isArray(project.imageAnalysis?.images) ? project.imageAnalysis.images : [];
     return labels[index]?.label || labels[index]?.room || labels[index]?.category || `Photo ${index + 1}`;
+  }
+
+  function ensureImageAnalysisRows(photos = []) {
+    const count = Math.min(photos.length, IMAGE_ANALYSIS_LIMIT);
+    if (!Array.isArray(project.imageAnalysis?.images) || project.imageAnalysis.images.length !== count) {
+      const existing = Array.isArray(project.imageAnalysis?.images) ? project.imageAnalysis.images : [];
+      project.imageAnalysis = {
+        ...(project.imageAnalysis || {}),
+        propertyId: currentProperty()?.id || null,
+        analyzedAt: project.imageAnalysis?.analyzedAt || new Date().toISOString(),
+        model: project.imageAnalysis?.model || 'manual',
+        mock: Boolean(project.imageAnalysis?.mock),
+        images: photos.slice(0, count).map((_, i) => existing[i] || ({ index: i, category: 'Interior', label: 'Interior', confidence: 'low', reason: '' })),
+      };
+    }
+    return project.imageAnalysis.images;
+  }
+
+  function setImageLabel(index, value, confidence = 'manual') {
+    const rows = ensureImageAnalysisRows((currentProperty()?.photos) || []);
+    const row = rows[index];
+    if (!row) return;
+    const label = String(value || '').trim() || 'Interior';
+    row.label = label;
+    row.category = label;
+    row.room = label;
+    row.confidence = confidence;
+    row.reason = confidence === 'manual' ? 'Edited by you' : (row.reason || '');
+    project.imageAnalysis.edited = true;
+    project.imageAnalysis.propertyId = currentProperty()?.id || project.imageAnalysis.propertyId || null;
+
+    // Keep any scenes already assigned to this photo in sync immediately.
+    const list = scenes();
+    list.forEach((scene, sceneIndex) => {
+      const effective = propertyPhotoIndex(scene, sceneIndex);
+      if (Number(effective) === Number(index)) {
+        scene.room = label;
+        scene.photoLabel = label;
+      }
+    });
   }
 
   // ── Generation controller ───────────────────────────────────────────
@@ -954,7 +998,7 @@ export default async function render(root, params) {
           <div class="between wrap" style="gap:10px;align-items:flex-start">
             <div>
               <h3 style="margin:0;font-size:15px">Property image analysis</h3>
-              <p class="small muted" style="margin:4px 0 0">Before writing the script, the AI labels each photo (exterior, bedroom, kitchen, etc.). Edit any label if it's wrong.</p>
+              <p class="small muted" style="margin:4px 0 0">Before writing the script, the AI labels each photo (front, kitchen, bedroom, etc.). Pick a label from the menu or choose Custom to type your own.</p>
             </div>
             <div class="flex wrap" style="gap:8px">
               <button class="btn btn-sm" data-analyze-images ${state.analyzingImages ? 'disabled' : ''}>${state.analyzingImages ? '<span class="spinner"></span> Analysing…' : icon('sparkles') + ' Analyse images'}</button>
@@ -966,12 +1010,18 @@ export default async function render(root, params) {
             ${photos.map((src, index) => {
               const row = labels[index] || {};
               const value = row.label || row.category || propertyPhotoLabel(index);
-              return `<label class="photo-plan-item">
+              const isKnown = ROOM_LABELS.includes(value);
+              const selectValue = isKnown ? value : '__custom__';
+              return `<div class="photo-plan-item" data-photo-plan-item="${index}">
                 <div class="photo-plan-thumb"><img src="${esc(src)}" alt="Property image ${index + 1}" /></div>
                 <span class="tiny muted">Image ${index + 1}</span>
-                <input class="input" data-image-label="${index}" value="${esc(value)}" placeholder="e.g. Kitchen" />
-                <span class="tiny faint">${esc(row.category || 'Room label')}${row.confidence ? ` · ${esc(row.confidence)}` : ''}</span>
-              </label>`;
+                <select class="select" data-image-label-select="${index}" aria-label="Room label for image ${index + 1}">
+                  ${ROOM_LABELS.map((label) => `<option value="${esc(label)}" ${label === selectValue ? 'selected' : ''}>${esc(label)}</option>`).join('')}
+                  <option value="__custom__" ${selectValue === '__custom__' ? 'selected' : ''}>Custom...</option>
+                </select>
+                <input class="input ${selectValue === '__custom__' ? '' : 'hidden'}" data-image-label-custom="${index}" value="${esc(isKnown ? '' : value)}" placeholder="Type a custom label" />
+                <span class="tiny faint" data-image-label-meta="${index}">${esc(isKnown ? value : (value || 'Custom label'))}${row.confidence ? ` · ${esc(row.confidence)}` : ''}</span>
+              </div>`;
             }).join('')}
           </div>
         </div>`
@@ -1769,33 +1819,18 @@ export default async function render(root, params) {
       return;
     }
 
-    const imageLabel = e.target.closest('[data-image-label]');
-    if (imageLabel) {
-      const index = Number(imageLabel.dataset.imageLabel);
+    const imageLabelCustom = e.target.closest('[data-image-label-custom]');
+    if (imageLabelCustom) {
+      const index = Number(imageLabelCustom.dataset.imageLabelCustom);
       if (!Number.isInteger(index) || index < 0) return;
       const property = currentProperty();
       const photos = property?.photos || [];
-      if (!Array.isArray(project.imageAnalysis?.images) || project.imageAnalysis.images.length !== Math.min(photos.length, IMAGE_ANALYSIS_LIMIT)) {
-        project.imageAnalysis = {
-          propertyId: property?.id || null,
-          analyzedAt: new Date().toISOString(),
-          model: 'manual',
-          mock: false,
-          images: photos.map((_, i) => ({ index: i, category: `Photo ${i + 1}`, label: `Photo ${i + 1}`, confidence: 'low', reason: '' })),
-        };
-      }
-      const row = project.imageAnalysis.images[index];
-      if (row) {
-        const value = imageLabel.value.trim() || `Photo ${index + 1}`;
-        row.label = value;
-        row.category = value;
-        row.confidence = 'manual';
-        row.reason = 'Edited by you';
-        project.imageAnalysis.edited = true;
-        const meta = imageLabel.parentElement?.querySelector('.tiny.faint');
-        if (meta) meta.textContent = `${value} · manual`;
-        saveSoon();
-      }
+      ensureImageAnalysisRows(photos);
+      const value = imageLabelCustom.value.trim() || 'Interior';
+      setImageLabel(index, value, 'manual');
+      const meta = root.querySelector(`[data-image-label-meta="${index}"]`);
+      if (meta) meta.textContent = `${value} · manual`;
+      saveSoon();
       return;
     }
 
@@ -1828,6 +1863,32 @@ export default async function render(root, params) {
   });
 
   root.addEventListener('change', async (e) => {
+    const imageSelect = e.target.closest('[data-image-label-select]');
+    if (imageSelect) {
+      const index = Number(imageSelect.dataset.imageLabelSelect);
+      if (!Number.isInteger(index) || index < 0) return;
+      const custom = root.querySelector(`[data-image-label-custom="${index}"]`);
+      const customItem = root.querySelector(`[data-photo-plan-item="${index}"]`);
+      const isCustom = imageSelect.value === '__custom__';
+      if (custom) {
+        custom.classList.toggle('hidden', !isCustom);
+        if (isCustom) {
+          const current = propertyPhotoLabel(index);
+          if (!custom.value || custom.value === 'Interior') custom.value = ROOM_LABELS.includes(current) ? '' : current;
+          custom.focus();
+        }
+      }
+      if (!isCustom) {
+        setImageLabel(index, imageSelect.value, 'manual');
+        const meta = root.querySelector(`[data-image-label-meta="${index}"]`);
+        if (meta) meta.textContent = `${imageSelect.value} · manual`;
+        saveSoon();
+      } else if (custom?.value.trim()) {
+        setImageLabel(index, custom.value, 'manual');
+      }
+      return;
+    }
+
     const presenterToggle = e.target.closest('[data-presenter-mode]');
     if (presenterToggle) {
       project.script.settings.presenterMode = presenterToggle.checked;
