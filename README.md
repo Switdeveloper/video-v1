@@ -105,7 +105,7 @@ Browsers only allow microphone capture on `localhost` or HTTPS. Over plain `http
 
 1. **Property** — pick or create a listing. Detailed description and specs are required; photos become reference images.
 2. **Presenter** — pick a presenter profile or render b-roll only. Lip-sync needs a clear front-facing portrait.
-3. **Script** — analyze property photos first (AI suggests room/area labels, you can edit them), choose a script AI model, then generate room-by-room narration. Each scene carries narration, visual direction, camera move, duration, a per-clip script model, copy/regenerate actions, and an image picker so the right property photo is used for that clip.
+3. **Script** — image analysis and script editing share one page: label each property photo on the left, then generate and edit the clips on the right. Every clip card shows every property image (tap a thumbnail to assign it) alongside narration, visual direction, camera move, duration, a per-clip script model, and copy/regenerate actions.
 4. **Voice** — generate AI narration with ElevenLabs, record in the browser, or upload one take per scene. Recordings auto-stop at 30 s; uploads are trimmed. A presenter can override the default ElevenLabs voice, and bulk generation only fills scenes that are still missing audio.
 5. **Generate** — run the queue with pause/resume and per-scene retry/cancel. Mock jobs finish without a video file.
 6. **Export** — stitch clips into one MP4, download individual clips, export the script or the full project JSON.

@@ -994,16 +994,18 @@ export default async function render(root, params) {
     const modelOptions = [...new Set([settings.scriptModel || config?.models?.script?.model || '', ...state.scriptModels.map((m) => m.id)])].filter(Boolean);
 
     const photoPlan = photos.length
-      ? `<div class="card card-pad mt-3" style="background:var(--surface)">
+      ? `<div class="card card-pad script-analysis-card">
           <div class="between wrap" style="gap:10px;align-items:flex-start">
             <div>
-              <h3 style="margin:0;font-size:15px">Property image analysis</h3>
-              <p class="small muted" style="margin:4px 0 0">Before writing the script, the AI labels each photo (front, kitchen, bedroom, etc.). Pick a label from the menu or choose Custom to type your own.</p>
+              <h3 style="margin:0;font-size:15px">${icon('image')} Property image analysis</h3>
+              <p class="small muted" style="margin:4px 0 0">Labels feed the script and every clip's image picker. Choose a room from the menu, or Custom to type your own.</p>
             </div>
-            <div class="flex wrap" style="gap:8px">
-              <button class="btn btn-sm" data-analyze-images ${state.analyzingImages ? 'disabled' : ''}>${state.analyzingImages ? '<span class="spinner"></span> Analysing…' : icon('sparkles') + ' Analyse images'}</button>
-              <span class="tiny muted">${labels.length ? `Analysed ${labels.length} image${labels.length === 1 ? '' : 's'}` : 'Not analysed yet'}</span>
-            </div>
+            <button class="btn btn-sm" data-analyze-images ${state.analyzingImages ? 'disabled' : ''}>${state.analyzingImages ? '<span class="spinner"></span> Analysing…' : icon('sparkles') + ' Analyse'}</button>
+          </div>
+          <div class="flex wrap mt-2" style="gap:8px;align-items:center">
+            <span class="tiny muted">${labels.length ? `${labels.length} image${labels.length === 1 ? '' : 's'} labelled` : 'Not analysed yet — suggested labels are shown.'}</span>
+            <span style="flex:1"></span>
+            <span class="tiny faint">${photos.length} photo${photos.length === 1 ? '' : 's'}</span>
           </div>
           ${project.imageAnalysis?.warning ? `<div class="callout warn mt-2">${icon('alert')} ${esc(project.imageAnalysis.warning)}</div>` : ''}
           <div class="photo-plan-grid mt-2">
@@ -1013,7 +1015,7 @@ export default async function render(root, params) {
               const isKnown = ROOM_LABELS.includes(value);
               const selectValue = isKnown ? value : '__custom__';
               return `<div class="photo-plan-item" data-photo-plan-item="${index}">
-                <div class="photo-plan-thumb"><img src="${esc(src)}" alt="Property image ${index + 1}" /></div>
+                <div class="photo-plan-thumb"><img src="${esc(src)}" alt="Property image ${index + 1}" loading="lazy" /></div>
                 <span class="tiny muted">Image ${index + 1}</span>
                 <select class="select" data-image-label-select="${index}" aria-label="Room label for image ${index + 1}">
                   ${ROOM_LABELS.map((label) => `<option value="${esc(label)}" ${label === selectValue ? 'selected' : ''}>${esc(label)}</option>`).join('')}
@@ -1025,13 +1027,13 @@ export default async function render(root, params) {
             }).join('')}
           </div>
         </div>`
-      : `<div class="callout warn mt-3">${icon('alert')} This property has no images yet. Add photos in the Property step so each clip can use the right room image.</div>`;
+      : `<div class="callout warn">${icon('alert')} This property has no images yet. Add photos in the Property step so each clip can use the right room image.</div>`;
 
     return `
       <div class="between wrap" style="align-items:flex-start;gap:14px">
         <div>
           <h2 class="wizard-title">Script studio</h2>
-          <p class="wizard-desc" style="margin-bottom:0">Analyse property images, generate a room-by-room walkthrough, then edit wording and choose which image belongs to each clip.</p>
+          <p class="wizard-desc" style="margin-bottom:0">Image analysis and the script are on one page. Label the photos on the left, then generate and edit each clip on the right — every clip shows all property images.</p>
         </div>
         <button class="btn btn-accent" data-gen-script ${state.analyzingImages ? 'disabled' : ''}>${icon('sparkles')} Generate script</button>
       </div>
@@ -1069,25 +1071,28 @@ export default async function render(root, params) {
 
       ${mock ? `<div class="callout mock mt-2">${icon('info')} Script generation is running in mock mode. Add an OpenRouter API key in the admin console to write narration with a real model. You can still edit everything manually.</div>` : ''}
 
-      ${photoPlan}
-
-      ${
-        list.length
-          ? `<div class="scene-list mt-3">
-              ${list.map((scene, index) => sceneCard(scene, index)).join('')}
-            </div>
-            <div class="flex wrap mt-3">
-              <button class="btn" data-add-scene>${icon('plus')} Add scene</button>
-              <span class="hint">Tip: write like you speak. Around ${Math.round(Number(settings.duration) * 2.4)} words fits ${esc(settings.duration)} seconds.</span>
-            </div>`
-          : `<div class="empty mt-3">
-              <div class="empty-icon">${icon('edit')}</div>
-              <h3>No script yet</h3>
-              <p>Analyse the property images, then generate a script. Each scene becomes one clip and can use the right image.</p>
-              <button class="btn btn-accent" data-gen-script>${icon('sparkles')} Generate script</button>
-              <button class="btn mt-2" data-add-scene>${icon('plus')} Start from scratch</button>
-            </div>`
-      }
+      <div class="script-studio mt-3 ${photos.length ? '' : 'no-analysis'}">
+        <aside class="script-analysis" data-script-analysis>${photoPlan}</aside>
+        <section class="script-editor">
+          ${
+            list.length
+              ? `<div class="scene-list">
+                  ${list.map((scene, index) => sceneCard(scene, index)).join('')}
+                </div>
+                <div class="flex wrap mt-3">
+                  <button class="btn" data-add-scene>${icon('plus')} Add scene</button>
+                  <span class="hint">Tip: write like you speak. Around ${Math.round(Number(settings.duration) * 2.4)} words fits ${esc(settings.duration)} seconds.</span>
+                </div>`
+              : `<div class="empty">
+                  <div class="empty-icon">${icon('edit')}</div>
+                  <h3>No script yet</h3>
+                  <p>Label the property photos, then generate a script. Each scene becomes one clip and shows every photo so you can pick the right one.</p>
+                  <button class="btn btn-accent" data-gen-script>${icon('sparkles')} Generate script</button>
+                  <button class="btn mt-2" data-add-scene>${icon('plus')} Start from scratch</button>
+                </div>`
+          }
+        </section>
+      </div>
     `;
   }
 
@@ -1152,7 +1157,7 @@ export default async function render(root, params) {
           </label>
         </div>
         <div class="field full">
-          <span class="label">Images for this clip</span>
+          <span class="label">All property images <span class="tiny faint">— tap one to use it for this clip</span></span>
           <div class="scene-image-picker">
             <div class="scene-image-preview">${photo ? `<img src="${esc(photo)}" alt="Selected property image" />` : `<div class="thumb placeholder">${icon('image')}</div>`}</div>
             <div class="grow">
@@ -1161,9 +1166,21 @@ export default async function render(root, params) {
                   ? photos.map((_, i) => `<option value="${i}" ${i === photoIndex ? 'selected' : ''}>${esc(propertyPhotoLabel(i))} (image ${i + 1})</option>`).join('')
                   : '<option>No property images</option>'}
               </select>
-              <div class="hint" style="margin-top:6px">Pick the photo that matches this room. The selected image is used when this clip is generated.</div>
+              <div class="hint" style="margin-top:6px">The highlighted image is used when this clip is generated. Click any thumbnail below to reassign it.</div>
             </div>
           </div>
+          ${photos.length
+            ? `<div class="scene-gallery" role="group" aria-label="All property images for this clip">
+                ${photos.map((src, i) => {
+                  const selected = i === photoIndex;
+                  return `<button type="button" class="scene-gallery-item ${selected ? 'selected' : ''}" data-scene-photo-pick="${scene.id}" data-photo-index="${i}" aria-pressed="${selected}" title="${esc(propertyPhotoLabel(i))}">
+                    <span class="scene-gallery-num">${i + 1}</span>
+                    <img src="${esc(src)}" alt="${esc(propertyPhotoLabel(i))}" loading="lazy" />
+                    <span class="scene-gallery-label">${esc(propertyPhotoLabel(i))}</span>
+                  </button>`;
+                }).join('')}
+              </div>`
+            : ''}
         </div>
       </div>
     </article>`;
@@ -1545,6 +1562,36 @@ export default async function render(root, params) {
     return scenes().find((s) => s.id === id);
   }
 
+  // Re-render one scene card in place so picking an image doesn't jump the page.
+  function refreshSceneCard(scene) {
+    if (!scene) return;
+    const el = root.querySelector(`[data-scene-card="${scene.id}"]`);
+    if (!el) return;
+    const temp = document.createElement('div');
+    temp.innerHTML = sceneCard(scene, scenes().indexOf(scene));
+    const next = temp.firstElementChild;
+    if (next) el.replaceWith(next);
+  }
+
+  // Every clip gallery shows every photo, so a label change refreshes all cards.
+  function refreshSceneCards() {
+    scenes().forEach((scene) => refreshSceneCard(scene));
+  }
+
+  async function assignScenePhoto(sceneId, next) {
+    const scene = findScene(sceneId);
+    const photos = currentProperty()?.photos || [];
+    if (!scene || !Number.isInteger(next) || next < 0 || !photos[next]) return;
+    scene.photoIndex = next;
+    scene.photoIndexes = [next];
+    scene.photoLabel = propertyPhotoLabel(next);
+    const hadClip = Boolean(project.clips[scene.id]);
+    if (hadClip) delete project.clips[scene.id];
+    refreshSceneCard(scene);
+    await save();
+    if (hadClip) toast('Image changed. This clip will be regenerated when you start generation again.', 'info', 6000);
+  }
+
   async function moveScene(id, direction) {
     const list = scenes();
     const index = list.findIndex((s) => s.id === id);
@@ -1672,6 +1719,11 @@ export default async function render(root, params) {
 
     if (e.target.closest('[data-gen-script]')) return generateScript();
     if (e.target.closest('[data-analyze-images]')) return analyzePropertyImages({ force: true });
+
+    const photoPick = e.target.closest('[data-scene-photo-pick]');
+    if (photoPick) {
+      return assignScenePhoto(photoPick.dataset.scenePhotoPick, Number(photoPick.dataset.photoIndex));
+    }
 
     const copyBtn = e.target.closest('[data-copy-scene]');
     if (copyBtn) {
@@ -1868,7 +1920,6 @@ export default async function render(root, params) {
       const index = Number(imageSelect.dataset.imageLabelSelect);
       if (!Number.isInteger(index) || index < 0) return;
       const custom = root.querySelector(`[data-image-label-custom="${index}"]`);
-      const customItem = root.querySelector(`[data-photo-plan-item="${index}"]`);
       const isCustom = imageSelect.value === '__custom__';
       if (custom) {
         custom.classList.toggle('hidden', !isCustom);
@@ -1882,10 +1933,22 @@ export default async function render(root, params) {
         setImageLabel(index, imageSelect.value, 'manual');
         const meta = root.querySelector(`[data-image-label-meta="${index}"]`);
         if (meta) meta.textContent = `${imageSelect.value} · manual`;
+        refreshSceneCards();
         saveSoon();
       } else if (custom?.value.trim()) {
         setImageLabel(index, custom.value, 'manual');
+        refreshSceneCards();
       }
+      return;
+    }
+
+    const customLabel = e.target.closest('[data-image-label-custom]');
+    if (customLabel) {
+      const index = Number(customLabel.dataset.imageLabelCustom);
+      if (!Number.isInteger(index) || index < 0) return;
+      setImageLabel(index, customLabel.value.trim() || 'Interior', 'manual');
+      refreshSceneCards();
+      saveSoon();
       return;
     }
 
@@ -1899,18 +1962,7 @@ export default async function render(root, params) {
 
     const photoSelect = e.target.closest('[data-scene-photo]');
     if (photoSelect) {
-      const scene = findScene(photoSelect.dataset.scenePhoto);
-      if (!scene) return;
-      const next = Number(photoSelect.value);
-      if (!Number.isInteger(next)) return;
-      scene.photoIndex = next;
-      scene.photoIndexes = [next];
-      const hadClip = Boolean(project.clips[scene.id]);
-      if (hadClip) delete project.clips[scene.id];
-      await save();
-      paint();
-      if (hadClip) toast('Image changed. This clip will be regenerated when you start generation again.', 'info', 6000);
-      return;
+      return assignScenePhoto(photoSelect.dataset.scenePhoto, Number(photoSelect.value));
     }
 
     const audioInput = e.target.closest('[data-audio-input]');
