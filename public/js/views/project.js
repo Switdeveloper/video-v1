@@ -1208,13 +1208,10 @@ export default async function render(root, params) {
       if (!groups.has(label)) groups.set(label, []);
       groups.get(label).push({ index, src, label, row });
     });
-    // Keep known categories in a friendly order, then any custom labels.
-    const ordered = [];
-    for (const label of ROOM_LABELS) {
-      if (groups.has(label)) { ordered.push([label, groups.get(label)]); groups.delete(label); }
-    }
-    for (const [label, items] of groups.entries()) ordered.push([label, items]);
-    return ordered;
+    // Order rows by scene priority (the same order used to pre-assign scene
+    // image references), with custom tags kept in first-seen order.
+    const rank = (label) => WALKTHROUGH_RANK.get(String(label).toLowerCase()) ?? WALKTHROUGH_ORDER.length;
+    return [...groups.entries()].sort((a, b) => rank(a[0]) - rank(b[0]));
   }
 
   async function maybeAutoAnalyzeImages({ force = false } = {}) {
@@ -1371,16 +1368,26 @@ export default async function render(root, params) {
         <div class="between wrap" style="gap:10px;align-items:flex-start">
           <div>
             <h3 style="margin:0;font-size:15px">Categorized images</h3>
-            <p class="small muted" style="margin:4px 0 0">Images are organized into horizontal rows by category. Use the label menu on any thumbnail to fix or customize its category.</p>
+            <p class="small muted" style="margin:4px 0 0">Images are organized into horizontal rows by category, ordered by scene priority — exterior first, then living spaces, private rooms and outdoor areas. Use the label menu on any thumbnail to fix or customize its category.</p>
           </div>
           <span class="tiny muted">Click a label to change it. Custom tags are supported.</span>
         </div>
 
-        ${groups.length ? `<div class="category-rows mt-3">
-          ${groups.map(([label, items]) => `
+        ${groups.length ? `<div class="category-priority mt-3">
+          <div class="between wrap" style="gap:6px;align-items:baseline">
+            <strong style="font-size:12px">Scene priority</strong>
+            <span class="tiny muted">Image references are added to scenes from left to right in this order.</span>
+          </div>
+          <div class="category-priority-list">
+            ${groups.map(([label], index) => `<span class="priority-chip"><span class="priority-num">${index + 1}</span>${esc(label)}</span>`).join('')}
+          </div>
+        </div>
+        <div class="category-rows mt-3">
+          ${groups.map(([label, items], groupIndex) => `
             <section class="category-row" data-category-row="${esc(label)}">
               <div class="category-row-head">
                 <div class="flex" style="gap:8px;align-items:center">
+                  <span class="priority-badge" title="Scene priority ${groupIndex + 1}">#${groupIndex + 1}</span>
                   <span class="category-pill">${esc(label)}</span>
                   <span class="tiny muted">${items.length} image${items.length === 1 ? '' : 's'}</span>
                 </div>
