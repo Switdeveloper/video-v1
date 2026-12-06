@@ -295,6 +295,21 @@ export default async function render(root, params) {
     return 'Interior';
   }
 
+  // Unique categories inside a scene's image group, listed in walkthrough order.
+  function sceneCategories(indexes = []) {
+    const seen = new Set();
+    const labels = [];
+    for (const index of indexes) {
+      const label = propertyPhotoLabel(index);
+      const key = String(label || '').toLowerCase();
+      if (!label || seen.has(key)) continue;
+      seen.add(key);
+      labels.push(label);
+    }
+    const rank = (label) => WALKTHROUGH_RANK.get(String(label).toLowerCase()) ?? WALKTHROUGH_ORDER.length;
+    return labels.sort((a, b) => rank(a) - rank(b));
+  }
+
   function ensureImageAnalysisRows(photos = []) {
     const count = Math.min(photos.length, IMAGE_ANALYSIS_LIMIT);
     if (!Array.isArray(project.imageAnalysis?.images) || project.imageAnalysis.images.length !== count) {
@@ -1419,12 +1434,18 @@ export default async function render(root, params) {
       ? `<div class="plan-matrix">
           ${list.map((scene, index) => {
             const assigned = assignedFor(scene);
+            const cats = sceneCategories(assigned);
             return `<article class="plan-scene" data-plan-scene="${scene.id}">
               <div class="plan-scene-head">
                 <span class="scene-index">${index + 1}</span>
                 <input class="input input-sm" style="max-width:200px" data-scene-field="room" data-scene-id="${scene.id}" value="${esc(scene.room)}" aria-label="Scene ${index + 1} name" />
                 <span style="flex:1"></span>
                 <span class="tiny muted">${assigned.length} reference image${assigned.length === 1 ? '' : 's'}</span>
+              </div>
+              <div class="plan-scene-cats">
+                ${cats.length
+                  ? cats.map((label) => `<span class="scene-cat">${esc(label)}</span>`).join('')
+                  : `<span class="tiny faint">No categories yet</span>`}
               </div>
               <div class="plan-scene-strip ${assigned.length ? '' : 'empty'}" data-plan-drop="${scene.id}">
                 ${assigned.length
@@ -1466,11 +1487,17 @@ export default async function render(root, params) {
           <div class="plan-review-grid mt-3">
             ${list.map((scene, index) => {
               const assigned = assignedFor(scene);
+              const cats = sceneCategories(assigned);
               return `<div class="plan-review-row">
                 <div class="flex" style="gap:8px;align-items:center">
                   <span class="scene-index">${index + 1}</span>
                   <strong style="font-size:12.5px">${esc(scene.room)}</strong>
                   <span class="tiny faint">${assigned.length} image${assigned.length === 1 ? '' : 's'}</span>
+                </div>
+                <div class="scene-cats">
+                  ${cats.length
+                    ? cats.map((label) => `<span class="scene-cat">${esc(label)}</span>`).join('')
+                    : `<span class="tiny faint">No categories yet</span>`}
                 </div>
                 <div class="plan-review-thumbs">
                   ${assigned.length
@@ -1584,6 +1611,7 @@ export default async function render(root, params) {
       : scene.photoIndex != null
         ? [scene.photoIndex]
         : []).filter((i) => photos[i]);
+    const categories = sceneCategories(approved);
     const modelOptions = [...new Set([scene.model || project.script.settings.scriptModel || config?.models?.script?.model || '', ...state.scriptModels.map((m) => m.id)])].filter(Boolean);
 
     return `<article class="scene-card" data-scene-card="${scene.id}">
@@ -1609,6 +1637,7 @@ export default async function render(root, params) {
         </label>
         <div class="field full">
           <span class="label">Approved reference images <span class="tiny faint">— tap a thumbnail to make it this clip’s primary image</span></span>
+          ${categories.length ? `<div class="scene-cats">${categories.map((label) => `<span class="scene-cat">${esc(label)}</span>`).join('')}</div>` : ''}
           ${approved.length
             ? `<div class="scene-gallery" role="group" aria-label="Approved reference images for this clip">
                 ${approved.map((i) => {

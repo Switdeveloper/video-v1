@@ -365,6 +365,10 @@ p { margin: 0; }
 .plan-matrix { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; }
 .plan-scene { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); overflow: hidden; }
 .plan-scene-head { display: flex; align-items: center; gap: 10px; padding: 9px 12px; background: var(--surface-2); border-bottom: 1px solid var(--line); }
+.plan-scene-cats { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px 0; }
+.plan-scene-cats:empty { display: none; }
+.scene-cats { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.scene-cat { display: inline-flex; align-items: center; border-radius: 999px; padding: 2px 8px; font-size: 10.5px; font-weight: 650; line-height: 1.5; background: var(--surface-3); border: 1px solid var(--line); color: var(--ink-2); white-space: nowrap; }
 .plan-scene-strip { display: flex; gap: 8px; padding: 10px 12px; min-height: 74px; overflow-x: auto; border-bottom: 1px solid var(--line); transition: background 0.15s, box-shadow 0.15s; }
 .plan-scene-strip.empty { align-items: center; }
 .plan-scene-strip.drop-target { background: var(--brand-soft); box-shadow: inset 0 0 0 2px var(--brand); }
