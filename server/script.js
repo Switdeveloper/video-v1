@@ -44,7 +44,8 @@ function agentBrief(agent = {}) {
 function buildMessages({ property, agent, options = {} }) {
   const imagePlan = Array.isArray(options.imagePlan) ? options.imagePlan.slice(0, 32) : [];
   const focus = options.focus && typeof options.focus === 'object' ? options.focus : null;
-  const sceneCount = focus ? 1 : Math.min(12, Math.max(3, Number(options.sceneCount) || 6));
+  const scenePlan = Array.isArray(options.scenePlan) ? options.scenePlan.slice(0, 12) : [];
+  const sceneCount = focus ? 1 : (scenePlan.length || Math.min(12, Math.max(1, Number(options.sceneCount) || 6)));
   const duration = Math.min(30, Math.max(4, Number(options.duration) || 8));
   const language = clean(options.language, 40) || 'English';
   const tone = clean(options.tone, 200) || 'warm, confident, conversational luxury real-estate host';
@@ -60,6 +61,12 @@ function buildMessages({ property, agent, options = {} }) {
     ? `AVAILABLE PROPERTY PHOTOS (already analysed):\n${imagePlan
         .map((photo, index) => `${index + 1}. ${clean(photo.label || photo.room || photo.category, 80) || 'Unlabelled photo'}${photo.category ? ` [${clean(photo.category, 60)}]` : ''}`)
         .join('\n')}\nUse these exact labelled photos across the scenes in a natural walkthrough order.`
+    : '';
+
+  const sceneBrief = scenePlan.length
+    ? `APPROVED SCENE PLAN (follow this exactly — one output scene per row):\n${scenePlan
+        .map((scene, index) => `${index + 1}. ${clean(scene.room, 80) || `Scene ${index + 1}`} — approved images: ${(Array.isArray(scene.labels) ? scene.labels : []).map((label) => clean(label, 60)).filter(Boolean).join(', ') || 'none'} (photo indexes: ${(Array.isArray(scene.photoIndexes) ? scene.photoIndexes : [scene.photoIndex]).filter((n) => Number.isInteger(Number(n))).join(', ') || 'none'})`)
+        .join('\n')}\nWrite each scene for the room shown and set photoIndex to that scene's first approved photo index. Do not reorder or rename the approved scenes.`
     : '';
 
   const singleScene = focus ? ' — regenerate exactly one scene' : '';
@@ -80,6 +87,7 @@ REQUIREMENTS
 - Walk through the home in a logical order: exterior → main living spaces → kitchen → bedrooms → bathrooms → outdoor space, adapting to the property.
 - Use the analysed photo list below to choose each scene's room. Do not invent rooms that are not present in the photos or property description.
 ${imageBrief}
+${sceneBrief}
 - Narration must be speakable in about ${duration} seconds at ~2.4 words per second (roughly ${Math.round(duration * 2.4)} words). Do not include stage directions, emojis, scene labels or markdown inside narration.
 - visualPrompt: a cinematic camera direction for an image-to-video model. Describe motion only (slow push-in, gentle pan, rack focus), the room, light and mood. Do not mention people unless the scene is the presenter speaking to camera. No on-screen text, captions, logos or watermarks.
 - camera: a short shot label (e.g. "slow dolly-in", "handheld walk-through").
@@ -156,7 +164,7 @@ function mockScenes(property = {}, { sceneCount = 6, duration = 8, imagePlan = [
   const providedRooms = Array.isArray(property.rooms) && property.rooms.length
     ? property.rooms
     : DEFAULT_ROOMS;
-  const count = Math.min(12, Math.max(3, Number(sceneCount) || 6));
+  const count = Math.min(12, Math.max(1, Number(sceneCount) || 6));
   const title = clean(property.title, 200) || 'Property tour';
   const features = Array.isArray(property.features) ? property.features.filter(Boolean) : [];
   const labels = imagePlan.length
@@ -207,7 +215,8 @@ async function generateScript({ property, agent, options = {} }) {
   const scriptModel = clean(options.model, 200) || models.model;
   const imagePlan = Array.isArray(options.imagePlan) ? options.imagePlan.slice(0, 32) : [];
   const focus = options.focus || null;
-  const sceneCount = Math.min(12, Math.max(3, Number(options.sceneCount) || 6));
+  const scenePlan = Array.isArray(options.scenePlan) ? options.scenePlan.slice(0, 12) : [];
+  const sceneCount = scenePlan.length || Math.min(12, Math.max(1, Number(options.sceneCount) || 6));
   const duration = Math.min(30, Math.max(4, Number(options.duration) || 8));
 
   const localScenes = () =>

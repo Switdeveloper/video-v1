@@ -103,12 +103,13 @@ Browsers only allow microphone capture on `localhost` or HTTPS. Over plain `http
 
 ## The tour workflow
 
-1. **Property** — pick or create a listing. Detailed description and specs are required; photos become reference images.
+1. **Property** — pick or create a listing. Detailed description and specs are required; photos become reference images. The new-property dialog accepts all of the listing photos in one picker action.
 2. **Presenter** — pick a presenter profile or render b-roll only. Lip-sync needs a clear front-facing portrait.
-3. **Script** — image analysis and script editing share one page: label each property photo on the left, then generate and edit the clips on the right. Every clip card shows every property image (tap a thumbnail to assign it) alongside narration, visual direction, camera move, duration, a per-clip script model, and copy/regenerate actions.
-4. **Voice** — generate AI narration with ElevenLabs, record in the browser, or upload one take per scene. Recordings auto-stop at 30 s; uploads are trimmed. A presenter can override the default ElevenLabs voice, and bulk generation only fills scenes that are still missing audio.
-5. **Generate** — run the queue with pause/resume and per-scene retry/cancel. Mock jobs finish without a video file.
-6. **Export** — stitch clips into one MP4, download individual clips, export the script or the full project JSON.
+3. **Images** — entering the step automatically analyzes every property photo and sorts it into horizontal category rows such as Kitchen, Living room, Dining room, Interior, Exterior, Garage, Pool and Office. Every thumbnail has a label dropdown with the full keyword list plus **Custom…** for your own tag; labels never fall back to “Other.” **Save and continue** locks the segmentation and pre-assigns scene groups for the script.
+4. **Script** — choose the number of scenes and seconds per scene. VITOUR aggregates the labelled images into scene groups, and the assignment matrix lets you review, drag/drop, add, move or remove thumbnails between scenes. **Review plan** shows the final grouping before **Generate script**. Each generated scene shows its narration with the approved reference images in a single row directly underneath, plus visual direction, camera move, duration, a per-clip script model, and copy/regenerate actions.
+5. **Voice** — generate AI narration with ElevenLabs, record in the browser, or upload one take per scene. Recordings auto-stop at 30 s; uploads are trimmed. A presenter can override the default ElevenLabs voice, and bulk generation only fills scenes that are still missing audio.
+6. **Generate** — run the queue with pause/resume and per-scene retry/cancel. Mock jobs finish without a video file.
+7. **Export** — stitch clips into one MP4, download individual clips, export the script or the full project JSON.
 
 Project history, properties, presenters and preferences are stored on the server in `data/appdata.json`, so every device opening the same URL shares them. Use **Settings → Export backup** for an offline copy. If the browser still holds data from the old browser-only build, **Settings → Old browser data found → Move to server** imports it once and removes the local copy.
 
@@ -213,7 +214,7 @@ data/            runtime storage (git-ignored)
 | `POST` | `/api/voice/analyze` | Measure a presenter sample (pitch, pace, pauses, tone), compare it with a generated clone, and optionally run the AI accent check (`ai: true`). |
 | `GET` | `/api/script/models` | OpenRouter text-model catalogue for script/model pickers (no admin login). |
 | `POST` | `/api/analyze-images` | Analyze property photos and suggest room/area labels (vision model; falls back to editable suggestions). |
-| `POST` | `/api/script` | Generate a full script or regenerate one focused scene. Supports `options.model` and `options.imagePlan`. |
+| `POST` | `/api/script` | Generate a full script or regenerate one focused scene. Supports `options.model`, `options.imagePlan` and the approved `options.scenePlan`. |
 | `POST` | `/api/tts` | Synthesize narration with ElevenLabs (mock silence when unconfigured). |
 | `GET` | `/api/voices` | ElevenLabs voice catalogue (empty when unconfigured). |
 | `POST` | `/api/video` | Submit a generation job. |

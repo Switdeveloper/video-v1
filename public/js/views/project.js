@@ -29,10 +29,11 @@ import { VoiceRecorder, audioFileToWav, microphoneStatus } from '../voice.js';
 const STEPS = [
   { n: 1, name: 'Property', icon: 'home' },
   { n: 2, name: 'Presenter', icon: 'users' },
-  { n: 3, name: 'Script', icon: 'edit' },
-  { n: 4, name: 'Voice', icon: 'mic' },
-  { n: 5, name: 'Generate', icon: 'sparkles' },
-  { n: 6, name: 'Export', icon: 'film' },
+  { n: 3, name: 'Images', icon: 'image' },
+  { n: 4, name: 'Script', icon: 'edit' },
+  { n: 5, name: 'Voice', icon: 'mic' },
+  { n: 6, name: 'Generate', icon: 'sparkles' },
+  { n: 7, name: 'Export', icon: 'film' },
 ];
 
 const ACTIVE_STATUSES = ['submitting', 'queued', 'processing', 'in_progress'];
@@ -45,6 +46,13 @@ const ROOM_LABELS = [
 function isDefaultTitle(title) {
   const value = String(title || '').trim();
   return !value || value === 'Untitled tour';
+}
+
+function migrateProjectStep(project) {
+  const raw = clamp(Number(project?.step) || 1, 1, 7);
+  if (project?.uiVersion >= 2) return raw;
+  // Legacy 6-step flow: 1 property,2 presenter,3 script,4 voice,5 generate,6 export.
+  return raw >= 3 ? Math.min(7, raw + 1) : raw;
 }
 
 export default async function render(root, params) {
@@ -81,7 +89,7 @@ export default async function render(root, params) {
   }
 
   const state = {
-    step: clamp(project.step || 1, 1, 6),
+    step: migrateProjectStep(project),
     recorder: null,
     recScene: null,
     recTimer: null,
@@ -91,10 +99,14 @@ export default async function render(root, params) {
     stopped: false,
     startedToast: false,
     analyzingImages: false,
+    scriptReview: false,
+    dragPhoto: null,
     scriptModels: [],
   };
 
   project.imageAnalysis = project.imageAnalysis && typeof project.imageAnalysis === 'object' ? project.imageAnalysis : null;
+  project.uiVersion = 2;
+  project.step = clamp(Number(state.step) || 1, 1, 7);
   try {
     const modelRes = await api.scriptModels();
     state.scriptModels = Array.isArray(modelRes?.models) ? modelRes.models : [];
@@ -190,7 +202,15 @@ export default async function render(root, params) {
 
   function propertyPhotoLabel(index) {
     const labels = Array.isArray(project.imageAnalysis?.images) ? project.imageAnalysis.images : [];
-    return labels[index]?.label || labels[index]?.room || labels[index]?.category || `Photo ${index + 1}`;
+    const row = labels[index];
+    const known = row?.label || row?.room || row?.category;
+    if (known) return known;
+    const photos = currentProperty()?.photos || [];
+    if (Number.isInteger(Number(index)) && photos[index] != null) {
+      const fallback = ensureImageAnalysisRows(photos)[index];
+      if (fallback?.label || fallback?.category) return fallback.label || fallback.category;
+    }
+    return 'Interior';
   }
 
   function ensureImageAnalysisRows(photos = []) {
@@ -200,7 +220,7 @@ export default async function render(root, params) {
       project.imageAnalysis = {
         ...(project.imageAnalysis || {}),
         propertyId: currentProperty()?.id || null,
-        analyzedAt: project.imageAnalysis?.analyzedAt || new Date().toISOString(),
+        analyzedAt: project.imageAnalysis?.analyzedAt || null,
         model: project.imageAnalysis?.model || 'manual',
         mock: Boolean(project.imageAnalysis?.mock),
         images: photos.slice(0, count).map((_, i) => existing[i] || ({ index: i, category: 'Interior', label: 'Interior', confidence: 'low', reason: '' })),
@@ -623,7 +643,7 @@ export default async function render(root, params) {
       if (!quiet) toast('Add property images first so the AI can place them into scenes.', 'err');
       return null;
     }
-    if (!force && Array.isArray(project.imageAnalysis?.images) && project.imageAnalysis.images.length === Math.min(photos.length, IMAGE_ANALYSIS_LIMIT) && project.imageAnalysis.propertyId === property.id) {
+    if (!force && project.imageAnalysis?.analyzedAt && Array.isArray(project.imageAnalysis?.images) && project.imageAnalysis.images.length === Math.min(photos.length, IMAGE_ANALYSIS_LIMIT) && project.imageAnalysis.propertyId === property.id) {
       return project.imageAnalysis;
     }
     state.analyzingImages = true;
@@ -640,13 +660,16 @@ export default async function render(root, params) {
         model: result.model || null,
         mock: Boolean(result.mock),
         warning: result.warning || '',
-        images: (result.images || []).map((item, index) => ({
-          index,
-          category: item.category || item.room || item.label || `Photo ${index + 1}`,
-          label: item.room || item.label || item.category || `Photo ${index + 1}`,
-          confidence: item.confidence || 'low',
-          reason: item.reason || '',
-        })),
+        images: (result.images || []).map((item, index) => {
+          const label = item.room || item.label || item.category || 'Interior';
+          return {
+            index,
+            category: item.category || label,
+            label,
+            confidence: item.confidence || 'low',
+            reason: item.reason || '',
+          };
+        }),
       };
       await save();
       if (!quiet) {
@@ -704,8 +727,11 @@ export default async function render(root, params) {
       scene.camera = next.camera || scene.camera;
       scene.duration = clamp(next.duration || scene.duration, 4, 30);
       if (Number.isInteger(Number(next.photoIndex))) {
-        scene.photoIndex = clamp(Number(next.photoIndex), 0, Math.max(0, (property.photos || []).length - 1));
-        scene.photoIndexes = [scene.photoIndex];
+        const suggested = clamp(Number(next.photoIndex), 0, Math.max(0, (property.photos || []).length - 1));
+        const approved = scenePhotoList(scene);
+        scene.photoIndexes = approved.length ? approved : [suggested];
+        scene.photoIndex = approved.includes(suggested) ? suggested : scene.photoIndexes[0];
+        scene.photoLabel = scene.photoIndex != null ? propertyPhotoLabel(scene.photoIndex) : '';
       }
       scene.model = scene.model || settings.scriptModel || config?.models?.script?.model || '';
       await save();
@@ -728,7 +754,7 @@ export default async function render(root, params) {
     }
     try {
       let analysis = project.imageAnalysis;
-      if (!Array.isArray(analysis?.images) || analysis.images.length !== Math.min((property.photos || []).length, IMAGE_ANALYSIS_LIMIT) || analysis.propertyId !== property.id) {
+      if (!analysis?.analyzedAt || !Array.isArray(analysis?.images) || analysis.images.length !== Math.min((property.photos || []).length, IMAGE_ANALYSIS_LIMIT) || analysis.propertyId !== property.id) {
         analysis = await analyzePropertyImages({ quiet: true });
       }
       const plan = (property.photos || []).map((image, index) => ({
@@ -737,6 +763,16 @@ export default async function render(root, params) {
         category: analysis?.images?.[index]?.category || propertyPhotoLabel(index),
         label: analysis?.images?.[index]?.label || propertyPhotoLabel(index),
       }));
+
+      const scenePlan = scenes().map((scene) => {
+        const indexes = scenePhotoList(scene).filter((i) => plan[i]);
+        return {
+          room: scene.room,
+          photoIndex: indexes[0] != null ? indexes[0] : (scene.photoIndex ?? null),
+          photoIndexes: indexes,
+          labels: indexes.map((i) => plan[i]?.label || propertyPhotoLabel(i)),
+        };
+      });
 
       const result = await api.script({
         property,
@@ -748,6 +784,7 @@ export default async function render(root, params) {
           tone: settings.tone,
           model: settings.scriptModel || config?.models?.script?.model || undefined,
           imagePlan: plan,
+          scenePlan,
           transcript: Object.values(project.audio)
             .map((a) => a.transcript || '')
             .filter(Boolean)
@@ -757,18 +794,36 @@ export default async function render(root, params) {
 
       const previous = scenes();
       const oldAudio = previous.map((s) => project.audio[s.id] || null);
-      const nextScenes = (result.scenes || []).map((s, index) => {
-        const photoIndex = Number.isInteger(Number(s.photoIndex))
+      const aiScenes = result.scenes || [];
+      const total = Math.max(previous.length, aiScenes.length);
+      const nextScenes = Array.from({ length: total }, (_, index) => {
+        const s = aiScenes[index] || {};
+        const planned = previous[index] || {};
+        const plannedIndexes = (Array.isArray(planned.photoIndexes) && planned.photoIndexes.length
+          ? planned.photoIndexes
+          : planned.photoIndex != null
+            ? [planned.photoIndex]
+            : []).filter((i) => plan[i]);
+        const aiPhotoIndex = Number.isInteger(Number(s.photoIndex))
           ? clamp(Number(s.photoIndex), 0, Math.max(0, plan.length - 1))
           : (plan.length ? index % plan.length : null);
+        const photoIndexes = plannedIndexes.length ? plannedIndexes.slice() : (aiPhotoIndex != null ? [aiPhotoIndex] : []);
+        const photoIndex = photoIndexes[0] != null ? photoIndexes[0] : aiPhotoIndex;
         const scene = {
+          ...planned,
           ...s,
-          id: s.id || uid(),
+          id: s.id || planned.id || uid(),
+          room: planned.room || s.room || `Scene ${index + 1}`,
+          narration: s.narration || planned.narration || '',
+          visualPrompt: s.visualPrompt || planned.visualPrompt || '',
+          camera: s.camera || planned.camera || 'slow push-in',
           photoIndex,
-          photoIndexes: photoIndex != null ? [photoIndex] : [],
-          model: s.model || settings.scriptModel || config?.models?.script?.model || '',
+          photoIndexes,
+          photoLabel: photoIndex != null ? (plan[photoIndex]?.label || propertyPhotoLabel(photoIndex)) : '',
+          duration: planned.duration || s.duration,
+          model: s.model || planned.model || settings.scriptModel || config?.models?.script?.model || '',
         };
-        if (oldAudio[index] && previous[index]?.room === scene.room) {
+        if (oldAudio[index] && (previous[index]?.id === scene.id || previous[index]?.room === scene.room)) {
           project.audio[scene.id] = oldAudio[index];
         }
         if (project.audio[scene.id]) {
@@ -780,8 +835,10 @@ export default async function render(root, params) {
       project.script.scenes = nextScenes;
       if (result.title && isDefaultTitle(project.title)) project.title = result.title;
       project.status = 'ready';
+      state.scriptReview = false;
       await save();
-      state.step = 3;
+      state.step = 4;
+      project.step = 4;
       paint();
       if (result.mock) {
         toast('Script generated locally (mock mode). Add an OpenRouter key in the admin console for AI-written narration.', 'info', 7000);
@@ -842,10 +899,11 @@ export default async function render(root, params) {
             ${state.step > 1 ? `<button class="btn" data-prev>${icon('left')} Back</button>` : '<span class="small faint">Step 1 — choose the listing</span>'}
           </div>
           <div class="flex">
-            ${state.step === 5 && stats.done ? `<button class="btn" data-step="6">Review export ${icon('right')}</button>` : ''}
-            ${state.step < 5 ? `<button class="btn btn-primary" data-next>Save &amp; continue ${icon('right')}</button>` : ''}
-            ${state.step === 5 ? `<button class="btn btn-primary" data-start>${icon('sparkles')} ${stats.done || stats.failed ? 'Generate / resume' : 'Start generation'}</button>` : ''}
-            ${state.step === 6 ? `<button class="btn btn-primary" data-back>Done ${icon('right')}</button>` : ''}
+            ${state.step === 6 && stats.done ? `<button class="btn" data-step="7">Review export ${icon('right')}</button>` : ''}
+            ${state.step === 3 ? `<button class="btn btn-primary" data-save-continue ${state.analyzingImages ? 'disabled' : ''}>${icon('check')} Save and continue ${icon('right')}</button>` : ''}
+            ${state.step < 6 && state.step !== 3 ? `<button class="btn btn-primary" data-next>Save &amp; continue ${icon('right')}</button>` : ''}
+            ${state.step === 6 ? `<button class="btn btn-primary" data-start>${icon('sparkles')} ${stats.done || stats.failed ? 'Generate / resume' : 'Start generation'}</button>` : ''}
+            ${state.step === 7 ? `<button class="btn btn-primary" data-back>Done ${icon('right')}</button>` : ''}
           </div>
         </div>
       </div>
@@ -861,12 +919,14 @@ export default async function render(root, params) {
       case 2:
         return stepPresenter();
       case 3:
-        return stepScript();
+        return stepImages();
       case 4:
-        return stepVoice();
+        return stepScript();
       case 5:
-        return stepGenerate();
+        return stepVoice();
       case 6:
+        return stepGenerate();
+      case 7:
         return stepExport();
       default:
         return stepProperty();
@@ -984,64 +1044,316 @@ export default async function render(root, params) {
     `;
   }
 
+  function categorizedImages() {
+    const property = currentProperty();
+    const photos = property?.photos || [];
+    const rows = ensureImageAnalysisRows(photos);
+    const groups = new Map();
+    photos.forEach((src, index) => {
+      const row = rows[index] || {};
+      const label = row.label || row.category || propertyPhotoLabel(index) || 'Interior';
+      if (!groups.has(label)) groups.set(label, []);
+      groups.get(label).push({ index, src, label, row });
+    });
+    // Keep known categories in a friendly order, then any custom labels.
+    const ordered = [];
+    for (const label of ROOM_LABELS) {
+      if (groups.has(label)) { ordered.push([label, groups.get(label)]); groups.delete(label); }
+    }
+    for (const [label, items] of groups.entries()) ordered.push([label, items]);
+    return ordered;
+  }
+
+  async function maybeAutoAnalyzeImages({ force = false } = {}) {
+    const property = currentProperty();
+    const photos = property?.photos || [];
+    if (!photos.length || state.analyzingImages) return;
+    const has = Boolean(project.imageAnalysis?.analyzedAt)
+      && Array.isArray(project.imageAnalysis?.images)
+      && project.imageAnalysis.images.length === Math.min(photos.length, IMAGE_ANALYSIS_LIMIT)
+      && project.imageAnalysis.propertyId === property.id;
+    if (has && !force) return;
+    await analyzePropertyImages({ force });
+  }
+
+  function buildScenePlan({ count, duration, preserveText = true } = {}) {
+    const property = currentProperty();
+    const photos = property?.photos || [];
+    ensureImageAnalysisRows(photos);
+    const total = clamp(Number(count) || Number(project.script.settings.sceneCount) || 6, 1, 12);
+    const secs = clamp(Number(duration) || Number(project.script.settings.duration) || 8, 4, 30);
+    const existing = scenes();
+    const labelsFor = photos.map((_, index) => propertyPhotoLabel(index));
+
+    // Prefer one distinct category per scene, in the order categories first appear.
+    const firstOfLabel = [];
+    const seenLabels = new Set();
+    labelsFor.forEach((label, index) => {
+      if (!seenLabels.has(label)) { seenLabels.add(label); firstOfLabel.push(index); }
+    });
+    const orderedPrimary = [...firstOfLabel, ...photos.map((_, i) => i).filter((i) => !firstOfLabel.includes(i))];
+
+    const groups = [];
+    for (let i = 0; i < total; i++) {
+      const prev = existing[i] || {};
+      const prevPrimary = Number.isInteger(Number(prev.photoIndex)) && photos[Number(prev.photoIndex)]
+        ? Number(prev.photoIndex)
+        : null;
+      const primary = prevPrimary != null ? prevPrimary : (orderedPrimary[i] != null ? orderedPrimary[i] : null);
+      groups.push(primary != null ? [primary] : []);
+    }
+
+    // Spread the remaining photos into scenes that share their category, then by load.
+    const assigned = new Set(groups.flat());
+    photos.forEach((_, index) => {
+      if (assigned.has(index)) return;
+      const label = labelsFor[index];
+      let target = groups.findIndex((group, sceneIndex) => {
+        const primary = groups[sceneIndex][0];
+        return primary != null && labelsFor[primary] === label && group.length < 6;
+      });
+      if (target < 0) target = groups.reduce((best, group, i) => (group.length < groups[best].length ? i : best), 0);
+      groups[target].push(index);
+      assigned.add(index);
+    });
+
+    const next = groups.map((group, i) => {
+      const prev = existing[i] || {};
+      const primary = group[0] != null ? group[0] : null;
+      const label = primary != null ? labelsFor[primary] : (prev.room || `Scene ${i + 1}`);
+      const keep = preserveText && String(prev.narration || '').trim();
+      return {
+        id: prev.id || uid(),
+        room: keep ? (prev.room || label) : label,
+        narration: prev.narration || '',
+        visualPrompt: prev.visualPrompt || '',
+        camera: prev.camera || 'slow push-in',
+        duration: secs,
+        presenter: prev.presenter,
+        photoIndex: primary,
+        photoIndexes: group,
+        photoLabel: primary != null ? label : (prev.photoLabel || prev.room || ''),
+        model: prev.model || project.script.settings.scriptModel || '',
+        status: prev.status || 'draft',
+      };
+    });
+
+    project.script.scenes = next;
+    project.script.settings.sceneCount = total;
+    project.script.settings.duration = secs;
+    return next;
+  }
+
+  function ensureScenePlan({ force = false, preserveText = true } = {}) {
+    const property = currentProperty();
+    const photos = property?.photos || [];
+    const desired = clamp(Number(project.script.settings.sceneCount) || 6, 1, 12);
+    const list = scenes();
+    const needs = force || !list.length || list.length !== desired || list.some((s, i) => s.photoIndex == null && photos.length);
+    if (!needs) return list;
+    return buildScenePlan({ count: desired, duration: project.script.settings.duration, preserveText: preserveText && list.some((s) => String(s.narration || '').trim()) });
+  }
+
+  async function saveAndContinueFromImages() {
+    if (state.analyzingImages) return;
+    await maybeAutoAnalyzeImages();
+    // Lock in segmentation by ensuring labels exist for every image.
+    const photos = (currentProperty()?.photos) || [];
+    ensureImageAnalysisRows(photos);
+    // Auto-aggregate scene groups based on selected scene count.
+    buildScenePlan({ count: project.script.settings.sceneCount, duration: project.script.settings.duration, preserveText: true });
+    await save();
+    toast('Image segmentation saved. Scene groups were pre-assigned.', 'ok');
+    await setStep(4);
+  }
+
+  function stepImages() {
+    const property = currentProperty();
+    const photos = property?.photos || [];
+    const labels = Array.isArray(project.imageAnalysis?.images) ? project.imageAnalysis.images : [];
+    const analyzed = Boolean(project.imageAnalysis?.analyzedAt);
+    const groups = photos.length ? categorizedImages() : [];
+
+    return `
+      <div class="between wrap" style="align-items:flex-start;gap:14px">
+        <div>
+          <h2 class="wizard-title">Image analysis &amp; segmentation</h2>
+          <p class="wizard-desc" style="margin-bottom:0">Automatically categorize every property photo, review the labels, then save and continue to scriptwriting.</p>
+        </div>
+        <div class="flex wrap" style="gap:8px">
+          <button class="btn" data-analyze-images ${state.analyzingImages ? 'disabled' : ''}>${state.analyzingImages ? '<span class="spinner"></span> Analysing…' : icon('sparkles') + (analyzed ? ' Re-analyze images' : ' Analyze images')}</button>
+        </div>
+      </div>
+
+      ${!property ? `<div class="callout warn mt-3">${icon('alert')} Choose a property first so its photos can be analyzed.</div>` : ''}
+      ${property && !photos.length ? `<div class="callout warn mt-3">${icon('alert')} This property has no images yet. Add photos in the Property step, then come back to analyze them.</div>` : ''}
+
+      <div class="card card-pad mt-3">
+        <div class="between wrap" style="gap:10px;align-items:flex-start">
+          <div>
+            <h3 style="margin:0;font-size:15px">Automated categorization</h3>
+            <p class="small muted" style="margin:4px 0 0">On this step VITOUR sorts photos into categories like Kitchen, Living Room, Dining Room, Interior, Exterior, and Garage. You can adjust any label or use a custom tag.</p>
+          </div>
+          <span class="badge ${analyzed ? 'completed' : 'draft'}">${analyzed ? `${labels.length} categorized` : 'Not analyzed yet'}</span>
+        </div>
+        ${project.imageAnalysis?.warning ? `<div class="callout warn mt-2">${icon('alert')} ${esc(project.imageAnalysis.warning)}</div>` : ''}
+        ${state.analyzingImages ? `<div class="callout info mt-2"><span class="spinner"></span> Analyzing property photos and assigning categories…</div>` : ''}
+        <div class="stats mt-3" style="grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:0">
+          <div class="stat"><div class="stat-label">Photos</div><div class="stat-value">${photos.length}</div></div>
+          <div class="stat"><div class="stat-label">Categories</div><div class="stat-value">${groups.length}</div></div>
+          <div class="stat"><div class="stat-label">Status</div><div class="stat-value" style="font-size:18px">${analyzed ? 'Ready' : 'Pending'}</div></div>
+        </div>
+      </div>
+
+      <div class="card card-pad mt-3">
+        <div class="between wrap" style="gap:10px;align-items:flex-start">
+          <div>
+            <h3 style="margin:0;font-size:15px">Categorized images</h3>
+            <p class="small muted" style="margin:4px 0 0">Images are organized into horizontal rows by category. Use the label menu on any thumbnail to fix or customize its category.</p>
+          </div>
+          <span class="tiny muted">Click a label to change it. Custom tags are supported.</span>
+        </div>
+
+        ${groups.length ? `<div class="category-rows mt-3">
+          ${groups.map(([label, items]) => `
+            <section class="category-row" data-category-row="${esc(label)}">
+              <div class="category-row-head">
+                <div class="flex" style="gap:8px;align-items:center">
+                  <span class="category-pill">${esc(label)}</span>
+                  <span class="tiny muted">${items.length} image${items.length === 1 ? '' : 's'}</span>
+                </div>
+              </div>
+              <div class="category-strip" aria-label="${esc(label)} images">
+                ${items.map(({ index, src }) => {
+                  const row = labels[index] || {};
+                  const value = row.label || row.category || propertyPhotoLabel(index);
+                  const isKnown = ROOM_LABELS.includes(value);
+                  const selectValue = isKnown ? value : '__custom__';
+                  return `<div class="category-thumb" data-photo-plan-item="${index}">
+                    <div class="category-thumb-media"><img src="${esc(src)}" alt="Property image ${index + 1}" loading="lazy" /><span class="category-thumb-num">${index + 1}</span></div>
+                    <select class="select select-sm" data-image-label-select="${index}" aria-label="Category for image ${index + 1}">
+                      ${ROOM_LABELS.map((opt) => `<option value="${esc(opt)}" ${opt === selectValue ? 'selected' : ''}>${esc(opt)}</option>`).join('')}
+                      <option value="__custom__" ${selectValue === '__custom__' ? 'selected' : ''}>Custom...</option>
+                    </select>
+                    <input class="input input-sm ${selectValue === '__custom__' ? '' : 'hidden'}" data-image-label-custom="${index}" value="${esc(isKnown ? '' : value)}" placeholder="Custom tag" />
+                  </div>`;
+                }).join('')}
+              </div>
+            </section>`).join('')}
+        </div>` : `<div class="empty mt-3" style="padding:28px 16px">
+          <div class="empty-icon">${icon('image')}</div>
+          <h3>No images to segment</h3>
+          <p>${photos.length ? 'Run analysis to categorize the uploaded property photos.' : 'Add property photos first, then analyze and segment them here.'}</p>
+          ${photos.length ? `<button class="btn btn-accent" data-analyze-images>${icon('sparkles')} Analyze images</button>` : `<button class="btn" data-step="1">Go to property</button>`}
+        </div>`}
+      </div>
+
+      <div class="callout info mt-3">${icon('info')} When you click <strong>Save and Continue</strong>, the current segmentation is locked in and scene groups are pre-assigned for the script step.</div>
+    `;
+  }
+
   function stepScript() {
     const settings = project.script.settings;
     const list = scenes();
     const mock = Boolean(config?.mockMode) || !config?.features?.openrouter;
     const property = currentProperty();
     const photos = property?.photos || [];
-    const labels = Array.isArray(project.imageAnalysis?.images) ? project.imageAnalysis.images : [];
     const modelOptions = [...new Set([settings.scriptModel || config?.models?.script?.model || '', ...state.scriptModels.map((m) => m.id)])].filter(Boolean);
+    const hasScript = list.some((s) => String(s.narration || '').trim());
 
-    const photoPlan = photos.length
-      ? `<div class="card card-pad script-analysis-card">
-          <div class="between wrap" style="gap:10px;align-items:flex-start">
-            <div>
-              <h3 style="margin:0;font-size:15px">${icon('image')} Property image analysis</h3>
-              <p class="small muted" style="margin:4px 0 0">Labels feed the script and every clip's image picker. Choose a room from the menu, or Custom to type your own.</p>
-            </div>
-            <button class="btn btn-sm" data-analyze-images ${state.analyzingImages ? 'disabled' : ''}>${state.analyzingImages ? '<span class="spinner"></span> Analysing…' : icon('sparkles') + ' Analyse'}</button>
-          </div>
-          <div class="flex wrap mt-2" style="gap:8px;align-items:center">
-            <span class="tiny muted">${labels.length ? `${labels.length} image${labels.length === 1 ? '' : 's'} labelled` : 'Not analysed yet — suggested labels are shown.'}</span>
-            <span style="flex:1"></span>
-            <span class="tiny faint">${photos.length} photo${photos.length === 1 ? '' : 's'}</span>
-          </div>
-          ${project.imageAnalysis?.warning ? `<div class="callout warn mt-2">${icon('alert')} ${esc(project.imageAnalysis.warning)}</div>` : ''}
-          <div class="photo-plan-grid mt-2">
-            ${photos.map((src, index) => {
-              const row = labels[index] || {};
-              const value = row.label || row.category || propertyPhotoLabel(index);
-              const isKnown = ROOM_LABELS.includes(value);
-              const selectValue = isKnown ? value : '__custom__';
-              return `<div class="photo-plan-item" data-photo-plan-item="${index}">
-                <div class="photo-plan-thumb"><img src="${esc(src)}" alt="Property image ${index + 1}" loading="lazy" /></div>
-                <span class="tiny muted">Image ${index + 1}</span>
-                <select class="select" data-image-label-select="${index}" aria-label="Room label for image ${index + 1}">
-                  ${ROOM_LABELS.map((label) => `<option value="${esc(label)}" ${label === selectValue ? 'selected' : ''}>${esc(label)}</option>`).join('')}
-                  <option value="__custom__" ${selectValue === '__custom__' ? 'selected' : ''}>Custom...</option>
+    const assignedFor = (scene) =>
+      (Array.isArray(scene.photoIndexes) && scene.photoIndexes.length
+        ? scene.photoIndexes
+        : scene.photoIndex != null
+          ? [scene.photoIndex]
+          : []).filter((i) => photos[i]);
+
+    const matrix = photos.length
+      ? `<div class="plan-matrix">
+          ${list.map((scene, index) => {
+            const assigned = assignedFor(scene);
+            return `<article class="plan-scene" data-plan-scene="${scene.id}">
+              <div class="plan-scene-head">
+                <span class="scene-index">${index + 1}</span>
+                <input class="input input-sm" style="max-width:200px" data-scene-field="room" data-scene-id="${scene.id}" value="${esc(scene.room)}" aria-label="Scene ${index + 1} name" />
+                <span style="flex:1"></span>
+                <span class="tiny muted">${assigned.length} reference image${assigned.length === 1 ? '' : 's'}</span>
+              </div>
+              <div class="plan-scene-strip ${assigned.length ? '' : 'empty'}" data-plan-drop="${scene.id}">
+                ${assigned.length
+                  ? assigned.map((i) => `<div class="plan-thumb ${i === scene.photoIndex ? 'primary' : ''}" draggable="true" data-plan-drag="${scene.id}:${i}" data-photo-index="${i}" title="Drag to another scene">
+                      <img src="${esc(photos[i])}" alt="${esc(propertyPhotoLabel(i))}" loading="lazy" />
+                      <span class="plan-thumb-label">${esc(propertyPhotoLabel(i))}</span>
+                      <button type="button" class="plan-thumb-remove" data-scene-photo-remove="${scene.id}:${i}" title="Remove from scene" aria-label="Remove image ${i + 1}">${icon('x')}</button>
+                      <select class="select select-xs" data-scene-photo-move="${scene.id}:${i}" aria-label="Move image ${i + 1} to another scene">
+                        <option value="">Move to…</option>
+                        ${list.map((other, otherIndex) => otherIndex === index ? '' : `<option value="${other.id}">Scene ${otherIndex + 1} — ${esc(other.room)}</option>`).join('')}
+                        <option value="__remove__">Remove</option>
+                      </select>
+                    </div>`).join('')
+                  : `<div class="plan-empty">Drop an image here, or add one below.</div>`}
+              </div>
+              <div class="plan-scene-add">
+                <select class="select select-sm" data-scene-photo-add="${scene.id}" aria-label="Add image to scene ${index + 1}">
+                  <option value="">Add image to this scene…</option>
+                  ${photos.map((_, i) => `<option value="${i}">${esc(propertyPhotoLabel(i))} (image ${i + 1})</option>`).join('')}
                 </select>
-                <input class="input ${selectValue === '__custom__' ? '' : 'hidden'}" data-image-label-custom="${index}" value="${esc(isKnown ? '' : value)}" placeholder="Type a custom label" />
-                <span class="tiny faint" data-image-label-meta="${index}">${esc(isKnown ? value : (value || 'Custom label'))}${row.confidence ? ` · ${esc(row.confidence)}` : ''}</span>
+              </div>
+            </article>`;
+          }).join('')}
+        </div>`
+      : `<div class="callout warn">${icon('alert')} This property has no images yet. Add photos in the Property step so scenes can reference them.</div>`;
+
+    const review = state.scriptReview
+      ? `<div class="card card-pad plan-review mt-3">
+          <div class="between wrap" style="gap:12px;align-items:flex-start">
+            <div>
+              <h3 style="margin:0;font-size:16px">Final review</h3>
+              <p class="small muted" style="margin:4px 0 0">${list.length} scene${list.length === 1 ? '' : 's'} · ${esc(settings.duration)}s each · ${photos.length} property image${photos.length === 1 ? '' : 's'} available. Confirm the scene groups, then generate the script.</p>
+            </div>
+            <div class="flex wrap" style="gap:8px">
+              <button class="btn" data-cancel-review>${icon('left')} Back to editing</button>
+              <button class="btn btn-accent" data-gen-script ${state.analyzingImages ? 'disabled' : ''}>${icon('sparkles')} Generate script</button>
+            </div>
+          </div>
+          <div class="plan-review-grid mt-3">
+            ${list.map((scene, index) => {
+              const assigned = assignedFor(scene);
+              return `<div class="plan-review-row">
+                <div class="flex" style="gap:8px;align-items:center">
+                  <span class="scene-index">${index + 1}</span>
+                  <strong style="font-size:12.5px">${esc(scene.room)}</strong>
+                  <span class="tiny faint">${assigned.length} image${assigned.length === 1 ? '' : 's'}</span>
+                </div>
+                <div class="plan-review-thumbs">
+                  ${assigned.length
+                    ? assigned.map((i) => `<div class="plan-review-thumb" title="${esc(propertyPhotoLabel(i))}"><img src="${esc(photos[i])}" alt="${esc(propertyPhotoLabel(i))}" loading="lazy" /><span>${esc(propertyPhotoLabel(i))}</span></div>`).join('')
+                    : '<span class="tiny faint">No reference images</span>'}
+                </div>
               </div>`;
             }).join('')}
           </div>
+          <div class="callout info mt-3">${icon('info')} Generating replaces the current narration. The approved image groups stay attached to their scenes.</div>
         </div>`
-      : `<div class="callout warn">${icon('alert')} This property has no images yet. Add photos in the Property step so each clip can use the right room image.</div>`;
+      : '';
 
     return `
       <div class="between wrap" style="align-items:flex-start;gap:14px">
         <div>
           <h2 class="wizard-title">Script studio</h2>
-          <p class="wizard-desc" style="margin-bottom:0">Image analysis and the script are on one page. Label the photos on the left, then generate and edit each clip on the right — every clip shows all property images.</p>
+          <p class="wizard-desc" style="margin-bottom:0">Set the scene count and duration, review the auto-assigned image groups, then confirm the plan before generating the script.</p>
         </div>
-        <button class="btn btn-accent" data-gen-script ${state.analyzingImages ? 'disabled' : ''}>${icon('sparkles')} Generate script</button>
+        <div class="flex wrap" style="gap:8px">
+          ${state.scriptReview
+            ? ''
+            : `<button class="btn ${list.length ? '' : 'btn-accent'}" data-review-plan ${list.length ? '' : 'disabled'}>${icon(hasScript ? 'refresh' : 'check')} ${hasScript ? 'Review &amp; regenerate' : 'Review plan'}</button>`}
+        </div>
       </div>
 
       <div class="gen-toolbar mt-3">
         <label class="field" style="min-width:110px">
-          <span class="label">Scenes</span>
-          <input class="input" type="number" min="3" max="12" value="${esc(settings.sceneCount)}" data-setting="sceneCount" />
+          <span class="label">Number of scenes</span>
+          <input class="input" type="number" min="1" max="12" value="${esc(settings.sceneCount)}" data-setting="sceneCount" />
         </label>
         <label class="field" style="min-width:120px">
           <span class="label">Seconds / scene</span>
@@ -1071,28 +1383,43 @@ export default async function render(root, params) {
 
       ${mock ? `<div class="callout mock mt-2">${icon('info')} Script generation is running in mock mode. Add an OpenRouter API key in the admin console to write narration with a real model. You can still edit everything manually.</div>` : ''}
 
-      <div class="script-studio mt-3 ${photos.length ? '' : 'no-analysis'}">
-        <aside class="script-analysis" data-script-analysis>${photoPlan}</aside>
-        <section class="script-editor">
-          ${
-            list.length
-              ? `<div class="scene-list">
-                  ${list.map((scene, index) => sceneCard(scene, index)).join('')}
-                </div>
-                <div class="flex wrap mt-3">
-                  <button class="btn" data-add-scene>${icon('plus')} Add scene</button>
-                  <span class="hint">Tip: write like you speak. Around ${Math.round(Number(settings.duration) * 2.4)} words fits ${esc(settings.duration)} seconds.</span>
-                </div>`
-              : `<div class="empty">
-                  <div class="empty-icon">${icon('edit')}</div>
-                  <h3>No script yet</h3>
-                  <p>Label the property photos, then generate a script. Each scene becomes one clip and shows every photo so you can pick the right one.</p>
-                  <button class="btn btn-accent" data-gen-script>${icon('sparkles')} Generate script</button>
-                  <button class="btn mt-2" data-add-scene>${icon('plus')} Start from scratch</button>
-                </div>`
-          }
-        </section>
-      </div>
+      ${state.scriptReview
+        ? review
+        : `<div class="card card-pad mt-3">
+            <div class="between wrap" style="gap:10px;align-items:flex-start">
+              <div>
+                <h3 style="margin:0;font-size:15px">Scene image groups</h3>
+                <p class="small muted" style="margin:4px 0 0">Images were auto-assigned from the segmentation step. Drag thumbnails between scenes, or use the menus to add, move, or remove references.</p>
+              </div>
+              <div class="flex wrap" style="gap:8px">
+                <button class="btn btn-sm" data-add-scene>${icon('plus')} Add scene</button>
+                <button class="btn btn-sm" data-rebuild-plan>${icon('refresh')} Auto-assign again</button>
+              </div>
+            </div>
+            ${list.length ? matrix : `<div class="empty mt-3" style="padding:26px 16px">
+              <div class="empty-icon">${icon('edit')}</div>
+              <h3>No scenes yet</h3>
+              <p>Set the number of scenes above and VITOUR will create the scene groups for you.</p>
+              <button class="btn btn-accent" data-rebuild-plan>${icon('sparkles')} Create scene plan</button>
+            </div>`}
+          </div>`}
+
+      ${hasScript
+        ? `<div class="between wrap mt-4" style="align-items:flex-end;gap:10px">
+            <div>
+              <h3 style="margin:0;font-size:16px">Generated script</h3>
+              <p class="small muted" style="margin:4px 0 0">Narration and the approved reference images for each scene.</p>
+            </div>
+            <span class="tiny faint">Edits save automatically</span>
+          </div>
+          <div class="scene-list mt-2">
+            ${list.map((scene, index) => sceneCard(scene, index)).join('')}
+          </div>`
+        : `<div class="empty mt-3">
+            <div class="empty-icon">${icon('file')}</div>
+            <h3>Script output appears here</h3>
+            <p>Review the scene groups, then generate the script. Each scene will show its narration with the approved reference images in a row underneath.</p>
+          </div>`}
     `;
   }
 
@@ -1105,7 +1432,11 @@ export default async function render(root, params) {
     const property = currentProperty();
     const photos = property?.photos || [];
     const photoIndex = propertyPhotoIndex(scene, index);
-    const photo = photoIndex != null ? photos[photoIndex] : null;
+    const approved = (Array.isArray(scene.photoIndexes) && scene.photoIndexes.length
+      ? scene.photoIndexes
+      : scene.photoIndex != null
+        ? [scene.photoIndex]
+        : []).filter((i) => photos[i]);
     const modelOptions = [...new Set([scene.model || project.script.settings.scriptModel || config?.models?.script?.model || '', ...state.scriptModels.map((m) => m.id)])].filter(Boolean);
 
     return `<article class="scene-card" data-scene-card="${scene.id}">
@@ -1129,6 +1460,21 @@ export default async function render(root, params) {
           <span class="label">Narration <span class="words ${tooLong ? 'warn' : ''}" data-words="${scene.id}">${words} words · ~${seconds}s${tooLong ? ` — too long for ${target}s` : ''}</span></span>
           <textarea class="textarea" rows="3" data-scene-field="narration" data-scene-id="${scene.id}" placeholder="What the presenter says, in their own voice…">${esc(scene.narration)}</textarea>
         </label>
+        <div class="field full">
+          <span class="label">Approved reference images <span class="tiny faint">— tap a thumbnail to make it this clip’s primary image</span></span>
+          ${approved.length
+            ? `<div class="scene-gallery" role="group" aria-label="Approved reference images for this clip">
+                ${approved.map((i) => {
+                  const selected = i === photoIndex;
+                  return `<button type="button" class="scene-gallery-item approved ${selected ? 'selected' : ''}" data-scene-photo-pick="${scene.id}" data-photo-index="${i}" aria-pressed="${selected}" title="${esc(propertyPhotoLabel(i))}">
+                    <span class="scene-gallery-num">${selected ? '★' : approved.indexOf(i) + 1}</span>
+                    <img src="${esc(photos[i])}" alt="${esc(propertyPhotoLabel(i))}" loading="lazy" />
+                    <span class="scene-gallery-label">${esc(propertyPhotoLabel(i))}</span>
+                  </button>`;
+                }).join('')}
+              </div>`
+            : `<div class="callout warn" style="font-size:11.5px">${icon('image')} No approved images for this scene yet. Assign images in the scene plan above.</div>`}
+        </div>
         <div class="scene-tools">
           <label class="field">
             <span class="label">Script AI for this clip</span>
@@ -1155,32 +1501,6 @@ export default async function render(root, params) {
             <span class="label">Shot length (4–30s)</span>
             <input class="input" type="number" min="4" max="30" value="${esc(scene.duration || 8)}" data-scene-field="duration" data-scene-id="${scene.id}" />
           </label>
-        </div>
-        <div class="field full">
-          <span class="label">All property images <span class="tiny faint">— tap one to use it for this clip</span></span>
-          <div class="scene-image-picker">
-            <div class="scene-image-preview">${photo ? `<img src="${esc(photo)}" alt="Selected property image" />` : `<div class="thumb placeholder">${icon('image')}</div>`}</div>
-            <div class="grow">
-              <select class="select" data-scene-photo="${scene.id}" ${photos.length ? '' : 'disabled'}>
-                ${photos.length
-                  ? photos.map((_, i) => `<option value="${i}" ${i === photoIndex ? 'selected' : ''}>${esc(propertyPhotoLabel(i))} (image ${i + 1})</option>`).join('')
-                  : '<option>No property images</option>'}
-              </select>
-              <div class="hint" style="margin-top:6px">The highlighted image is used when this clip is generated. Click any thumbnail below to reassign it.</div>
-            </div>
-          </div>
-          ${photos.length
-            ? `<div class="scene-gallery" role="group" aria-label="All property images for this clip">
-                ${photos.map((src, i) => {
-                  const selected = i === photoIndex;
-                  return `<button type="button" class="scene-gallery-item ${selected ? 'selected' : ''}" data-scene-photo-pick="${scene.id}" data-photo-index="${i}" aria-pressed="${selected}" title="${esc(propertyPhotoLabel(i))}">
-                    <span class="scene-gallery-num">${i + 1}</span>
-                    <img src="${esc(src)}" alt="${esc(propertyPhotoLabel(i))}" loading="lazy" />
-                    <span class="scene-gallery-label">${esc(propertyPhotoLabel(i))}</span>
-                  </button>`;
-                }).join('')}
-              </div>`
-            : ''}
         </div>
       </div>
     </article>`;
@@ -1240,7 +1560,7 @@ export default async function render(root, params) {
               <div class="empty-icon">${icon('mic')}</div>
               <h3>No scenes to narrate</h3>
               <p>Generate or add scenes in the Script step first.</p>
-              <button class="btn" data-step="3">Go to script ${icon('right')}</button>
+              <button class="btn" data-step="4">Go to script ${icon('right')}</button>
             </div>`
       }
     `;
@@ -1352,7 +1672,7 @@ export default async function render(root, params) {
               <div class="empty-icon">${icon('film')}</div>
               <h3>No scenes yet</h3>
               <p>Add scenes and narration before generating clips.</p>
-              <button class="btn" data-step="3">Go to script ${icon('right')}</button>
+              <button class="btn" data-step="4">Go to script ${icon('right')}</button>
             </div>`
       }
     `;
@@ -1538,10 +1858,14 @@ export default async function render(root, params) {
 
   // ── Wizard actions ───────────────────────────────────────────────────
   async function setStep(next) {
-    state.step = clamp(next, 1, 6);
+    state.step = clamp(next, 1, 7);
     project.step = state.step;
+    project.uiVersion = 2;
+    if (state.step === 4) ensureScenePlan();
     await save();
     paint();
+    if (state.step === 3) maybeAutoAnalyzeImages();
+    if (state.step === 4 && !state.scriptReview) toast('Scene groups were pre-assigned from your image categories.', 'info', 4000);
   }
 
   async function selectProperty(id) {
@@ -1573,23 +1897,84 @@ export default async function render(root, params) {
     if (next) el.replaceWith(next);
   }
 
-  // Every clip gallery shows every photo, so a label change refreshes all cards.
-  function refreshSceneCards() {
-    scenes().forEach((scene) => refreshSceneCard(scene));
-  }
-
   async function assignScenePhoto(sceneId, next) {
     const scene = findScene(sceneId);
     const photos = currentProperty()?.photos || [];
     if (!scene || !Number.isInteger(next) || next < 0 || !photos[next]) return;
+    const approved = scenePhotoList(scene).filter((i) => i !== next);
+    approved.unshift(next);
+    scene.photoIndexes = approved;
     scene.photoIndex = next;
-    scene.photoIndexes = [next];
     scene.photoLabel = propertyPhotoLabel(next);
     const hadClip = Boolean(project.clips[scene.id]);
     if (hadClip) delete project.clips[scene.id];
     refreshSceneCard(scene);
     await save();
     if (hadClip) toast('Image changed. This clip will be regenerated when you start generation again.', 'info', 6000);
+  }
+
+  function scenePhotoList(scene) {
+    if (!scene) return [];
+    return (Array.isArray(scene.photoIndexes) && scene.photoIndexes.length
+      ? scene.photoIndexes
+      : scene.photoIndex != null
+        ? [scene.photoIndex]
+        : []).map(Number).filter((n) => Number.isInteger(n) && n >= 0);
+  }
+
+  function syncScenePrimary(scene) {
+    const list = [...new Set(scenePhotoList(scene))];
+    scene.photoIndexes = list;
+    scene.photoIndex = list.length ? list[0] : null;
+    scene.photoLabel = scene.photoIndex != null ? propertyPhotoLabel(scene.photoIndex) : '';
+    if (project.clips[scene.id]) delete project.clips[scene.id];
+  }
+
+  async function addScenePhoto(sceneId, index) {
+    const scene = findScene(sceneId);
+    const i = Number(index);
+    if (!scene || !Number.isInteger(i) || !(currentProperty()?.photos || [])[i]) return;
+    const list = scenePhotoList(scene);
+    if (!list.includes(i)) list.push(i);
+    scene.photoIndexes = list;
+    if (scene.photoIndex == null) scene.photoIndex = i;
+    scene.photoLabel = propertyPhotoLabel(scene.photoIndex);
+    await save();
+    paintStepBodyOnly();
+  }
+
+  async function removeScenePhoto(sceneId, index) {
+    const scene = findScene(sceneId);
+    const i = Number(index);
+    if (!scene || !Number.isInteger(i)) return;
+    scene.photoIndexes = scenePhotoList(scene).filter((n) => n !== i);
+    syncScenePrimary(scene);
+    await save();
+    paintStepBodyOnly();
+  }
+
+  async function moveScenePhoto(fromId, index, toId) {
+    if (!fromId || !toId || fromId === toId) return;
+    const from = findScene(fromId);
+    const to = findScene(toId);
+    const i = Number(index);
+    if (!from || !to || !Number.isInteger(i)) return;
+    const target = scenePhotoList(to);
+    if (!target.includes(i)) target.push(i);
+    from.photoIndexes = scenePhotoList(from).filter((n) => n !== i);
+    to.photoIndexes = target;
+    syncScenePrimary(from);
+    syncScenePrimary(to);
+    await save();
+    paintStepBodyOnly();
+  }
+
+  async function rebuildScenePlan() {
+    buildScenePlan({ count: project.script.settings.sceneCount, duration: project.script.settings.duration, preserveText: true });
+    state.scriptReview = false;
+    await save();
+    paint();
+    toast('Scene groups re-assigned from the approved image categories.', 'ok');
   }
 
   async function moveScene(id, direction) {
@@ -1668,6 +2053,7 @@ export default async function render(root, params) {
     if (e.target.closest('[data-back]')) return go('/');
     if (e.target.closest('[data-next]')) return setStep(state.step + 1);
     if (e.target.closest('[data-prev]')) return setStep(state.step - 1);
+    if (e.target.closest('[data-save-continue]')) return saveAndContinueFromImages();
 
     const propBtn = e.target.closest('[data-select-property]');
     if (propBtn) return selectProperty(propBtn.dataset.selectProperty);
@@ -1717,12 +2103,30 @@ export default async function render(root, params) {
       return;
     }
 
+    if (e.target.closest('[data-review-plan]')) {
+      ensureScenePlan();
+      state.scriptReview = true;
+      await save();
+      paint();
+      return;
+    }
+    if (e.target.closest('[data-cancel-review]')) {
+      state.scriptReview = false;
+      paint();
+      return;
+    }
+    if (e.target.closest('[data-rebuild-plan]')) return rebuildScenePlan();
     if (e.target.closest('[data-gen-script]')) return generateScript();
     if (e.target.closest('[data-analyze-images]')) return analyzePropertyImages({ force: true });
 
     const photoPick = e.target.closest('[data-scene-photo-pick]');
     if (photoPick) {
       return assignScenePhoto(photoPick.dataset.scenePhotoPick, Number(photoPick.dataset.photoIndex));
+    }
+    const removePhotoBtn = e.target.closest('[data-scene-photo-remove]');
+    if (removePhotoBtn) {
+      const [sceneId, index] = removePhotoBtn.dataset.scenePhotoRemove.split(':');
+      return removeScenePhoto(sceneId, Number(index));
     }
 
     const copyBtn = e.target.closest('[data-copy-scene]');
@@ -1744,14 +2148,20 @@ export default async function render(root, params) {
     if (regenBtn) return regenerateScene(regenBtn.dataset.regenerateScene);
 
     if (e.target.closest('[data-add-scene]')) {
+      const photos = currentProperty()?.photos || [];
+      const used = new Set(scenes().flatMap((scene) => scenePhotoList(scene)));
+      const nextPhoto = photos.findIndex((_, i) => !used.has(i));
       scenes().push({
         id: uid(),
-        room: 'New room',
+        room: nextPhoto >= 0 ? propertyPhotoLabel(nextPhoto) : 'New room',
         narration: '',
         visualPrompt: '',
         camera: 'slow push-in',
         duration: Number(project.script.settings.duration) || 8,
         presenter: undefined,
+        photoIndex: nextPhoto >= 0 ? nextPhoto : null,
+        photoIndexes: nextPhoto >= 0 ? [nextPhoto] : [],
+        photoLabel: nextPhoto >= 0 ? propertyPhotoLabel(nextPhoto) : '',
       });
       await save();
       paint();
@@ -1864,7 +2274,7 @@ export default async function render(root, params) {
       const key = setting.dataset.setting;
       let value = setting.value;
       if (['sceneCount', 'duration'].includes(key)) value = Number(value);
-      if (key === 'sceneCount') value = clamp(value, 3, 12);
+      if (key === 'sceneCount') value = clamp(value, 1, 12);
       if (key === 'duration') value = clamp(value, 4, 30);
       project.script.settings[key] = value;
       saveSoon();
@@ -1915,6 +2325,46 @@ export default async function render(root, params) {
   });
 
   root.addEventListener('change', async (e) => {
+    const sceneCountChange = e.target.closest('[data-setting="sceneCount"]');
+    if (sceneCountChange) {
+      const value = clamp(Number(sceneCountChange.value) || 6, 1, 12);
+      project.script.settings.sceneCount = value;
+      buildScenePlan({ count: value, duration: project.script.settings.duration, preserveText: true });
+      state.scriptReview = false;
+      await save();
+      paint();
+      return;
+    }
+
+    const durationChange = e.target.closest('[data-setting="duration"]');
+    if (durationChange) {
+      const value = clamp(Number(durationChange.value) || 8, 4, 30);
+      project.script.settings.duration = value;
+      scenes().forEach((scene) => { scene.duration = value; });
+      state.scriptReview = false;
+      await save();
+      paint();
+      return;
+    }
+
+    const addPhotoSelect = e.target.closest('[data-scene-photo-add]');
+    if (addPhotoSelect) {
+      const value = addPhotoSelect.value;
+      if (value === '') return;
+      addPhotoSelect.value = '';
+      return addScenePhoto(addPhotoSelect.dataset.scenePhotoAdd, Number(value));
+    }
+
+    const movePhotoSelect = e.target.closest('[data-scene-photo-move]');
+    if (movePhotoSelect) {
+      const [sceneId, index] = movePhotoSelect.dataset.scenePhotoMove.split(':');
+      const target = movePhotoSelect.value;
+      movePhotoSelect.value = '';
+      if (target === '__remove__') return removeScenePhoto(sceneId, Number(index));
+      if (target) return moveScenePhoto(sceneId, Number(index), target);
+      return;
+    }
+
     const imageSelect = e.target.closest('[data-image-label-select]');
     if (imageSelect) {
       const index = Number(imageSelect.dataset.imageLabelSelect);
@@ -1933,11 +2383,11 @@ export default async function render(root, params) {
         setImageLabel(index, imageSelect.value, 'manual');
         const meta = root.querySelector(`[data-image-label-meta="${index}"]`);
         if (meta) meta.textContent = `${imageSelect.value} · manual`;
-        refreshSceneCards();
+        paintStepBodyOnly();
         saveSoon();
       } else if (custom?.value.trim()) {
         setImageLabel(index, custom.value, 'manual');
-        refreshSceneCards();
+        paintStepBodyOnly();
       }
       return;
     }
@@ -1947,7 +2397,7 @@ export default async function render(root, params) {
       const index = Number(customLabel.dataset.imageLabelCustom);
       if (!Number.isInteger(index) || index < 0) return;
       setImageLabel(index, customLabel.value.trim() || 'Interior', 'manual');
-      refreshSceneCards();
+      paintStepBodyOnly();
       saveSoon();
       return;
     }
@@ -1982,9 +2432,58 @@ export default async function render(root, params) {
     }
   });
 
+  // ── Drag & drop for the scene image matrix ──────────────────────────
+  root.addEventListener('dragstart', (e) => {
+    const item = e.target.closest('[data-plan-drag]');
+    if (!item) return;
+    const [sceneId, photoIndex] = item.dataset.planDrag.split(':');
+    state.dragPhoto = { sceneId, photoIndex: Number(photoIndex) };
+    item.classList.add('dragging');
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      try { e.dataTransfer.setData('text/plain', item.dataset.planDrag); } catch { /* noop */ }
+    }
+  });
+
+  root.addEventListener('dragend', (e) => {
+    const item = e.target.closest('[data-plan-drag]');
+    if (item) item.classList.remove('dragging');
+    root.querySelectorAll('.plan-scene-strip.drop-target').forEach((el) => el.classList.remove('drop-target'));
+    state.dragPhoto = null;
+  });
+
+  root.addEventListener('dragover', (e) => {
+    const drop = e.target.closest('[data-plan-drop]');
+    if (!drop || !state.dragPhoto) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    root.querySelectorAll('.plan-scene-strip.drop-target').forEach((el) => { if (el !== drop) el.classList.remove('drop-target'); });
+    drop.classList.add('drop-target');
+  });
+
+  root.addEventListener('dragleave', (e) => {
+    const drop = e.target.closest('[data-plan-drop]');
+    if (drop && !drop.contains(e.relatedTarget)) drop.classList.remove('drop-target');
+  });
+
+  root.addEventListener('drop', async (e) => {
+    const drop = e.target.closest('[data-plan-drop]');
+    if (!drop || !state.dragPhoto) return;
+    e.preventDefault();
+    drop.classList.remove('drop-target');
+    const { sceneId, photoIndex } = state.dragPhoto;
+    state.dragPhoto = null;
+    await moveScenePhoto(sceneId, photoIndex, drop.dataset.planDrop);
+  });
+
   // ── Mount ────────────────────────────────────────────────────────────
+  if (state.step === 4) {
+    ensureScenePlan();
+    await save();
+  }
   paint();
   controller.attachIfActive();
+  if (state.step === 3) maybeAutoAnalyzeImages();
 
   return () => {
     state.stopped = true;

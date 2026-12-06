@@ -201,7 +201,10 @@ function projectCard(project, propertyMap) {
         <span>${esc(fmtRelative(project.updatedAt))}</span>
       </div>
       <div class="project-foot">
-        <span class="date">Step ${Math.min(6, project.step || 1)} of 6</span>
+        <span class="date">Step ${(() => {
+          const raw = Math.min(7, Math.max(1, Number(project.step) || 1));
+          return project.uiVersion >= 2 ? raw : (raw >= 3 ? Math.min(7, raw + 1) : raw);
+        })()} of 7</span>
         <div class="flex" style="gap:6px">
           <button class="btn btn-sm btn-danger btn-icon" data-delete-project="${project.id}" title="Delete tour">${icon('trash')}</button>
           <button class="btn btn-sm btn-primary" data-open-project="${project.id}">Open ${icon('right')}</button>
