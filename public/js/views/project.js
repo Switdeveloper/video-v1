@@ -42,6 +42,13 @@ const ROOM_LABELS = [
   'Exterior', 'Front', 'Backyard', 'Interior', 'Living room', 'Dining room', 'Kitchen',
   'Bedroom', 'Bathroom', 'Toilet', 'Staircase', 'Hallway', 'Balcony', 'Garage', 'Pool', 'Office',
 ];
+const ANALYSIS_BATCH_SIZE = 8;
+const ANALYSIS_MAX_DIMENSION = 900;
+const ANALYSIS_JPEG_QUALITY = 0.78;
+const ANALYSIS_FALLBACK_LABELS = [
+  'Front', 'Exterior', 'Living room', 'Kitchen', 'Dining room', 'Bedroom',
+  'Bathroom', 'Backyard', 'Hallway', 'Office', 'Balcony', 'Garage', 'Pool', 'Staircase', 'Toilet', 'Interior',
+];
 
 function isDefaultTitle(title) {
   const value = String(title || '').trim();
@@ -99,6 +106,7 @@ export default async function render(root, params) {
     stopped: false,
     startedToast: false,
     analyzingImages: false,
+    analysisProgress: null,
     scriptReview: false,
     dragPhoto: null,
     scriptModels: [],
@@ -132,6 +140,73 @@ export default async function render(root, params) {
     const el = root.querySelector('[data-save-state]');
     if (el) el.textContent = 'Saving…';
   };
+
+  // ── Image analysis helpers ───────────────────────────────────────────
+  // The property record embeds every photo as a data URL. Strip them from
+  // JSON requests so the same megabytes are not uploaded twice.
+  function propertyForApi(property) {
+    if (!property || typeof property !== 'object') return property;
+    const { photos, ...rest } = property;
+    return rest;
+  }
+
+  let canvasSupported;
+  function canShrinkImages() {
+    if (canvasSupported != null) return canvasSupported;
+    try {
+      const canvas = document.createElement('canvas');
+      canvasSupported = Boolean(canvas.getContext && canvas.getContext('2d'));
+    } catch {
+      canvasSupported = false;
+    }
+    return canvasSupported;
+  }
+
+  function loadImageElement(src) {
+    return new Promise((resolve, reject) => {
+      const img = new window.Image();
+      const timer = setTimeout(() => reject(new Error('Image decode timed out')), 5000);
+      img.onload = () => { clearTimeout(timer); resolve(img); };
+      img.onerror = () => { clearTimeout(timer); reject(new Error('Image could not be decoded')); };
+      img.src = src;
+    });
+  }
+
+  // Downscale large photos before analysis so each request stays small and
+  // vision models respond faster. Falls back to the original if anything fails.
+  async function shrinkPhoto(src) {
+    if (typeof src !== 'string' || !/^data:image\//i.test(src) || src.length < 90000 || !canShrinkImages()) return src;
+    try {
+      const img = await loadImageElement(src);
+      const width = img.naturalWidth || img.width;
+      const height = img.naturalHeight || img.height;
+      if (!width || !height) return src;
+      const scale = Math.min(1, ANALYSIS_MAX_DIMENSION / Math.max(width, height));
+      if (scale >= 1 && src.length < 400000) return src;
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(width * scale));
+      canvas.height = Math.max(1, Math.round(height * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return src;
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const out = canvas.toDataURL('image/jpeg', ANALYSIS_JPEG_QUALITY);
+      return out && out.length < src.length ? out : src;
+    } catch {
+      return src;
+    }
+  }
+
+  function clientFallbackAnalysisRow(index) {
+    const label = ANALYSIS_FALLBACK_LABELS[index % ANALYSIS_FALLBACK_LABELS.length];
+    return {
+      index,
+      category: label,
+      label,
+      confidence: 'low',
+      reason: 'Suggested locally because the server could not be reached.',
+      source: 'client-fallback',
+    };
+  }
 
   // ── Media helpers ────────────────────────────────────────────────────
   async function ensureUpload(key, dataUrl, name) {
@@ -646,34 +721,90 @@ export default async function render(root, params) {
     if (!force && project.imageAnalysis?.analyzedAt && Array.isArray(project.imageAnalysis?.images) && project.imageAnalysis.images.length === Math.min(photos.length, IMAGE_ANALYSIS_LIMIT) && project.imageAnalysis.propertyId === property.id) {
       return project.imageAnalysis;
     }
+
+    const items = photos.slice(0, IMAGE_ANALYSIS_LIMIT).map((image, index) => ({
+      index,
+      image,
+      name: `Photo ${index + 1}`,
+    }));
+    const collected = new Array(items.length).fill(null);
+    const warnings = [];
+    let usedModel = '';
+    let mocked = false;
+
     state.analyzingImages = true;
+    state.analysisProgress = { done: 0, total: items.length, stage: 'preparing' };
     paint();
+
     try {
-      const result = await api.analyzeImages({
-        property,
-        images: photos.map((image, index) => ({ index, image, name: `Photo ${index + 1}` })),
-        model: config?.models?.imageAnalysis?.model || undefined,
-      });
+      for (let start = 0; start < items.length; start += ANALYSIS_BATCH_SIZE) {
+        const batch = items.slice(start, start + ANALYSIS_BATCH_SIZE);
+        const prepared = [];
+        // Decode a few images at a time to keep memory reasonable.
+        for (let offset = 0; offset < batch.length; offset += 4) {
+          const chunk = await Promise.all(
+            batch.slice(offset, offset + 4).map(async (item) => ({ ...item, image: await shrinkPhoto(item.image) }))
+          );
+          prepared.push(...chunk);
+        }
+
+        try {
+          const result = await api.analyzeImages({
+            property: propertyForApi(property),
+            images: prepared.map(({ index, image, name }) => ({ index, image, name })),
+            model: config?.models?.imageAnalysis?.model || undefined,
+          });
+          if (result?.model) usedModel = usedModel ? `${usedModel}, ${result.model}` : result.model;
+          if (result?.mock) mocked = true;
+          if (result?.warning) warnings.push(result.warning);
+          const rows = Array.isArray(result?.images) ? result.images : [];
+          batch.forEach((item, localIndex) => {
+            const row = rows.find((entry) => Number(entry?.index) === localIndex) || rows[localIndex] || {};
+            const label = row.room || row.label || row.category || clientFallbackAnalysisRow(item.index).label;
+            collected[item.index] = {
+              index: item.index,
+              category: row.category || label,
+              label,
+              confidence: row.confidence || 'low',
+              reason: row.reason || '',
+              source: row.source || 'ai',
+            };
+          });
+        } catch (err) {
+          warnings.push(`Photos ${start + 1}–${start + batch.length} could not be analysed (${err.message}). Suggested labels were filled in.`);
+          batch.forEach((item) => {
+            collected[item.index] = clientFallbackAnalysisRow(item.index);
+          });
+        }
+
+        state.analysisProgress = { done: Math.min(items.length, start + batch.length), total: items.length, stage: 'analyzing' };
+        paint();
+      }
+
+      if (currentProperty()?.id !== property.id) {
+        if (!quiet) toast('The property changed, so the image analysis was discarded. Analyze the new property when you are ready.', 'info', 6000);
+        return null;
+      }
+
       project.imageAnalysis = {
         propertyId: property.id,
         analyzedAt: new Date().toISOString(),
-        model: result.model || null,
-        mock: Boolean(result.mock),
-        warning: result.warning || '',
-        images: (result.images || []).map((item, index) => {
-          const label = item.room || item.label || item.category || 'Interior';
-          return {
-            index,
-            category: item.category || label,
-            label,
-            confidence: item.confidence || 'low',
-            reason: item.reason || '',
-          };
-        }),
+        model: usedModel || 'fallback',
+        mock: mocked,
+        warning: warnings.join(' '),
+        images: collected.filter(Boolean),
       };
       await save();
+
       if (!quiet) {
-        toast(result.mock ? 'Image labels suggested. Review them before generating the script.' : 'Images analysed. Review the room labels before generating the script.', result.mock ? 'info' : 'ok', 5000);
+        const unreachable = warnings.some((message) => /reach|network|load failed|failed to fetch/i.test(message));
+        if (unreachable) {
+          toast('Could not reach the VITOUR server for some photos. Suggested labels were filled in — check the connection and re-analyze.', 'err', 9000);
+        } else if (warnings.length) {
+          toast(mocked ? 'Image labels suggested. Review them before generating the script.' : warnings[0], mocked ? 'info' : 'warn', 8000);
+        } else {
+          toast('Images analysed. Review the room labels before generating the script.', 'ok', 5000);
+        }
       }
       return project.imageAnalysis;
     } catch (err) {
@@ -681,10 +812,10 @@ export default async function render(root, params) {
       return null;
     } finally {
       state.analyzingImages = false;
+      state.analysisProgress = null;
       paint();
     }
   }
-
 
   async function regenerateScene(sceneId) {
     const scene = findScene(sceneId);
@@ -702,7 +833,7 @@ export default async function render(root, params) {
         label: project.imageAnalysis?.images?.[index]?.label || propertyPhotoLabel(index),
       }));
       const result = await api.script({
-        property,
+        property: propertyForApi(property),
         agent: agent || undefined,
         options: {
           sceneCount: 1,
@@ -775,7 +906,7 @@ export default async function render(root, params) {
       });
 
       const result = await api.script({
-        property,
+        property: propertyForApi(property),
         agent: agent || undefined,
         options: {
           sceneCount: settings.sceneCount,
@@ -1172,6 +1303,12 @@ export default async function render(root, params) {
     const photos = property?.photos || [];
     const labels = Array.isArray(project.imageAnalysis?.images) ? project.imageAnalysis.images : [];
     const analyzed = Boolean(project.imageAnalysis?.analyzedAt);
+    const progress = state.analysisProgress;
+    const analysisLabel = progress?.stage === 'preparing'
+      ? 'Preparing photos…'
+      : progress
+        ? `Analysing ${progress.done}/${progress.total}…`
+        : 'Analysing…';
     const groups = photos.length ? categorizedImages() : [];
 
     return `
@@ -1181,7 +1318,7 @@ export default async function render(root, params) {
           <p class="wizard-desc" style="margin-bottom:0">Automatically categorize every property photo, review the labels, then save and continue to scriptwriting.</p>
         </div>
         <div class="flex wrap" style="gap:8px">
-          <button class="btn" data-analyze-images ${state.analyzingImages ? 'disabled' : ''}>${state.analyzingImages ? '<span class="spinner"></span> Analysing…' : icon('sparkles') + (analyzed ? ' Re-analyze images' : ' Analyze images')}</button>
+          <button class="btn" data-analyze-images ${state.analyzingImages ? 'disabled' : ''}>${state.analyzingImages ? `<span class="spinner"></span> ${analysisLabel}` : icon('sparkles') + (analyzed ? ' Re-analyze images' : ' Analyze images')}</button>
         </div>
       </div>
 
@@ -1197,7 +1334,7 @@ export default async function render(root, params) {
           <span class="badge ${analyzed ? 'completed' : 'draft'}">${analyzed ? `${labels.length} categorized` : 'Not analyzed yet'}</span>
         </div>
         ${project.imageAnalysis?.warning ? `<div class="callout warn mt-2">${icon('alert')} ${esc(project.imageAnalysis.warning)}</div>` : ''}
-        ${state.analyzingImages ? `<div class="callout info mt-2"><span class="spinner"></span> Analyzing property photos and assigning categories…</div>` : ''}
+        ${state.analyzingImages ? `<div class="callout info mt-2"><span class="spinner"></span> ${analysisLabel} Large photo sets are processed in small batches; keep this tab open until it finishes.</div>` : ''}
         <div class="stats mt-3" style="grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:0">
           <div class="stat"><div class="stat-label">Photos</div><div class="stat-value">${photos.length}</div></div>
           <div class="stat"><div class="stat-label">Categories</div><div class="stat-value">${groups.length}</div></div>
