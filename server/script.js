@@ -5,6 +5,13 @@ const openrouter = require('./openrouter');
 
 const DEFAULT_ROOMS = ['Front Exterior', 'Living Room', 'Kitchen', 'Primary Bedroom', 'Bathroom', 'Backyard'];
 
+// Governing narrative brief for every generated tour. Keep this wording stable:
+// it is the contract that makes separate scenes read as one continuous walkthrough.
+const NARRATIVE_DIRECTIVE =
+  'Analyze the provided property images and divide them into the specified number of sequential scenes. ' +
+  'Structure the script as a continuous, progressive walkthrough starting from the exterior, moving logically through interior spaces, and concluding with a strong summary and call to action. ' +
+  'Ensure each scene naturally transitions into the next, maintaining a consistent tone and avoiding fragmented or repetitive descriptions.';
+
 function clean(value, max = 4000) {
   return String(value == null ? '' : value)
     .replace(/\s+/g, ' ')
@@ -54,6 +61,8 @@ function buildMessages({ property, agent, options = {} }) {
   const system = [
     'You are a senior real-estate video director and scriptwriter.',
     'You write spoken walkthrough narration for a presenter who is physically touring the property.',
+    'Every script is one continuous, progressive walkthrough — exterior first, then logically through the interior, ending with a strong summary and call to action.',
+    'Scenes must flow into one another with natural transitions, one consistent tone, and no fragmented or repetitive descriptions.',
     'Return ONLY valid JSON. No markdown fences, no commentary.',
   ].join(' ');
 
@@ -66,12 +75,16 @@ function buildMessages({ property, agent, options = {} }) {
   const sceneBrief = scenePlan.length
     ? `APPROVED SCENE PLAN (follow this exactly — one output scene per row):\n${scenePlan
         .map((scene, index) => `${index + 1}. ${clean(scene.room, 80) || `Scene ${index + 1}`} — approved images: ${(Array.isArray(scene.labels) ? scene.labels : []).map((label) => clean(label, 60)).filter(Boolean).join(', ') || 'none'} (photo indexes: ${(Array.isArray(scene.photoIndexes) ? scene.photoIndexes : [scene.photoIndex]).filter((n) => Number.isInteger(Number(n))).join(', ') || 'none'})`)
-        .join('\n')}\nWrite each scene for the room shown and set photoIndex to that scene's first approved photo index. Do not reorder or rename the approved scenes.`
+        .join('\n')}\nWrite each scene for the room shown and set photoIndex to that scene's first approved photo index. Keep the approved scenes, rooms and photo groups exactly as given. If the approved order differs from a perfect exterior-to-interior flow, use the narration to bridge the spaces so the tour still feels continuous and progressive. The final scene must land the summary and call to action.`
     : '';
 
   const singleScene = focus ? ' — regenerate exactly one scene' : '';
 
   const user = `Create a ${sceneCount}-scene video tour script${singleScene}.
+
+NARRATIVE DIRECTIVE — this governs the entire script
+${NARRATIVE_DIRECTIVE}
+The property images have already been analysed; their labels are listed under AVAILABLE PROPERTY PHOTOS. Use the approved scene plan as the canonical scene order and divide the narration across exactly ${sceneCount} sequential scenes.
 
 PRESENTER
 ${agentBrief(agent)}
@@ -84,8 +97,10 @@ REQUIREMENTS
 - The presenter speaks in first person, directly to the viewer, like a live walkthrough — not a corporate ad read.
 - Make it interactive and conversational: ask the viewer a question, point things out, use natural transitions ("Now, come with me…", "Notice how…", "Picture yourself…").
 - Every scene must highlight at least one concrete selling point taken from the property description/specs. Never invent facts, prices, dimensions or amenities that are not provided.
-- Walk through the home in a logical order: exterior → main living spaces → kitchen → bedrooms → bathrooms → outdoor space, adapting to the property.
+- Follow the narrative directive for the walkthrough order: exterior first, then immersive interior spaces, then a closing summary with a clear call to action. Adapt to the rooms that actually exist in the photos and property description.
+- Open with a welcoming exterior establishing shot and close on the strongest final impression — do not end on a random room.
 - Use the analysed photo list below to choose each scene's room. Do not invent rooms that are not present in the photos or property description.
+- Each scene must hand off naturally to the next (a doorway, a sightline, a shared material or a change in mood). Avoid repeating the same adjectives, phrases or selling points across scenes.
 ${imageBrief}
 ${sceneBrief}
 - Narration must be speakable in about ${duration} seconds at ~2.4 words per second (roughly ${Math.round(duration * 2.4)} words). Do not include stage directions, emojis, scene labels or markdown inside narration.
@@ -173,25 +188,34 @@ function mockScenes(property = {}, { sceneCount = 6, duration = 8, imagePlan = [
   const feature = features[0] || 'the thoughtful layout';
 
   const lines = [
-    `Welcome — I'm excited to show you ${title}. Come inside and see what makes this home different.`,
     `This is the heart of the home. Notice how the light moves through the space — can you picture yourself here?`,
     `Now, take a closer look at ${feature}. This is the kind of detail that changes how a home feels day to day.`,
     `Follow me — the private spaces are just as considered. Every room has been styled to feel calm and open.`,
     `Here's the part buyers always ask about: space, storage and a layout that actually works for real life.`,
-    `And finally, step outside. This is where the property really opens up and the lifestyle comes together.`,
-    `That's the tour — imagine arriving here every day. Reach out and I'll show you the rest in person.`,
+    `Step this way — even the smaller details have been thought through, from the finishes to the flow.`,
+    `And out here, the property really opens up and the lifestyle comes together.`,
   ];
 
   return Array.from({ length: count }, (_, index) => {
     const room = clean(labels[index % Math.max(1, labels.length)], 120) || DEFAULT_ROOMS[index % DEFAULT_ROOMS.length];
+    let narration;
+    if (count === 1) {
+      narration = `Welcome to ${title}. ${lines[0]} That's the tour — picture yourself arriving here every day; reach out today and I'll arrange your private viewing.`;
+    } else if (index === 0) {
+      narration = `Welcome — I'm excited to show you ${title}. Come inside and see what makes this home different.`;
+    } else if (index === count - 1) {
+      narration = `That's the tour of ${title}. Picture yourself arriving here every day — reach out today and I'll arrange your private viewing.`;
+    } else {
+      narration = lines[(index - 1) % lines.length];
+    }
     return {
       id: store.id(),
       room,
       photoIndex: imagePlan.length ? index % imagePlan.length : null,
       photoLabel: room,
-      narration: lines[index % lines.length],
+      narration,
       visualPrompt: `Cinematic real-estate shot of the ${room.toLowerCase()}, slow push-in with gentle parallax, soft natural light, elegant high-end listing photography, no people, no text overlays.`,
-      camera: index % 2 ? 'gentle pan' : 'slow push-in',
+      camera: index === 0 ? 'slow establishing push-in' : index % 2 ? 'gentle pan' : 'slow push-in',
       duration: Math.min(30, Math.max(4, Number(duration) || 8)),
     };
   });
@@ -219,12 +243,14 @@ async function generateScript({ property, agent, options = {} }) {
   const sceneCount = scenePlan.length || Math.min(12, Math.max(1, Number(options.sceneCount) || 6));
   const duration = Math.min(30, Math.max(4, Number(options.duration) || 8));
 
-  const localScenes = () =>
-    applyFocus(
-      mockScenes(property, { sceneCount, duration, imagePlan }).slice(0, focus ? 1 : undefined),
-      focus,
-      imagePlan
-    );
+  const localScenes = () => {
+    const scenes = mockScenes(property, { sceneCount, duration, imagePlan }).slice(0, focus ? 1 : undefined);
+    if (focus && scenes[0]) {
+      const room = clean(focus.room, 80) || 'this space';
+      scenes[0].narration = `Now, take another look at the ${room.toLowerCase()}. Notice how the light and finishes come together here — picture how this space would feel every day.`;
+    }
+    return applyFocus(scenes, focus, imagePlan);
+  };
 
   if (process.env.MOCK_MODE === 'true' || !openrouter.isConfigured()) {
     return {

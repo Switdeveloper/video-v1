@@ -42,6 +42,13 @@ const ROOM_LABELS = [
   'Exterior', 'Front', 'Backyard', 'Interior', 'Living room', 'Dining room', 'Kitchen',
   'Bedroom', 'Bathroom', 'Toilet', 'Staircase', 'Hallway', 'Balcony', 'Garage', 'Pool', 'Office',
 ];
+// Canonical walkthrough order for fresh scene plans: establish outside, move
+// through the shared living spaces, then private rooms and finally outdoor living.
+const WALKTHROUGH_ORDER = [
+  'front', 'exterior', 'hallway', 'staircase', 'living room', 'dining room', 'kitchen',
+  'office', 'bedroom', 'bathroom', 'toilet', 'balcony', 'garage', 'pool', 'backyard', 'interior',
+];
+const WALKTHROUGH_RANK = new Map(WALKTHROUGH_ORDER.map((label, index) => [label, index]));
 const ANALYSIS_BATCH_SIZE = 8;
 const ANALYSIS_MAX_DIMENSION = 900;
 const ANALYSIS_JPEG_QUALITY = 0.78;
@@ -1216,13 +1223,16 @@ export default async function render(root, params) {
     const existing = scenes();
     const labelsFor = photos.map((_, index) => propertyPhotoLabel(index));
 
-    // Prefer one distinct category per scene, in the order categories first appear.
+    // Prefer one distinct category per scene, ordered as a logical walkthrough
+    // (exterior → living spaces → private rooms → outdoor living).
     const firstOfLabel = [];
     const seenLabels = new Set();
     labelsFor.forEach((label, index) => {
       if (!seenLabels.has(label)) { seenLabels.add(label); firstOfLabel.push(index); }
     });
-    const orderedPrimary = [...firstOfLabel, ...photos.map((_, i) => i).filter((i) => !firstOfLabel.includes(i))];
+    const walkthroughRank = (index) => WALKTHROUGH_RANK.get(String(labelsFor[index]).toLowerCase()) ?? WALKTHROUGH_ORDER.length;
+    const orderedLabels = [...firstOfLabel].sort((a, b) => walkthroughRank(a) - walkthroughRank(b) || a - b);
+    const orderedPrimary = [...orderedLabels, ...photos.map((_, i) => i).filter((i) => !orderedLabels.includes(i))];
 
     const groups = [];
     for (let i = 0; i < total; i++) {
