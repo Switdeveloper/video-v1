@@ -274,6 +274,16 @@ sudo apt-get install -y ffmpeg     # Debian/Ubuntu
 brew install ffmpeg                # macOS
 ```
 
+No sudo? Install a static build into a directory on `PATH` (for example `~/.local/bin`):
+
+```bash
+cd /tmp && curl -fLO https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz
+tar -xJf ffmpeg-release-amd64-static.tar.xz
+install -m 755 ffmpeg-*-amd64-static/{ffmpeg,ffprobe} ~/.local/bin/
+```
+
+Restart the server after installing so the availability check runs again.
+
 Individual clips can still be downloaded.
 
 **A clip fails immediately** — open the scene card error. Common causes: no presenter portrait, missing narration for a lip-sync scene, unsupported audio, provider moderation, or an out-of-range duration.
