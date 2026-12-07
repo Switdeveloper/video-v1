@@ -4,6 +4,10 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
+// Keep DATA_DIR and APP_SECRET consistent for every entrypoint (server, tests,
+// maintenance scripts), not only when server/index.js is the process root.
+require('./env').loadEnv();
+
 const ROOT = path.join(__dirname, '..');
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(ROOT, 'data');
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
@@ -36,29 +40,40 @@ function now() {
 }
 
 // ── Vault: AES-256-GCM encryption for provider credentials ─────────────
-function appSecret() {
+const SECRET_FILE = path.join(DATA_DIR, '.appsecret');
+const VAULT_FILE = path.join(DATA_DIR, 'vault.json');
+
+function readAppSecret({ create = false } = {}) {
   if (process.env.APP_SECRET) return process.env.APP_SECRET;
-  const file = path.join(DATA_DIR, '.appsecret');
-  if (fs.existsSync(file)) return fs.readFileSync(file, 'utf8').trim();
+  if (fs.existsSync(SECRET_FILE)) return fs.readFileSync(SECRET_FILE, 'utf8').trim();
+  if (!create) return null;
   const secret = crypto.randomBytes(32).toString('hex');
-  atomicWrite(file, secret, 0o600);
-  console.warn('[vault] APP_SECRET not set — generated data/.appsecret. Keep that file private.');
+  atomicWrite(SECRET_FILE, secret, 0o600);
+  console.warn('[vault] APP_SECRET not set — generated data/.appsecret. Back up this file; without it the vault cannot be decrypted.');
   return secret;
+}
+
+function deriveVaultKey(secret) {
+  return crypto.scryptSync(secret, 'vitour-vault-v1', 32);
 }
 
 let vaultKeyCache = null;
 function vaultKey() {
   if (!vaultKeyCache) {
-    vaultKeyCache = crypto.scryptSync(appSecret(), 'vitour-vault-v1', 32);
+    const secret = readAppSecret({ create: false });
+    if (!secret) {
+      const err = new Error('Vault encryption secret is missing');
+      err.code = 'VAULT_LOCKED';
+      throw err;
+    }
+    vaultKeyCache = deriveVaultKey(secret);
   }
   return vaultKeyCache;
 }
 
-const VAULT_FILE = path.join(DATA_DIR, 'vault.json');
-
-function encryptJson(obj) {
+function encryptJson(obj, key = vaultKey()) {
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', vaultKey(), iv);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const data = Buffer.concat([cipher.update(JSON.stringify(obj), 'utf8'), cipher.final()]);
   return {
     v: 1,
@@ -68,10 +83,10 @@ function encryptJson(obj) {
   };
 }
 
-function decryptJson(doc) {
+function decryptJson(doc, key = vaultKey()) {
   const decipher = crypto.createDecipheriv(
     'aes-256-gcm',
-    vaultKey(),
+    key,
     Buffer.from(doc.iv, 'base64')
   );
   decipher.setAuthTag(Buffer.from(doc.tag, 'base64'));
@@ -82,41 +97,118 @@ function decryptJson(doc) {
   return JSON.parse(out.toString('utf8'));
 }
 
+// Higgsfield credentials are a key ID plus a secret. Accept the combined
+// "key-id:secret" form (the HF_KEY env / dashboard copy format) and store the
+// pair separately so Authorization headers are always valid.
+function normaliseHiggsfield(value) {
+  if (!value || typeof value !== 'object') return null;
+  let keyId = String(value.keyId == null ? '' : value.keyId).trim();
+  let keySecret = String(value.keySecret == null ? '' : value.keySecret).trim();
+
+  // A Higgsfield key is a key ID plus a 64-char hex secret, and the console
+  // also shows the combined "key-id:secret" form. Split it wherever it was
+  // pasted so Authorization headers always contain exactly one pair.
+  if (keyId.includes(':')) {
+    const at = keyId.indexOf(':');
+    keySecret = keyId.slice(at + 1).trim() || keySecret;
+    keyId = keyId.slice(0, at).trim();
+  }
+  if (keySecret.includes(':')) {
+    const at = keySecret.indexOf(':');
+    const idPart = keySecret.slice(0, at).trim();
+    const secPart = keySecret.slice(at + 1).trim();
+    if (idPart && secPart) {
+      keyId = idPart;
+      keySecret = secPart;
+    }
+  }
+
+  return keyId && keySecret ? { keyId, keySecret } : null;
+}
+
 let secretsCache = null;
+let vaultState = 'empty';
+let vaultError = '';
+
+function vaultStatus() {
+  if (!secretsCache) loadSecrets();
+  return {
+    state: vaultState,
+    locked: vaultState === 'locked',
+    error: vaultError,
+    secretFile: Boolean(process.env.APP_SECRET) || fs.existsSync(SECRET_FILE),
+  };
+}
 
 function loadSecrets() {
   if (secretsCache) return secretsCache;
+  secretsCache = {};
+
   const doc = readJson(VAULT_FILE, null);
   if (doc && doc.v === 1) {
-    try {
-      secretsCache = decryptJson(doc);
-    } catch (err) {
-      console.error('[vault] unable to decrypt vault.json (APP_SECRET changed?) — starting empty:', err.message);
-      secretsCache = {};
+    const secret = readAppSecret({ create: false });
+    if (!secret) {
+      vaultState = 'locked';
+      vaultError = 'data/.appsecret is missing, so the saved provider keys cannot be decrypted. Re-enter each provider key below to create a new vault.';
+      console.error(`[vault] ${vaultError}`);
+    } else {
+      try {
+        secretsCache = decryptJson(doc, deriveVaultKey(secret));
+        vaultState = 'ready';
+      } catch (err) {
+        vaultState = 'locked';
+        vaultError = `The saved provider keys cannot be decrypted (${err.message}). Re-enter each provider key below to create a new vault.`;
+        console.error(`[vault] ${vaultError}`);
+      }
     }
+  } else if (doc) {
+    vaultState = 'locked';
+    vaultError = 'vault.json has an unsupported format. Re-enter each provider key below to create a new vault.';
+    console.error(`[vault] ${vaultError}`);
   } else {
-    secretsCache = {};
+    vaultState = 'empty';
   }
 
-  // First-run seeding from environment variables.
-  if (!secretsCache.higgsfield && (process.env.HF_API_KEY_ID || process.env.HF_API_KEY_SECRET)) {
-    secretsCache.higgsfield = {
-      keyId: process.env.HF_API_KEY_ID || '',
-      keySecret: process.env.HF_API_KEY_SECRET || '',
-    };
-  }
+  // First-run / recovery seeding from environment variables.
+  const combined = String(process.env.HF_API_KEY || '');
+  const combinedAt = combined.indexOf(':');
+  const envHiggsfield = normaliseHiggsfield({
+    keyId: process.env.HF_API_KEY_ID || (combinedAt > 0 ? combined.slice(0, combinedAt) : ''),
+    keySecret: process.env.HF_API_KEY_SECRET || (combinedAt > 0 ? combined.slice(combinedAt + 1) : ''),
+  });
+  if (!secretsCache.higgsfield && envHiggsfield) secretsCache.higgsfield = envHiggsfield;
   if (!secretsCache.openrouter && process.env.OPENROUTER_API_KEY) {
     secretsCache.openrouter = { apiKey: process.env.OPENROUTER_API_KEY };
   }
   if (!secretsCache.elevenlabs && process.env.ELEVENLABS_API_KEY) {
     secretsCache.elevenlabs = { apiKey: process.env.ELEVENLABS_API_KEY };
   }
+
+  if (secretsCache.higgsfield) {
+    const hf = normaliseHiggsfield(secretsCache.higgsfield);
+    if (hf) secretsCache.higgsfield = hf;
+    else delete secretsCache.higgsfield;
+  }
   return secretsCache;
 }
 
 function saveSecrets(next) {
-  secretsCache = next;
-  atomicWrite(VAULT_FILE, JSON.stringify(encryptJson(next), null, 2), 0o600);
+  const payload = { ...(next || {}) };
+  if (payload.higgsfield) {
+    const hf = normaliseHiggsfield(payload.higgsfield);
+    if (hf) payload.higgsfield = hf;
+    else delete payload.higgsfield;
+  }
+
+  // Always derive from the current secret file. Using a cached key here can
+  // silently create a vault that becomes unreadable after a restart.
+  const key = deriveVaultKey(readAppSecret({ create: true }));
+  secretsCache = payload;
+  atomicWrite(VAULT_FILE, JSON.stringify(encryptJson(payload, key), null, 2), 0o600);
+  vaultKeyCache = key;
+  vaultState = 'ready';
+  vaultError = '';
+  return payload;
 }
 
 function updateSecrets(patch) {
@@ -132,6 +224,11 @@ function updateSecrets(patch) {
       else cur[provider][key] = value;
     }
     if (!Object.keys(cur[provider]).length) delete cur[provider];
+  }
+  if (cur.higgsfield) {
+    const hf = normaliseHiggsfield(cur.higgsfield);
+    if (hf) cur.higgsfield = hf;
+    else delete cur.higgsfield;
   }
   saveSecrets(cur);
   return cur;
@@ -480,6 +577,8 @@ module.exports = {
   loadSecrets,
   updateSecrets,
   saveSecrets,
+  vaultStatus,
+  normaliseHiggsfield,
   maskSecret,
   getModels,
   saveModels,

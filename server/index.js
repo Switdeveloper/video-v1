@@ -4,23 +4,9 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-// Minimal .env loader (no extra dependency). Existing env vars win.
-(function loadEnv() {
-  const file = path.join(__dirname, '..', '.env');
-  if (!fs.existsSync(file)) return;
-  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const eq = trimmed.indexOf('=');
-    if (eq < 1) continue;
-    const key = trimmed.slice(0, eq).trim();
-    let value = trimmed.slice(eq + 1).trim();
-    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-      value = value.slice(1, -1);
-    }
-    if (process.env[key] === undefined) process.env[key] = value;
-  }
-})();
+// Load .env before any module reads DATA_DIR, APP_SECRET or provider keys.
+const { loadEnv } = require('./env');
+loadEnv();
 
 const express = require('express');
 const multer = require('multer');
@@ -118,6 +104,7 @@ function settingsPayload() {
       keyMasked: store.maskSecret(el.apiKey),
     },
     models,
+    vault: store.vaultStatus(),
     mockMode: MOCK_MODE || !higgsfield.isConfigured(),
     mockForced: MOCK_MODE,
   };
@@ -338,6 +325,7 @@ app.get('/api/health', wrap(async (req, res) => {
     higgsfield: higgsfield.isConfigured(),
     openrouter: openrouter.isConfigured(),
     elevenlabs: elevenlabs.isConfigured(),
+    vaultLocked: store.vaultStatus().locked,
     mockMode: MOCK_MODE || !higgsfield.isConfigured(),
   });
 }));
@@ -468,13 +456,15 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
   const patch = {};
 
   if (body.higgsfield && typeof body.higgsfield === 'object') {
-    const keyId = typeof body.higgsfield.keyId === 'string' ? body.higgsfield.keyId.trim() : '';
-    const keySecret = typeof body.higgsfield.keySecret === 'string' ? body.higgsfield.keySecret.trim() : '';
-    if (keyId.length > 300 || keySecret.length > 500) throw httpError(400, 'Higgsfield credentials are too long');
-    if (keyId || keySecret) {
-      // A key ID and secret only work as a pair; refuse half-rotations.
-      if (!keyId || !keySecret) throw httpError(400, 'Provide both the Higgsfield key ID and key secret');
-      patch.higgsfield = { keyId, keySecret };
+    const rawKeyId = typeof body.higgsfield.keyId === 'string' ? body.higgsfield.keyId.trim() : '';
+    const rawSecret = typeof body.higgsfield.keySecret === 'string' ? body.higgsfield.keySecret.trim() : '';
+    if (rawKeyId.length > 300 || rawSecret.length > 500) throw httpError(400, 'Higgsfield credentials are too long');
+    if (rawKeyId || rawSecret) {
+      // Accept the key ID and secret separately, or the combined "id:secret"
+      // form pasted into either field.
+      const pair = store.normaliseHiggsfield({ keyId: rawKeyId, keySecret: rawSecret });
+      if (!pair) throw httpError(400, 'Provide the Higgsfield key ID and secret (or paste the combined key-id:secret value)');
+      patch.higgsfield = pair;
     }
   }
 
@@ -598,6 +588,15 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
 });
 
 app.post('/api/admin/test/higgsfield', requireAdmin, wrap(async (req, res) => {
+  const enteredId = typeof req.body?.keyId === 'string' && req.body.keyId.trim();
+  const enteredSecret = typeof req.body?.keySecret === 'string' && req.body.keySecret.trim();
+  if (!enteredId && !enteredSecret && store.vaultStatus().locked) {
+    return res.json({
+      ok: false,
+      reason: 'vault_locked',
+      message: store.vaultStatus().error,
+    });
+  }
   res.json(await higgsfield.testCredentials({
     keyId: req.body?.keyId,
     keySecret: req.body?.keySecret,

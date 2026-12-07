@@ -87,6 +87,15 @@ export default async function render(root) {
       </div>
     </div>
 
+    ${
+      settings.vault?.locked
+        ? `<div class="callout warn mt-2" style="margin-bottom:16px">${icon('alert')} <strong>Saved provider keys are locked.</strong> ${esc(
+            settings.vault.error ||
+              'The server could not decrypt the credential vault. Re-enter each provider key below to create a new vault.'
+          )}</div>`
+        : ''
+    }
+
     <div class="grid grid-2" style="align-items:start">
       <div class="stack">
         <div class="card card-pad">
@@ -417,9 +426,14 @@ export default async function render(root) {
               ? 'no key is saved yet — enter one above, then test or save'
               : result.reason === 'invalid_key'
                 ? 'the provider rejected the key'
-                : result.reason === 'incomplete'
-                  ? 'provide both the key ID and key secret'
-                  : result.message || result.reason || 'unknown error';
+                : result.reason === 'invalid_credentials'
+                  ? result.message ||
+                    'the provider rejected the key pair — check the key ID and secret, or paste the combined value'
+                  : result.reason === 'vault_locked'
+                    ? result.message || 'the server vault is locked — re-enter the key above'
+                    : result.reason === 'incomplete'
+                      ? 'provide both the key ID and key secret'
+                      : result.message || result.reason || 'unknown error';
           toast(`${label} not working: ${detail}`, 'err', 7000);
         }
       } catch (err) {

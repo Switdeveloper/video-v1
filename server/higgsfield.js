@@ -135,18 +135,34 @@ async function upload(buffer, contentType) {
 async function testCredentials(overrides = {}) {
   const keyId = typeof overrides.keyId === 'string' ? overrides.keyId.trim() : '';
   const keySecret = typeof overrides.keySecret === 'string' ? overrides.keySecret.trim() : '';
-  if ((keyId && !keySecret) || (!keyId && keySecret)) {
-    return { ok: false, reason: 'incomplete', message: 'Provide both the key ID and key secret' };
+  let creds = null;
+  if (keyId || keySecret) {
+    // Accept the combined "key-id:secret" value pasted into either field.
+    creds = store.normaliseHiggsfield({ keyId, keySecret });
+    if (!creds) {
+      return {
+        ok: false,
+        reason: 'incomplete',
+        message: 'Provide both the key ID and key secret, or paste the combined key-id:secret value',
+      };
+    }
+  } else {
+    creds = credentials();
   }
-  const creds = keyId && keySecret ? { keyId, keySecret } : credentials();
   if (!creds) return { ok: false, reason: 'not_configured' };
   try {
     const res = await fetch(`${BASE}/requests/00000000-0000-0000-0000-000000000000/status`, {
       headers: { Accept: 'application/json', Authorization: authHeader(creds) },
       signal: AbortSignal.timeout(15000),
     });
-    if (res.status === 401) {
-      return { ok: false, reason: 'invalid_credentials', status: 401 };
+    if (res.status === 401 || res.status === 403) {
+      return {
+        ok: false,
+        reason: 'invalid_credentials',
+        status: res.status,
+        message:
+          'Higgsfield rejected the key pair. Check that the key ID and secret belong to the same key, or paste the combined key-id:secret value.',
+      };
     }
     return { ok: true, status: res.status };
   } catch (err) {

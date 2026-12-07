@@ -43,7 +43,7 @@ Open <http://127.0.0.1:8787>. The app boots in **mock mode** when no Higgsfield 
 ### Enable real generation
 
 1. Sign in at `/#/admin` with `ADMIN_PASSWORD`.
-2. Paste your Higgsfield **key ID** and **key secret** (from the Higgsfield console).
+2. Paste your Higgsfield **key ID** and **key secret** (from the Higgsfield console). You can also paste the combined `key-id:secret` value into either field; VITOUR splits and validates the pair before saving.
 3. Add an **ElevenLabs** key for AI narration, choose a default voice, and optionally add an **OpenRouter** key for AI-written scripts. The default script model is `openrouter/free` (OpenRouter’s free-model router); change it in the admin console if you want a specific model.
 4. Test each connection, save, and reload.
 
@@ -282,7 +282,7 @@ Individual clips can still be downloaded.
 
 **Admin password lost** — update `ADMIN_PASSWORD` in `.env` and restart. Sessions are in memory, so everyone is logged out.
 
-**Vault cannot be decrypted** — `APP_SECRET` changed or `data/.appsecret` was removed. Restore the previous secret or clear `data/vault.json` and re-enter keys.
+**Vault cannot be decrypted** — `APP_SECRET` changed or `data/.appsecret` was removed. The admin console shows a “Saved provider keys are locked” banner instead of silently dropping them. Restore the previous secret, or re-enter each provider key in `/#/admin` to create a fresh vault. Back up `data/.appsecret` with `data/vault.json`; either one alone cannot recover the keys.
 
 ---
 
@@ -291,6 +291,7 @@ Individual clips can still be downloaded.
 ```bash
 npm run dev     # node --watch
 npm run check   # syntax check the server modules
+npm test        # credential/vault regression tests
 ```
 
 There is no bundler. The front end is native ES modules served from `public/`.
