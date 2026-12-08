@@ -76,14 +76,31 @@ const STYLE_PRESETS = {
 // Render resolution is locked across the product.
 const LOCKED_RESOLUTION = '480p';
 
-// Fallback instruction presets, mirroring server/script.js. The server sends the
-// authoritative list through /api/config, but this keeps the UI usable offline.
-const INSTRUCTION_FALLBACK = [
-  { value: 'default', label: 'Default walkthrough', hint: 'The existing behaviour: warm, guided and conversational.' },
-  { value: 'documentary', label: 'Documentary operator', hint: 'Calm, factual and observational, like a real site visit.' },
-  { value: 'luxury', label: 'Luxury editorial', hint: 'Elevated, sensory magazine writing that still stays truthful.' },
-  { value: 'social', label: 'Short-form social', hint: 'Punchy, high-retention pacing for reels and short clips.' },
-];
+// Fallback prompt text, mirroring server/script.js. The server sends the
+// authoritative style prompts through /api/config, but this keeps the UI
+// usable offline.
+const STYLE_PROMPT_FALLBACK = {
+  walkthrough: {
+    label: 'Walkthrough',
+    hint: 'Immersive guided tour — exterior to interior to closing summary.',
+    direction:
+      'You are an expert real estate videography director. Guide the viewer seamlessly through the property, establishing spatial continuity. You must sequentially reference every assigned category to describe fluid, continuous camera movements, avoiding any mention of human operators.',
+  },
+  'sales-pitch': {
+    label: 'Sales pitch',
+    hint: 'Benefit-led, persuasive and urgent, with a strong call to action.',
+    direction:
+      'You are a high-converting real estate sales copywriter. Utilize persuasive, benefit-led language that highlights lifestyle upgrades, connects property features to personal value, and creates immediate urgency.',
+  },
+  rental: {
+    label: 'Rental',
+    hint: 'Practical move-in and investment focus with location convenience.',
+    direction:
+      'You are a property management specialist. Focus your narrative on practicality, durability, and long-term value, clearly explaining how the space accommodates functional, everyday living.',
+  },
+};
+const CONTINUITY_FALLBACK =
+  'Maintain strict narrative continuity across all scenes. Synthesize every assigned category — from exterior to interior spaces — into a cohesive tour. Each segment must logically transition from the last, explicitly referencing the previous space while describing fluid, continuous camera movements that showcase the entire property.';
 
 function isDefaultTitle(title) {
   const value = String(title || '').trim();
@@ -122,7 +139,6 @@ export default async function render(root, params) {
   if (!project.script.settings.concurrency) project.script.settings.concurrency = 1;
   // Rendering resolution is locked to 480p for every tour.
   project.script.settings.resolution = LOCKED_RESOLUTION;
-  project.script.settings.instructionPreset = project.script.settings.instructionPreset || 'default';
   project.script.settings.instructionCustom = project.script.settings.instructionCustom || '';
 
   let properties = await dbGetAllSafe('properties');
@@ -347,20 +363,14 @@ export default async function render(root, params) {
     return STYLE_PRESETS[value] || STYLE_PRESETS.walkthrough;
   }
 
-  function instructionOptions() {
-    const fromServer = Array.isArray(config?.models?.script?.instructions) ? config.models.script.instructions : [];
-    const list = fromServer.length ? fromServer : INSTRUCTION_FALLBACK;
-    const seen = new Set();
-    return list.filter((option) => {
-      if (!option?.value || seen.has(option.value)) return false;
-      seen.add(option.value);
-      return true;
-    });
+  function styleGuide(value = project.script.settings.videoStyle) {
+    const fromServer = Array.isArray(config?.models?.script?.styles) ? config.models.script.styles : [];
+    const guide = fromServer.find((item) => item?.value === value);
+    return guide || STYLE_PROMPT_FALLBACK[value] || STYLE_PROMPT_FALLBACK.walkthrough;
   }
 
-  function instructionPreset(value = project.script.settings.instructionPreset) {
-    const list = instructionOptions();
-    return list.find((option) => option.value === value) || list[0] || INSTRUCTION_FALLBACK[0];
+  function continuityDirective() {
+    return config?.models?.script?.continuity || CONTINUITY_FALLBACK;
   }
 
   // The selected AI voice provider resolves to a concrete ElevenLabs voice ID.
@@ -965,7 +975,6 @@ export default async function render(root, params) {
           language: settings.language,
           tone: settings.tone,
           style: settings.videoStyle || 'walkthrough',
-          instructionPreset: settings.instructionPreset || 'default',
           instructionCustom: settings.instructionCustom || '',
           model: scene.model || settings.scriptModel || config?.models?.script?.model || undefined,
           imagePlan: plan,
@@ -1044,7 +1053,6 @@ export default async function render(root, params) {
           language: settings.language,
           tone: settings.tone,
           style: settings.videoStyle || 'walkthrough',
-          instructionPreset: settings.instructionPreset || 'default',
           instructionCustom: settings.instructionCustom || '',
           model: settings.scriptModel || config?.models?.script?.model || undefined,
           imagePlan: plan,
@@ -1539,7 +1547,8 @@ export default async function render(root, params) {
     const categoryList = availableCategories();
     const style = stylePreset();
     const voice = voiceProviderInfo();
-    const instruction = instructionPreset();
+    const promptGuide = styleGuide();
+    const instructionPrompt = `${promptGuide.direction}\n\n${continuityDirective()}`;
 
     const assignedFor = (scene) => scenePhotoList(scene).filter((i) => photos[i]);
 
@@ -1677,23 +1686,21 @@ export default async function render(root, params) {
             <span class="hint">Every clip renders at 480p for faster, lower-cost output.</span>
           </label>
           <div class="instruction-panel full">
-            <details ${settings.instructionPreset !== 'default' || settings.instructionCustom ? 'open' : ''}>
+            <details open>
               <summary>
-                <span class="flex" style="gap:6px;align-items:center">${icon('edit')} Instruction</span>
-                <span class="tiny faint">${esc(instruction.label)}${settings.instructionCustom ? ' · custom rules' : ''}</span>
+                <span class="flex" style="gap:6px;align-items:center">${icon('edit')} Instruction prompt</span>
+                <span class="tiny faint">Auto · ${esc(promptGuide.label)}${settings.instructionCustom ? ' · custom rules' : ''}</span>
               </summary>
               <div class="instruction-body">
-                <label class="field">
-                  <span class="label">Behavior preset</span>
-                  <select class="select" data-setting="instructionPreset">
-                    ${instructionOptions().map((option) => `<option value="${esc(option.value)}" ${(settings.instructionPreset || 'default') === option.value ? 'selected' : ''}>${esc(option.label)}</option>`).join('')}
-                  </select>
-                  <span class="hint">${esc(instruction.hint)}</span>
+                <label class="field full">
+                  <span class="label">Designated prompt for ${esc(promptGuide.label)}</span>
+                  <textarea class="textarea mono" rows="5" readonly data-instruction-prompt>${esc(instructionPrompt)}</textarea>
+                  <span class="hint">Updates automatically when you change the video style. It includes strict cross-scene narrative continuity.</span>
                 </label>
-                <label class="field">
-                  <span class="label">Custom behavioral rules</span>
-                  <textarea class="textarea" rows="3" data-setting="instructionCustom" placeholder="Add rules on top of the preset, e.g. always mention the north-facing light and never use the word “stunning”.">${esc(settings.instructionCustom || '')}</textarea>
-                  <span class="hint">Optional. These rules are added to the preset and applied to every generated scene.</span>
+                <label class="field full">
+                  <span class="label">Additional behavioral rules</span>
+                  <textarea class="textarea" rows="3" data-setting="instructionCustom" placeholder="Optional rules added to this prompt, e.g. always mention the north-facing light and never use the word “stunning”.">${esc(settings.instructionCustom || '')}</textarea>
+                  <span class="hint">Optional. These rules are added to the designated prompt and applied to every generated scene.</span>
                 </label>
               </div>
             </details>
@@ -2836,7 +2843,7 @@ export default async function render(root, params) {
       return;
     }
 
-    const selectSetting = e.target.closest('[data-setting="videoStyle"], [data-setting="instructionPreset"]');
+    const selectSetting = e.target.closest('[data-setting="videoStyle"]');
     if (selectSetting) {
       const key = selectSetting.dataset.setting;
       project.script.settings[key] = selectSetting.value;

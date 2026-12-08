@@ -414,6 +414,8 @@ p { margin: 0; }
 .instruction-panel summary .tiny { margin-left: auto; }
 .instruction-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 12px; padding: 0 12px 12px; }
 .instruction-body .field { gap: 4px; }
+.instruction-body .field.full { grid-column: 1 / -1; }
+.instruction-body textarea[readonly] { background: var(--surface-2); color: var(--ink-2); cursor: text; }
 @media (max-width: 640px) { .instruction-body { grid-template-columns: 1fr; } }
 
 /* ── Final plan review ────────────────────────────────────────────── */

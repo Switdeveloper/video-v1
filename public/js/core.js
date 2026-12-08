@@ -217,7 +217,6 @@ export const DEFAULT_PREFS = {
   concurrency: 1,
   videoStyle: 'walkthrough',
   voiceProvider: 'auto',
-  instructionPreset: 'default',
   instructionCustom: '',
 };
 

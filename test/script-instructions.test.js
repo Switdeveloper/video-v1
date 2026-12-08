@@ -35,22 +35,23 @@ const IMAGE_PLAN = [
   { label: 'Kitchen', category: 'Kitchen' },
 ];
 
-test('ships a default plus at least two instruction presets', () => {
-  const presets = script.INSTRUCTION_PRESETS;
-  assert.ok(presets.default, 'default preset exists');
-  assert.ok(Object.keys(presets).length >= 3, 'there are at least three presets');
-  for (const preset of Object.values(presets)) {
-    assert.equal(typeof preset.label, 'string');
-    assert.equal(typeof preset.direction, 'string');
-  }
+test('defines the designated prompt for each video style', () => {
+  const styles = script.STYLE_GUIDES;
+  assert.equal(styles.walkthrough.label, 'Walkthrough');
+  assert.match(styles.walkthrough.direction, /expert real estate videography director/);
+  assert.match(styles.walkthrough.direction, /avoiding any mention of human operators/);
+  assert.match(styles['sales-pitch'].direction, /high-converting real estate sales copywriter/);
+  assert.match(styles.rental.direction, /property management specialist/);
+  assert.match(script.CONTINUITY_DIRECTIVE, /strict narrative continuity across all scenes/);
+  assert.match(script.CONTINUITY_DIRECTIVE, /synthesize every assigned category/i);
 });
 
-test('injects the chosen instruction preset and custom rules into the prompt', () => {
+test('injects the selected style prompt, continuity directive and custom rules', () => {
   const messages = script.buildMessages({
     property: PROPERTY,
     agent: { name: 'Ava' },
     options: {
-      instructionPreset: 'documentary',
+      style: 'sales-pitch',
       instructionCustom: 'Always mention the north-facing light.',
       imagePlan: IMAGE_PLAN,
       sceneCount: 3,
@@ -58,20 +59,22 @@ test('injects the chosen instruction preset and custom rules into the prompt', (
     },
   });
   const user = messages.find((m) => m.role === 'user').content;
-  assert.match(user, /INSTRUCTION — DOCUMENTARY OPERATOR/);
+  assert.match(user, /VIDEO STYLE — SALES PITCH/);
+  assert.match(user, /high-converting real estate sales copywriter/);
+  assert.match(user, /CONTINUITY DIRECTIVE/);
+  assert.match(user, /strict narrative continuity across all scenes/);
   assert.match(user, /Always mention the north-facing light\./);
   assert.match(user, /REFERENCE LOCK/);
-  assert.match(user, /camera operator physically moving/i);
 });
 
-test('unknown instruction values fall back to the default preset', () => {
+test('unknown styles fall back to the walkthrough prompt', () => {
   const messages = script.buildMessages({
     property: PROPERTY,
     agent: {},
-    options: { instructionPreset: 'not-real', imagePlan: IMAGE_PLAN, sceneCount: 2, duration: 8 },
+    options: { style: 'not-real', imagePlan: IMAGE_PLAN, sceneCount: 2, duration: 8 },
   });
   const user = messages.find((m) => m.role === 'user').content;
-  assert.match(user, new RegExp(`INSTRUCTION — ${script.INSTRUCTION_PRESETS.default.label.toUpperCase()}`));
+  assert.match(user, /VIDEO STYLE — WALKTHROUGH/);
 });
 
 test('reference lock names every approved image and forbids invention', () => {
@@ -85,14 +88,25 @@ test('reference lock names every approved image and forbids invention', () => {
   assert.match(scene.visualPrompt, /Kitchen/);
   assert.match(scene.visualPrompt, /Dining room/);
   assert.match(scene.visualPrompt, /Do not invent/);
-  assert.match(scene.visualPrompt, /camera operator/i);
+  assert.match(scene.visualPrompt, /camera movement/i);
+  assert.doesNotMatch(scene.visualPrompt, /camera operator/i);
+});
+
+test('reference lock strips human-operator wording from visual directions', () => {
+  const [scene] = script.enforceReferenceLock(
+    [{ visualPrompt: 'A real camera operator walks through the kitchen.', room: 'Kitchen' }],
+    { imagePlan: IMAGE_PLAN },
+  );
+  assert.doesNotMatch(scene.visualPrompt, /camera operator/i);
+  assert.match(scene.visualPrompt, /walks through the kitchen/i);
 });
 
 test('local fallback scenes stay anchored to their room and avoid staging', () => {
   const scenes = script.mockScenes(PROPERTY, { sceneCount: 3, duration: 8, imagePlan: IMAGE_PLAN });
   for (const [index, scene] of scenes.entries()) {
-    assert.match(scene.visualPrompt, /camera operator/i);
+    assert.match(scene.visualPrompt, /continuous camera movement/i);
     assert.match(scene.visualPrompt, /no virtual staging/i);
+    assert.doesNotMatch(scene.visualPrompt, /camera operator/i);
     assert.ok(scene.visualPrompt.includes(IMAGE_PLAN[index % IMAGE_PLAN.length].label));
   }
 });

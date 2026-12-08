@@ -341,11 +341,13 @@ app.get('/api/config', wrap(async (req, res) => {
       script: {
         model: models.script.model,
         temperature: models.script.temperature,
-        instructions: Object.entries(scriptEngine.INSTRUCTION_PRESETS).map(([value, preset]) => ({
+        styles: Object.entries(scriptEngine.STYLE_GUIDES).map(([value, guide]) => ({
           value,
-          label: preset.label,
-          hint: preset.hint,
+          label: guide.label,
+          hint: guide.hint,
+          direction: guide.direction,
         })),
+        continuity: scriptEngine.CONTINUITY_DIRECTIVE,
       },
       imageAnalysis: {
         model: models.imageAnalysis?.model || 'google/gemini-3.5-flash-lite',
