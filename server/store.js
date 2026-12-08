@@ -244,7 +244,9 @@ function maskSecret(value, visible = 4) {
 const DEFAULT_MODELS = {
   script: {
     provider: 'openrouter',
-    model: 'openrouter/free',
+    // Premium default chosen for strong spatial/instruction reasoning. The
+    // legacy openrouter/free value is migrated automatically below.
+    model: 'anthropic/claude-sonnet-5',
     temperature: 0.7,
     maxTokens: 4096,
   },
@@ -260,7 +262,7 @@ const DEFAULT_MODELS = {
     referenceEndpoint: 'bytedance/seedance-2.5/reference-to-video',
     imageEndpoint: 'bytedance/seedance-2.5/image-to-video',
     textEndpoint: 'bytedance/seedance-2.5/text-to-video',
-    resolution: '720p',
+    resolution: '480p',
     bitrateMode: 'high',
     duration: 5,
     aspectRatio: '16:9',
@@ -293,15 +295,29 @@ function deepMerge(base, patch) {
 const MODELS_FILE = path.join(DATA_DIR, 'models.json');
 let modelsCache = null;
 
+// Apply product-level defaults that must stay consistent even for installs with
+// an existing models.json: upgrade the old free script model and lock renders
+// to 480p.
+function normaliseModels(models) {
+  const next = models && typeof models === 'object' ? models : {};
+  next.script = { ...(next.script || {}) };
+  if (!next.script.model || String(next.script.model).trim() === '' || next.script.model === 'openrouter/free') {
+    next.script.model = DEFAULT_MODELS.script.model;
+  }
+  next.video = { ...(next.video || {}) };
+  next.video.resolution = '480p';
+  return next;
+}
+
 function getModels() {
   if (!modelsCache) {
-    modelsCache = deepMerge(DEFAULT_MODELS, readJson(MODELS_FILE, {}));
+    modelsCache = normaliseModels(deepMerge(DEFAULT_MODELS, readJson(MODELS_FILE, {})));
   }
   return modelsCache;
 }
 
 function saveModels(patch) {
-  modelsCache = deepMerge(getModels(), patch || {});
+  modelsCache = normaliseModels(deepMerge(getModels(), patch || {}));
   atomicWrite(MODELS_FILE, JSON.stringify(modelsCache, null, 2));
   return modelsCache;
 }

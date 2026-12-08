@@ -338,7 +338,15 @@ app.get('/api/config', wrap(async (req, res) => {
     mockMode: MOCK_MODE || !higgsfield.isConfigured(),
     mockForced: MOCK_MODE,
     models: {
-      script: { model: models.script.model, temperature: models.script.temperature },
+      script: {
+        model: models.script.model,
+        temperature: models.script.temperature,
+        instructions: Object.entries(scriptEngine.INSTRUCTION_PRESETS).map(([value, preset]) => ({
+          value,
+          label: preset.label,
+          hint: preset.hint,
+        })),
+      },
       imageAnalysis: {
         model: models.imageAnalysis?.model || 'google/gemini-3.5-flash-lite',
         fallbackModels: models.imageAnalysis?.fallbackModels || [],
@@ -967,7 +975,8 @@ app.post('/api/video', wrap(async (req, res) => {
   const audio = body.audio;
   const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 4000) : '';
   const duration = Math.min(30, Math.max(4, Number(body.duration) || Number(models.duration) || 5));
-  const resolution = ['480p', '720p', '1080p'].includes(body.resolution) ? body.resolution : models.resolution;
+  // Rendering is locked to 480p across the product for faster, cheaper output.
+  const resolution = '480p';
   const aspectRatio = ['16:9', '4:3', '1:1', '3:4', '9:16', '21:9'].includes(body.aspectRatio) ? body.aspectRatio : models.aspectRatio;
   const endpoint =
     typeof body.endpoint === 'string' && body.endpoint.trim()

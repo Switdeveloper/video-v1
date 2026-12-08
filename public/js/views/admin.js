@@ -283,9 +283,8 @@ export default async function render(root) {
               </label>
               <label class="field">
                 <span class="label">Resolution</span>
-                <select class="select" data-model="video.resolution">
-                  ${['480p', '720p', '1080p'].map((r) => `<option ${video.resolution === r ? 'selected' : ''}>${r}</option>`).join('')}
-                </select>
+                <div class="locked-field">${icon('lock')} <span class="mono">480p</span> <span class="tiny faint">locked</span></div>
+                <span class="hint">Locked across VITOUR for faster, lower-cost renders.</span>
               </label>
               <label class="field">
                 <span class="label">Bitrate</span>
@@ -344,7 +343,7 @@ export default async function render(root) {
           referenceEndpoint: val('[data-model="video.referenceEndpoint"]'),
           imageEndpoint: val('[data-model="video.imageEndpoint"]'),
           textEndpoint: val('[data-model="video.textEndpoint"]'),
-          resolution: val('[data-model="video.resolution"]'),
+          resolution: '480p',
           bitrateMode: val('[data-model="video.bitrateMode"]'),
           duration: Number(val('[data-model="video.duration"]')),
           aspectRatio: val('[data-model="video.aspectRatio"]'),

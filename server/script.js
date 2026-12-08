@@ -25,14 +25,125 @@ const STYLE_GUIDES = {
   },
 };
 
+// Behaviour presets shown in the Script Studio "Instruction" panel. The base
+// narrative directive below always applies; a preset layers extra direction on
+// top and the user can add their own rules on top of that.
+const INSTRUCTION_PRESETS = {
+  default: {
+    label: 'Default walkthrough',
+    hint: 'The existing behaviour: warm, guided and conversational.',
+    direction:
+      'Use the current balanced walkthrough style: warm, confident and conversational, guiding the viewer room by room with clear selling points and a natural close.',
+  },
+  documentary: {
+    label: 'Documentary operator',
+    hint: 'Calm, factual and observational, like a real site visit.',
+    direction:
+      'Narrate like a calm documentary camera operator documenting a real home for a buyer. Be factual and observational, describe only what the camera sees, and let the physical movement through the property carry the story. Avoid marketing superlatives.',
+  },
+  luxury: {
+    label: 'Luxury editorial',
+    hint: 'Elevated, sensory magazine writing that still stays truthful.',
+    direction:
+      'Use elevated, sensory editorial language suited to a premium listing. Focus on materials, light, proportion and lifestyle, but never exaggerate or mention a feature, finish or furnishing that is not visible in the reference photos.',
+  },
+  social: {
+    label: 'Short-form social',
+    hint: 'Punchy, high-retention pacing for reels and short clips.',
+    direction:
+      'Write for short-form social video: short sentences, immediate hooks, high energy and strong retention. Keep the walkthrough physical and continuous, and still ground every claim in the visible property.',
+  },
+};
+
 const WORDS_PER_SECOND = 2.4;
 
 // Governing narrative brief for every generated tour. Keep this wording stable:
 // it is the contract that makes separate scenes read as one continuous walkthrough.
 const NARRATIVE_DIRECTIVE =
-  'Analyze the provided property images and divide them into the specified number of sequential scenes. ' +
-  'Structure the script as a continuous, progressive walkthrough starting from the exterior, moving logically through interior spaces, and concluding with a strong summary and call to action. ' +
-  'Ensure each scene naturally transitions into the next, maintaining a consistent tone and avoiding fragmented or repetitive descriptions.';
+  'Treat the tour as one continuous, physical camera walkthrough by a real operator documenting a real property. ' +
+  'The narrator accompanies that operator and describes only what the camera can actually see in the supplied reference photos. ' +
+  'Structure the script as a progressive walkthrough: start at the exterior, move logically from room to room, and explicitly describe the physical transition between spaces (for example, "moving from the sitting room into the dining room through the wide doorway"). ' +
+  'Frame every shot as if a real camera operator is physically walking through the home with a handheld or gimbal camera, keeping the same light, layout and spatial continuity from one scene to the next. ' +
+  'Conclude with a strong summary and call to action, maintaining one consistent tone, natural transitions and no fragmented or repetitive descriptions.';
+
+// Hard reference contract shared by every scene. This is what stops the model
+// from inventing furniture or producing the generic "AI look".
+const REFERENCE_LOCK_RULES =
+  'REFERENCE LOCK — non-negotiable: every scene is anchored to its approved reference photos. ' +
+  'Explicitly name every approved reference image/category in that scene\'s visualPrompt. ' +
+  'Never invent, add, remove, move or restyle any room, furniture, fixture, structure, view, finish or amenity that is not clearly visible in the reference photos. ' +
+  'No virtual staging, no added decor, no architectural changes, no people or animals unless the presenter is on camera. ' +
+  'Describe real surfaces, proportions and imperfections honestly so the footage reads as documentary real-estate coverage rather than a rendered showroom.';
+
+function cleanInstruction(value) {
+  const key = String(value || '').trim().toLowerCase();
+  return INSTRUCTION_PRESETS[key] ? key : 'default';
+}
+
+// Collect the human labels of every approved reference image for one scene.
+function referenceLabelsFor(scene, index, { scenePlan = [], imagePlan = [] } = {}) {
+  const labels = [];
+  const add = (value) => {
+    const label = clean(value, 80);
+    if (label && !labels.some((existing) => existing.toLowerCase() === label.toLowerCase())) labels.push(label);
+  };
+  const addIndex = (value) => {
+    const i = Number(value);
+    if (Number.isInteger(i) && i >= 0 && imagePlan[i]) add(imagePlan[i].label || imagePlan[i].category || imagePlan[i].room);
+  };
+
+  const planned = scenePlan[index];
+  if (planned) {
+    (Array.isArray(planned.labels) ? planned.labels : []).forEach(add);
+    (Array.isArray(planned.categories) ? planned.categories : []).forEach(add);
+    const indexes = Array.isArray(planned.photoIndexes) && planned.photoIndexes.length
+      ? planned.photoIndexes
+      : planned.photoIndex != null
+        ? [planned.photoIndex]
+        : [];
+    indexes.forEach(addIndex);
+  }
+
+  if (!labels.length) {
+    const indexes = Array.isArray(scene.photoIndexes) && scene.photoIndexes.length
+      ? scene.photoIndexes
+      : scene.photoIndex != null
+        ? [scene.photoIndex]
+        : [];
+    indexes.forEach(addIndex);
+  }
+  if (!labels.length) add(scene.photoLabel);
+  return labels;
+}
+
+// The visual recommendation must name every approved reference image and must
+// forbid invented furniture, fixtures, structures or finishes. This runs after
+// the model response so the guarantee holds even when the model ignores the
+// instruction.
+function enforceReferenceLock(scenes, { scenePlan = [], imagePlan = [] } = {}) {
+  const antiInvention = /(do not (?:add|invent|stage|introduce)|not (?:visible|present)|no (?:added|invented|virtual|extra)|only (?:show|include))/i;
+  const operatorMotion = /(camera operator|handheld|gimbal|walk(?:ing|s)? through|moves? (?:from|through|into)|transition)/i;
+  return scenes.map((scene, index) => {
+    const labels = referenceLabelsFor(scene, index, { scenePlan, imagePlan });
+    let prompt = clean(scene.visualPrompt, 1500);
+    if (!prompt) {
+      prompt = `A real camera operator physically moves through the ${clean(scene.room, 80).toLowerCase()}, documenting the space with a handheld camera.`;
+    }
+    const lower = prompt.toLowerCase();
+    const missing = labels.filter((label) => !lower.includes(label.toLowerCase()));
+    if (labels.length && missing.length) {
+      prompt = `${prompt} Approved reference image${labels.length === 1 ? '' : 's'}: ${labels.join(', ')}. Show only what appears in ${labels.length === 1 ? 'this photo' : 'these photos'}.`;
+    }
+    if (!antiInvention.test(prompt)) {
+      prompt = `${prompt} Do not invent, add, move or virtually stage any furniture, fixture, structure, view or finish that is not visible in the reference photos.`;
+    }
+    if (!operatorMotion.test(prompt)) {
+      prompt = `${prompt} Shot as a real camera operator physically walking through the property with a handheld camera.`;
+    }
+    scene.visualPrompt = clean(prompt, 2000);
+    return scene;
+  });
+}
 
 function clean(value, max = 4000) {
   return String(value == null ? '' : value)
@@ -87,7 +198,7 @@ function trimNarration(text, maxWords) {
 
 const EXPANSION_TEMPLATES = [
   (ctx) => `Notice how the ${ctx.room} connects to the rest of the home.`,
-  (ctx) => `Picture your own furniture here — the proportions work beautifully.`,
+  (ctx) => `The proportions and flow make the ${ctx.room} easy to live in.`,
   (ctx) => ctx.feature
     ? `${ctx.feature} quietly makes everyday life easier.`
     : `The finishes hold up beautifully to everyday life.`,
@@ -121,7 +232,11 @@ function expandNarration(text, { room, feature, index = 0, target = 19, max = In
   return clean(out);
 }
 
-function enforceNarrationLengths(scenes, { property = {}, style = 'walkthrough', scenePlan = [], duration = 8 } = {}) {
+// A closing scene must always land a call to action, even when a tight word
+// budget forces the rest of the sentence to be trimmed.
+const CTA_PATTERN = /\b(reach out|call today|book (?:a|your)|arrange (?:a|your)|schedule (?:a|your)|contact (?:us|me)|get in touch|private viewing)\b/i;
+
+function enforceNarrationLengths(scenes, { property = {}, style = 'walkthrough', scenePlan = [], duration = 8, closing = true } = {}) {
   const features = Array.isArray(property.features)
     ? property.features.map((feature) => clean(feature, 120)).filter(Boolean)
     : String(property.features || '').split(',').map((feature) => clean(feature, 120)).filter(Boolean);
@@ -148,6 +263,24 @@ function enforceNarrationLengths(scenes, { property = {}, style = 'walkthrough',
       });
     }
     if (countWords(narration) > budget.max) narration = trimNarration(narration, budget.max);
+    if (closing && index === scenes.length - 1 && !CTA_PATTERN.test(narration)) {
+      const ctas = [
+        'Reach out today to arrange your private viewing.',
+        'Book your viewing today.',
+      ];
+      for (const cta of ctas) {
+        const ctaWords = countWords(cta);
+        if (ctaWords > budget.max) continue;
+        const room = budget.max - ctaWords;
+        let lead = narration;
+        if (countWords(lead) > room) lead = room >= 5 ? trimNarration(lead, room) : '';
+        const candidate = lead ? `${lead} ${cta}` : cta;
+        if (countWords(candidate) <= budget.max) {
+          narration = candidate;
+          break;
+        }
+      }
+    }
     scene.narration = narration;
     scene.duration = Math.round(seconds);
     return scene;
@@ -194,16 +327,21 @@ function buildMessages({ property, agent, options = {} }) {
   const tone = clean(options.tone, 200) || 'warm, confident, conversational luxury real-estate host';
   const styleKey = cleanStyle(options.style);
   const styleGuide = STYLE_GUIDES[styleKey];
+  const instructionKey = cleanInstruction(options.instructionPreset);
+  const instructionGuide = INSTRUCTION_PRESETS[instructionKey];
+  const customInstruction = clean(options.instructionCustom, 2000);
   const transcript = clean(options.transcript, 12000);
   const focusBudget = wordBudget(Number(options.focus?.duration) || duration);
   const globalBudget = wordBudget(duration);
 
   const system = [
     'You are a senior real-estate video director and scriptwriter.',
-    'You write spoken walkthrough narration for a presenter who is physically touring the property.',
+    'You write spoken walkthrough narration for a presenter who is physically touring the property with a camera operator.',
     'Every script is one continuous, progressive walkthrough — exterior first, then logically through the interior, ending with a strong summary and call to action.',
     'Scenes must flow into one another with natural transitions, one consistent tone, and no fragmented or repetitive descriptions.',
     'Each scene must meet its word budget. Never return an abbreviated summary when a full scene is requested.',
+    'The property photos are the only source of truth. Never invent rooms, furniture, fixtures, structures, views or finishes that are not visible in them.',
+    REFERENCE_LOCK_RULES,
     'Return ONLY valid JSON. No markdown fences, no commentary.',
   ].join(' ');
 
@@ -224,7 +362,7 @@ function buildMessages({ property, agent, options = {} }) {
             .filter(Boolean)
             .join(', ') || 'none'} — approved images: ${(Array.isArray(scene.labels) ? scene.labels : []).map((label) => clean(label, 60)).filter(Boolean).join(', ') || 'none'} (photo indexes: ${(Array.isArray(scene.photoIndexes) ? scene.photoIndexes : [scene.photoIndex]).filter((n) => Number.isInteger(Number(n))).join(', ') || 'none'})`;
         })
-        .join('\n')}\nWrite each scene for the room shown and set photoIndex to that scene's first approved photo index. Keep the approved scenes, rooms, durations, categories and photo groups exactly as given. Do not merge unrelated room categories into one scene. If the approved order differs from a perfect exterior-to-interior flow, use the narration to bridge the spaces so the tour still feels continuous and progressive. The final scene must land the summary and call to action.`
+        .join('\n')}\nWrite each scene for the room shown and set photoIndex to that scene's first approved photo index. Keep the approved scenes, rooms, durations, categories and photo groups exactly as given. Do not merge unrelated room categories into one scene. Name every approved image label in that scene's visualPrompt. If the approved order differs from a perfect exterior-to-interior flow, use the narration to bridge the spaces so the tour still feels continuous and progressive. The final scene must land the summary and call to action.`
     : '';
 
   const singleScene = focus ? ' — regenerate exactly one scene' : '';
@@ -241,6 +379,12 @@ The property images have already been analysed; their labels are listed under AV
 VIDEO STYLE — ${styleGuide.label.toUpperCase()}
 ${styleGuide.direction}
 
+INSTRUCTION — ${instructionGuide.label.toUpperCase()}
+${instructionGuide.direction}
+${customInstruction ? `ADDITIONAL USER RULES — must follow:\n${customInstruction}` : ''}
+
+${REFERENCE_LOCK_RULES}
+
 PRESENTER
 ${agentBrief(agent)}
 
@@ -251,18 +395,20 @@ REQUIREMENTS
 - Language: ${language}. Tone: ${tone}.
 - The presenter speaks in first person, directly to the viewer, like a live walkthrough — not a corporate ad read.
 - Make it interactive and conversational: ask the viewer a question, point things out, use natural transitions ("Now, come with me…", "Notice how…", "Picture yourself…").
+- Simulate a real camera operator physically moving through the property. Every scene after the first must explicitly describe the move from the previous space into this one ("moving from the sitting room into the dining room"), so the whole tour reads as one seamless walk.
 - Every scene must highlight at least one concrete selling point taken from the property description/specs. Never invent facts, prices, dimensions or amenities that are not provided.
 - Follow the narrative directive for the walkthrough order: exterior first, then immersive interior spaces, then a closing summary with a clear call to action. Adapt to the rooms that actually exist in the photos and property description.
 - Open with a welcoming exterior establishing shot and close on the strongest final impression — do not end on a random room.
 - Use the analysed photo list below to choose each scene's room. Do not invent rooms that are not present in the photos or property description.
 - Each scene must hand off naturally to the next (a doorway, a sightline, a shared material or a change in mood). Avoid repeating the same adjectives, phrases or selling points across scenes.
+- Strict anchoring: describe only furniture, fixtures, finishes, structures, views and amenities that are actually visible in the approved reference photos. No virtual staging, no imagined decor, no architectural changes, no "AI showroom" look.
 ${imageBrief}
 ${sceneBrief}
 ${lengthRule}
 - Each scene must fill its full word budget with useful detail, not filler. A 20-second scene needs roughly 48 words, a 10-second scene roughly 24, and a 4-second scene roughly 10.
 - Do not include stage directions, emojis, scene labels or markdown inside narration.
-- visualPrompt: a cinematic camera direction for an image-to-video model. Describe motion only (slow push-in, gentle pan, rack focus), the room, light and mood. Do not mention people unless the scene is the presenter speaking to camera. No on-screen text, captions, logos or watermarks.
-- camera: a short shot label (e.g. "slow dolly-in", "handheld walk-through").
+- visualPrompt: a cinematic camera direction for an image-to-video model. Explicitly name every approved reference image/category for this scene (for example, "the kitchen island and cabinetry shown in the Kitchen reference"). Describe the camera operator physically moving through the space and transitioning from the previous room. Describe only visible motion, room, light and mood. Do not add furniture, fixtures, structures, views or finishes that are not visible in the reference photos. No virtual staging, on-screen text, captions, logos or watermarks. Do not mention people unless the scene is the presenter speaking to camera.
+- camera: a short camera-operator move label (e.g. "handheld walk from hallway into living room").
 - duration: integer seconds between 4 and 30.
 
 ${transcript ? `The presenter already recorded this narration. Keep the script aligned to it and reuse its wording where possible:\n"""${transcript}"""` : ''}
@@ -378,8 +524,8 @@ function mockScenes(property = {}, { sceneCount = 6, duration = 8, imagePlan = [
       photoIndex: imagePlan.length ? index % imagePlan.length : null,
       photoLabel: room,
       narration,
-      visualPrompt: `Cinematic real-estate shot of the ${room.toLowerCase()}, slow push-in with gentle parallax, soft natural light, elegant high-end listing photography, no people, no text overlays.`,
-      camera: index === 0 ? 'slow establishing push-in' : index % 2 ? 'gentle pan' : 'slow push-in',
+      visualPrompt: `A real camera operator walks through the ${room.toLowerCase()} with a handheld camera, slow push-in and natural parallax, soft available light, photorealistic documentary real-estate footage. Approved reference image: ${room}. Show only the furniture, fixtures, finishes, structures and views visible in the reference photo — no virtual staging, no invented decor, no added people or text overlays.`,
+      camera: index === 0 ? 'handheld establishing walk-in' : 'handheld walk-through',
       duration: Math.min(30, Math.max(4, Number(duration) || 8)),
     };
   });
@@ -439,11 +585,16 @@ async function generateScript({ property, agent, options = {} }) {
       scenes[0].duration = focusDuration;
     }
     const fitted = applyFocus(scenes, focus, imagePlan);
-    return enforceNarrationLengths(fitted, {
+    const locked = enforceReferenceLock(fitted, {
+      scenePlan: focus ? [] : scenePlan,
+      imagePlan,
+    });
+    return enforceNarrationLengths(locked, {
       property,
       style: styleKey,
       scenePlan: focus ? [] : scenePlan,
       duration: focus ? focusDuration : duration,
+      closing: !focus,
     });
   };
 
@@ -467,11 +618,16 @@ async function generateScript({ property, agent, options = {} }) {
     });
     const parsed = openrouter.parseJsonLoose(result.content);
     const fitted = applyFocus(normalizeScenes(parsed, { sceneCount, duration, imagePlan }), focus, imagePlan).slice(0, focus ? 1 : undefined);
-    const scenes = enforceNarrationLengths(fitted, {
+    const locked = enforceReferenceLock(fitted, {
+      scenePlan: focus ? [] : scenePlan,
+      imagePlan,
+    });
+    const scenes = enforceNarrationLengths(locked, {
       property,
       style: styleKey,
       scenePlan: focus ? [] : scenePlan,
       duration: focus ? focusDuration : duration,
+      closing: !focus,
     });
     return {
       title: clean(parsed?.title, 200) || '',
@@ -502,8 +658,10 @@ module.exports = {
   propertyBrief,
   agentBrief,
   enforceNarrationLengths,
+  enforceReferenceLock,
   wordBudget,
   countWords,
   STYLE_GUIDES,
+  INSTRUCTION_PRESETS,
   DEFAULT_ROOMS,
 };

@@ -403,6 +403,18 @@ p { margin: 0; }
 .config-grid .field { gap: 4px; }
 .config-grid .field.full { grid-column: 1 / -1; }
 .config-grid .hint { line-height: 1.35; }
+.locked-field { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-2); color: var(--muted); font-size: 12px; }
+.locked-field svg { width: 13px; height: 13px; }
+.instruction-panel { grid-column: 1 / -1; }
+.instruction-panel details { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); }
+.instruction-panel summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; cursor: pointer; font-size: 12px; font-weight: 600; color: var(--ink-2); list-style: none; }
+.instruction-panel summary::-webkit-details-marker { display: none; }
+.instruction-panel summary::after { content: '▾'; font-size: 10px; color: var(--faint); transition: transform 0.15s; }
+.instruction-panel details[open] summary::after { transform: rotate(180deg); }
+.instruction-panel summary .tiny { margin-left: auto; }
+.instruction-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 12px; padding: 0 12px 12px; }
+.instruction-body .field { gap: 4px; }
+@media (max-width: 640px) { .instruction-body { grid-template-columns: 1fr; } }
 
 /* ── Final plan review ────────────────────────────────────────────── */
 .plan-review { border: 1.5px solid var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }

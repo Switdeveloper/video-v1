@@ -212,11 +212,13 @@ export const DEFAULT_PREFS = {
   duration: 8,
   tone: 'warm, confident, conversational luxury host',
   presenterMode: true,
-  resolution: '720p',
+  resolution: '480p',
   aspectRatio: '16:9',
   concurrency: 1,
   videoStyle: 'walkthrough',
   voiceProvider: 'auto',
+  instructionPreset: 'default',
+  instructionCustom: '',
 };
 
 export async function getAppSettings() {
@@ -447,6 +449,7 @@ const ICONS = {
   wand: '<path d="m4 20 11-11M14 4l1 2 2 1-2 1-1 2-1-2-2-1 2-1z"/><path d="M18 12l.7 1.4 1.4.6-1.4.6L18 16l-.7-1.4-1.4-.6 1.4-.6z"/>',
   layers: '<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/><path d="m3 17 9 5 9-5"/>',
   key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 8-8M17 6l3 3M14 9l2 2"/>',
+  lock: '<rect x="4.5" y="10" width="15" height="10.5" rx="2"/><path d="M8 10V7.5a4 4 0 0 1 8 0V10"/>',
   logout: '<path d="M14 4h5a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-5"/><path d="M10 8l-4 4 4 4M6 12h9"/>',
   search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/>',
   x: '<path d="M6 6l12 12M18 6 6 18"/>',

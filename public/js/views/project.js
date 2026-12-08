@@ -73,10 +73,16 @@ const STYLE_PRESETS = {
   },
 };
 
-const VOICE_PROVIDER_OPTIONS = [
-  { value: 'auto', label: 'Auto — presenter clone, then studio voice' },
-  { value: 'presenter', label: 'Presenter clone (ElevenLabs)' },
-  { value: 'studio', label: 'Studio voice (ElevenLabs)' },
+// Render resolution is locked across the product.
+const LOCKED_RESOLUTION = '480p';
+
+// Fallback instruction presets, mirroring server/script.js. The server sends the
+// authoritative list through /api/config, but this keeps the UI usable offline.
+const INSTRUCTION_FALLBACK = [
+  { value: 'default', label: 'Default walkthrough', hint: 'The existing behaviour: warm, guided and conversational.' },
+  { value: 'documentary', label: 'Documentary operator', hint: 'Calm, factual and observational, like a real site visit.' },
+  { value: 'luxury', label: 'Luxury editorial', hint: 'Elevated, sensory magazine writing that still stays truthful.' },
+  { value: 'social', label: 'Short-form social', hint: 'Punchy, high-retention pacing for reels and short clips.' },
 ];
 
 function isDefaultTitle(title) {
@@ -114,6 +120,10 @@ export default async function render(root, params) {
   const prefs = await getAppSettings();
   project.script.settings = { ...prefs, ...(project.script.settings || {}) };
   if (!project.script.settings.concurrency) project.script.settings.concurrency = 1;
+  // Rendering resolution is locked to 480p for every tour.
+  project.script.settings.resolution = LOCKED_RESOLUTION;
+  project.script.settings.instructionPreset = project.script.settings.instructionPreset || 'default';
+  project.script.settings.instructionCustom = project.script.settings.instructionCustom || '';
 
   let properties = await dbGetAllSafe('properties');
   let agents = await dbGetAllSafe('agents');
@@ -335,6 +345,22 @@ export default async function render(root, params) {
 
   function stylePreset(value = project.script.settings.videoStyle) {
     return STYLE_PRESETS[value] || STYLE_PRESETS.walkthrough;
+  }
+
+  function instructionOptions() {
+    const fromServer = Array.isArray(config?.models?.script?.instructions) ? config.models.script.instructions : [];
+    const list = fromServer.length ? fromServer : INSTRUCTION_FALLBACK;
+    const seen = new Set();
+    return list.filter((option) => {
+      if (!option?.value || seen.has(option.value)) return false;
+      seen.add(option.value);
+      return true;
+    });
+  }
+
+  function instructionPreset(value = project.script.settings.instructionPreset) {
+    const list = instructionOptions();
+    return list.find((option) => option.value === value) || list[0] || INSTRUCTION_FALLBACK[0];
   }
 
   // The selected AI voice provider resolves to a concrete ElevenLabs voice ID.
@@ -939,6 +965,8 @@ export default async function render(root, params) {
           language: settings.language,
           tone: settings.tone,
           style: settings.videoStyle || 'walkthrough',
+          instructionPreset: settings.instructionPreset || 'default',
+          instructionCustom: settings.instructionCustom || '',
           model: scene.model || settings.scriptModel || config?.models?.script?.model || undefined,
           imagePlan: plan,
           focus: {
@@ -1016,6 +1044,8 @@ export default async function render(root, params) {
           language: settings.language,
           tone: settings.tone,
           style: settings.videoStyle || 'walkthrough',
+          instructionPreset: settings.instructionPreset || 'default',
+          instructionCustom: settings.instructionCustom || '',
           model: settings.scriptModel || config?.models?.script?.model || undefined,
           imagePlan: plan,
           scenePlan,
@@ -1509,6 +1539,7 @@ export default async function render(root, params) {
     const categoryList = availableCategories();
     const style = stylePreset();
     const voice = voiceProviderInfo();
+    const instruction = instructionPreset();
 
     const assignedFor = (scene) => scenePhotoList(scene).filter((i) => photos[i]);
 
@@ -1638,19 +1669,35 @@ export default async function render(root, params) {
             <span class="hint">${esc(style.hint)}</span>
           </label>
           <label class="field">
-            <span class="label">Default resolution</span>
-            <select class="select" data-setting="resolution">
-              ${['480p', '720p', '1080p'].map((r) => `<option value="${esc(r)}" ${settings.resolution === r ? 'selected' : ''}>${esc(r)}</option>`).join('')}
-            </select>
-            <span class="hint">Applied to every rendered clip.</span>
+            <span class="label">Rendering resolution</span>
+            <div class="locked-field" title="Rendering resolution is locked across VITOUR">
+              ${icon('lock')} <span class="mono">${esc(LOCKED_RESOLUTION)}</span>
+              <span class="tiny faint">locked</span>
+            </div>
+            <span class="hint">Every clip renders at 480p for faster, lower-cost output.</span>
           </label>
-          <label class="field">
-            <span class="label">AI voice provider</span>
-            <select class="select" data-setting="voiceProvider">
-              ${VOICE_PROVIDER_OPTIONS.map((option) => `<option value="${esc(option.value)}" ${(settings.voiceProvider || 'auto') === option.value ? 'selected' : ''}>${esc(option.label)}</option>`).join('')}
-            </select>
-            <span class="hint">${voice.configured ? `Using ${esc(voice.label)}.` : 'No voice is ready yet — add an ElevenLabs key or clone the presenter voice.'}</span>
-          </label>
+          <div class="instruction-panel full">
+            <details ${settings.instructionPreset !== 'default' || settings.instructionCustom ? 'open' : ''}>
+              <summary>
+                <span class="flex" style="gap:6px;align-items:center">${icon('edit')} Instruction</span>
+                <span class="tiny faint">${esc(instruction.label)}${settings.instructionCustom ? ' · custom rules' : ''}</span>
+              </summary>
+              <div class="instruction-body">
+                <label class="field">
+                  <span class="label">Behavior preset</span>
+                  <select class="select" data-setting="instructionPreset">
+                    ${instructionOptions().map((option) => `<option value="${esc(option.value)}" ${(settings.instructionPreset || 'default') === option.value ? 'selected' : ''}>${esc(option.label)}</option>`).join('')}
+                  </select>
+                  <span class="hint">${esc(instruction.hint)}</span>
+                </label>
+                <label class="field">
+                  <span class="label">Custom behavioral rules</span>
+                  <textarea class="textarea" rows="3" data-setting="instructionCustom" placeholder="Add rules on top of the preset, e.g. always mention the north-facing light and never use the word “stunning”.">${esc(settings.instructionCustom || '')}</textarea>
+                  <span class="hint">Optional. These rules are added to the preset and applied to every generated scene.</span>
+                </label>
+              </div>
+            </details>
+          </div>
           <label class="field">
             <span class="label">Number of scenes</span>
             <input class="input" type="number" min="1" max="12" value="${esc(settings.sceneCount)}" data-setting="sceneCount" />
@@ -1671,7 +1718,7 @@ export default async function render(root, params) {
           </label>
           <label class="field full">
             <span class="label">Script AI model</span>
-            <input class="input mono" list="script-model-options" data-setting="scriptModel" value="${esc(settings.scriptModel || config?.models?.script?.model || '')}" placeholder="openrouter/free" />
+            <input class="input mono" list="script-model-options" data-setting="scriptModel" value="${esc(settings.scriptModel || config?.models?.script?.model || '')}" placeholder="${esc(config?.models?.script?.model || 'anthropic/claude-sonnet-5')}" />
             <datalist id="script-model-options">${modelOptions.map((id) => `<option value="${esc(id)}"></option>`).join('')}</datalist>
             <span class="hint">Used for script generation. Leave blank to use the admin default.</span>
           </label>
@@ -1773,7 +1820,7 @@ export default async function render(root, params) {
         <div class="scene-tools">
           <label class="field">
             <span class="label">Script AI for this clip</span>
-            <input class="input mono" list="script-model-options" data-scene-field="model" data-scene-id="${scene.id}" value="${esc(scene.model || project.script.settings.scriptModel || config?.models?.script?.model || '')}" placeholder="openrouter/free" />
+            <input class="input mono" list="script-model-options" data-scene-field="model" data-scene-id="${scene.id}" value="${esc(scene.model || project.script.settings.scriptModel || config?.models?.script?.model || '')}" placeholder="${esc(config?.models?.script?.model || 'anthropic/claude-sonnet-5')}" />
           </label>
           <div class="field">
             <span class="label">Clip actions</span>
@@ -2789,7 +2836,7 @@ export default async function render(root, params) {
       return;
     }
 
-    const selectSetting = e.target.closest('[data-setting="videoStyle"], [data-setting="voiceProvider"], [data-setting="resolution"]');
+    const selectSetting = e.target.closest('[data-setting="videoStyle"], [data-setting="instructionPreset"]');
     if (selectSetting) {
       const key = selectSetting.dataset.setting;
       project.script.settings[key] = selectSetting.value;
