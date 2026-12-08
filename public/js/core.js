@@ -215,6 +215,8 @@ export const DEFAULT_PREFS = {
   resolution: '720p',
   aspectRatio: '16:9',
   concurrency: 1,
+  videoStyle: 'walkthrough',
+  voiceProvider: 'auto',
 };
 
 export async function getAppSettings() {

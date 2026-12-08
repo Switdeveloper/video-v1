@@ -57,6 +57,28 @@ const ANALYSIS_FALLBACK_LABELS = [
   'Bathroom', 'Backyard', 'Hallway', 'Office', 'Balcony', 'Garage', 'Pool', 'Staircase', 'Toilet', 'Interior',
 ];
 
+// Script Studio presets. Keys match server/script.js STYLE_GUIDES.
+const STYLE_PRESETS = {
+  walkthrough: {
+    label: 'Walkthrough',
+    hint: 'Immersive guided tour — exterior to interior to closing summary.',
+  },
+  'sales-pitch': {
+    label: 'Sales pitch',
+    hint: 'Benefit-led, persuasive and urgent, with a strong call to action.',
+  },
+  rental: {
+    label: 'Rental',
+    hint: 'Practical move-in and investment focus with location convenience.',
+  },
+};
+
+const VOICE_PROVIDER_OPTIONS = [
+  { value: 'auto', label: 'Auto — presenter clone, then studio voice' },
+  { value: 'presenter', label: 'Presenter clone (ElevenLabs)' },
+  { value: 'studio', label: 'Studio voice (ElevenLabs)' },
+];
+
 function isDefaultTitle(title) {
   const value = String(title || '').trim();
   return !value || value === 'Untitled tour';
@@ -116,6 +138,7 @@ export default async function render(root, params) {
     analysisProgress: null,
     scriptReview: false,
     dragPhoto: null,
+    editingClip: null,
     scriptModels: [],
   };
 
@@ -308,6 +331,49 @@ export default async function render(root, params) {
     }
     const rank = (label) => WALKTHROUGH_RANK.get(String(label).toLowerCase()) ?? WALKTHROUGH_ORDER.length;
     return labels.sort((a, b) => rank(a) - rank(b));
+  }
+
+  function stylePreset(value = project.script.settings.videoStyle) {
+    return STYLE_PRESETS[value] || STYLE_PRESETS.walkthrough;
+  }
+
+  // The selected AI voice provider resolves to a concrete ElevenLabs voice ID.
+  // Auto prefers the presenter clone so the tour keeps the presenter's accent.
+  function voiceProviderInfo() {
+    const mode = project.script.settings.voiceProvider || 'auto';
+    const agent = currentAgent();
+    const presenterVoice = agent?.voiceId || '';
+    const studioVoice = config?.models?.voice?.voiceId || '';
+    const presenterLabel = presenterVoice
+      ? `ElevenLabs · ${agent?.voiceClone?.status === 'cloned' ? 'cloned presenter voice' : 'presenter voice'}`
+      : 'Presenter voice not ready';
+    if (mode === 'presenter') {
+      return { mode, provider: 'ElevenLabs', modeLabel: 'Presenter clone', label: presenterLabel, voiceId: presenterVoice, configured: Boolean(presenterVoice) };
+    }
+    if (mode === 'studio') {
+      return { mode, provider: 'ElevenLabs', modeLabel: 'Studio voice', label: 'ElevenLabs · studio voice', voiceId: studioVoice, configured: Boolean(studioVoice) };
+    }
+    return {
+      mode: 'auto',
+      provider: 'ElevenLabs',
+      modeLabel: 'Auto',
+      label: presenterVoice ? presenterLabel : 'ElevenLabs · studio voice',
+      voiceId: presenterVoice || studioVoice,
+      configured: Boolean(presenterVoice || studioVoice),
+    };
+  }
+
+  // Every category present in the property photos, ordered by walkthrough priority.
+  function availableCategories() {
+    return categorizedImages().map(([label, items]) => ({ label, count: items.length }));
+  }
+
+  function categoryPhotoIndexes(label) {
+    const photos = currentProperty()?.photos || [];
+    const target = String(label || '').toLowerCase();
+    return photos
+      .map((_, index) => index)
+      .filter((index) => String(propertyPhotoLabel(index)).toLowerCase() === target);
   }
 
   function ensureImageAnalysisRows(photos = []) {
@@ -523,6 +589,23 @@ export default async function render(root, params) {
       await save();
       refreshGenerationUI();
     },
+
+    // Render one clip without touching the rest of the queue. Used by the
+    // per-card Generate button so a single scene can be re-rendered cheaply.
+    async submitOne(sceneId) {
+      const scene = scenes().find((s) => s.id === sceneId);
+      if (!scene) return false;
+      delete project.clips[sceneId];
+      project.paused = false;
+      project.autoRun = false;
+      state.startedToast = false;
+      await save();
+      await this.submit(scene);
+      this.ensureTimer();
+      await this.tick();
+      paint();
+      return true;
+    },
   };
 
   // Stop generation polling when leaving the view.
@@ -631,10 +714,6 @@ export default async function render(root, params) {
   }
 
   // ── AI voiceover (ElevenLabs) ───────────────────────────────────────
-  function ttsVoiceId() {
-    return currentAgent()?.voiceId || config?.models?.voice?.voiceId || '';
-  }
-
   async function applyServerAudio(scene, media, duration, source) {
     project.audio[scene.id] = {
       mediaId: media.id,
@@ -661,10 +740,12 @@ export default async function render(root, params) {
     paintStepBodyOnly();
     try {
       const agent = currentAgent();
-      const delivery = agent?.voiceId && agent.voiceSettings ? agent.voiceSettings : null;
+      const voice = voiceProviderInfo();
+      // Accent/delivery tuning only applies when the presenter clone is used.
+      const delivery = voice.mode !== 'studio' && agent?.voiceId && agent.voiceSettings ? agent.voiceSettings : null;
       const result = await api.tts({
         text,
-        voiceId: ttsVoiceId() || undefined,
+        voiceId: voice.voiceId || undefined,
         modelId: config?.models?.voice?.model || undefined,
         stability: delivery?.stability,
         similarityBoost: delivery?.similarityBoost,
@@ -702,17 +783,12 @@ export default async function render(root, params) {
       return toast('Every scene already has narration. Use “AI voice from script” on a scene to replace it.', 'info', 6000);
     }
     const live = Boolean(config?.models?.voice?.configured) && !config?.models?.voice?.mockMode;
+    const voice = voiceProviderInfo();
 
     const ok = await confirmDialog({
       title: live ? `Generate ${targets.length} AI voice clip${targets.length === 1 ? '' : 's'}?` : 'Generate mock voice tracks?',
       message: live
-        ? `ElevenLabs will synthesize ${targets.length} scene${targets.length === 1 ? '' : 's'} using ${
-            currentAgent()?.voiceClone?.status === 'cloned'
-              ? `${currentAgent().name}'s cloned voice`
-              : currentAgent()?.voiceId
-                ? `${currentAgent().name}'s voice`
-                : 'the studio default voice'
-          }. Each clip is billed by ElevenLabs.`
+        ? `ElevenLabs will synthesize ${targets.length} scene${targets.length === 1 ? '' : 's'} using ${voice.label} (${voice.modeLabel} mode). Each clip is billed by ElevenLabs.`
         : 'No ElevenLabs key is configured, so silent placeholder tracks will be created. Add a key in the admin console for real narration.',
       confirmLabel: live ? 'Generate voice' : 'Create placeholders',
     });
@@ -862,6 +938,7 @@ export default async function render(root, params) {
           duration: scene.duration || settings.duration,
           language: settings.language,
           tone: settings.tone,
+          style: settings.videoStyle || 'walkthrough',
           model: scene.model || settings.scriptModel || config?.models?.script?.model || undefined,
           imagePlan: plan,
           focus: {
@@ -869,6 +946,7 @@ export default async function render(root, params) {
             room: scene.room,
             narration: scene.narration,
             photoIndex: scene.photoIndex,
+            duration: scene.duration || settings.duration,
           },
         },
       });
@@ -924,6 +1002,8 @@ export default async function render(root, params) {
           photoIndex: indexes[0] != null ? indexes[0] : (scene.photoIndex ?? null),
           photoIndexes: indexes,
           labels: indexes.map((i) => plan[i]?.label || propertyPhotoLabel(i)),
+          categories: sceneCategories(indexes),
+          duration: clamp(scene.duration || settings.duration, 4, 30),
         };
       });
 
@@ -935,6 +1015,7 @@ export default async function render(root, params) {
           duration: settings.duration,
           language: settings.language,
           tone: settings.tone,
+          style: settings.videoStyle || 'walkthrough',
           model: settings.scriptModel || config?.models?.script?.model || undefined,
           imagePlan: plan,
           scenePlan,
@@ -952,11 +1033,7 @@ export default async function render(root, params) {
       const nextScenes = Array.from({ length: total }, (_, index) => {
         const s = aiScenes[index] || {};
         const planned = previous[index] || {};
-        const plannedIndexes = (Array.isArray(planned.photoIndexes) && planned.photoIndexes.length
-          ? planned.photoIndexes
-          : planned.photoIndex != null
-            ? [planned.photoIndex]
-            : []).filter((i) => plan[i]);
+        const plannedIndexes = scenePhotoList(planned).filter((i) => plan[i]);
         const aiPhotoIndex = Number.isInteger(Number(s.photoIndex))
           ? clamp(Number(s.photoIndex), 0, Math.max(0, plan.length - 1))
           : (plan.length ? index % plan.length : null);
@@ -1429,13 +1506,11 @@ export default async function render(root, params) {
     const photos = property?.photos || [];
     const modelOptions = [...new Set([settings.scriptModel || config?.models?.script?.model || '', ...state.scriptModels.map((m) => m.id)])].filter(Boolean);
     const hasScript = list.some((s) => String(s.narration || '').trim());
+    const categoryList = availableCategories();
+    const style = stylePreset();
+    const voice = voiceProviderInfo();
 
-    const assignedFor = (scene) =>
-      (Array.isArray(scene.photoIndexes) && scene.photoIndexes.length
-        ? scene.photoIndexes
-        : scene.photoIndex != null
-          ? [scene.photoIndex]
-          : []).filter((i) => photos[i]);
+    const assignedFor = (scene) => scenePhotoList(scene).filter((i) => photos[i]);
 
     const matrix = photos.length
       ? `<div class="plan-matrix">
@@ -1454,6 +1529,17 @@ export default async function render(root, params) {
                   ? cats.map((label) => `<span class="scene-cat">${esc(label)}</span>`).join('')
                   : `<span class="tiny faint">No categories yet</span>`}
               </div>
+              <div class="plan-scene-category-controls">
+                <span class="tiny muted">Reference categories</span>
+                <div class="cat-toggle-list">
+                  ${categoryList.map(({ label, count }) => {
+                    const indexes = categoryPhotoIndexes(label);
+                    const active = indexes.length > 0 && indexes.every((i) => assigned.includes(i));
+                    const partial = !active && indexes.some((i) => assigned.includes(i));
+                    return `<button type="button" class="cat-toggle ${active ? 'on' : ''} ${partial ? 'partial' : ''}" data-scene-category="${scene.id}" data-category-label="${esc(label)}" aria-pressed="${active}" title="${active ? `Remove all ${esc(label)} images from this scene` : `Assign all ${count} ${esc(label)} image${count === 1 ? '' : 's'} to this scene`}">${esc(label)} <span>${count}</span></button>`;
+                  }).join('')}
+                </div>
+              </div>
               <div class="plan-scene-strip ${assigned.length ? '' : 'empty'}" data-plan-drop="${scene.id}">
                 ${assigned.length
                   ? assigned.map((i) => `<div class="plan-thumb ${i === scene.photoIndex ? 'primary' : ''}" draggable="true" data-plan-drag="${scene.id}:${i}" data-photo-index="${i}" title="Drag to another scene">
@@ -1466,7 +1552,7 @@ export default async function render(root, params) {
                         <option value="__remove__">Remove</option>
                       </select>
                     </div>`).join('')
-                  : `<div class="plan-empty">Drop an image here, or add one below.</div>`}
+                  : `<div class="plan-empty">Drop an image here, or toggle a category above.</div>`}
               </div>
               <div class="plan-scene-add">
                 <select class="select select-sm" data-scene-photo-add="${scene.id}" aria-label="Add image to scene ${index + 1}">
@@ -1484,7 +1570,7 @@ export default async function render(root, params) {
           <div class="between wrap" style="gap:12px;align-items:flex-start">
             <div>
               <h3 style="margin:0;font-size:16px">Final review</h3>
-              <p class="small muted" style="margin:4px 0 0">${list.length} scene${list.length === 1 ? '' : 's'} · ${esc(settings.duration)}s each · ${photos.length} property image${photos.length === 1 ? '' : 's'} available. Confirm the scene groups, then generate the script.</p>
+              <p class="small muted" style="margin:4px 0 0">${list.length} scene${list.length === 1 ? '' : 's'} · ${esc(settings.duration)}s each · ${esc(style.label)} style · ${esc(voice.label)} · ${photos.length} property image${photos.length === 1 ? '' : 's'} available. Confirm the scene groups, then generate the script.</p>
             </div>
             <div class="flex wrap" style="gap:8px">
               <button class="btn" data-cancel-review>${icon('left')} Back to editing</button>
@@ -1522,7 +1608,7 @@ export default async function render(root, params) {
       <div class="between wrap" style="align-items:flex-start;gap:14px">
         <div>
           <h2 class="wizard-title">Script studio</h2>
-          <p class="wizard-desc" style="margin-bottom:0">Set the scene count and duration, review the auto-assigned image groups, then confirm the plan before generating the script.</p>
+          <p class="wizard-desc" style="margin-bottom:0">Set the global tour configuration, pre-assign the exact reference categories for every scene, then review the plan before generating the script.</p>
         </div>
         <div class="flex wrap" style="gap:8px">
           ${state.scriptReview
@@ -1531,35 +1617,65 @@ export default async function render(root, params) {
         </div>
       </div>
 
-      <div class="gen-toolbar mt-3">
-        <label class="field" style="min-width:110px">
-          <span class="label">Number of scenes</span>
-          <input class="input" type="number" min="1" max="12" value="${esc(settings.sceneCount)}" data-setting="sceneCount" />
-        </label>
-        <label class="field" style="min-width:120px">
-          <span class="label">Seconds / scene</span>
-          <input class="input" type="number" min="4" max="30" value="${esc(settings.duration)}" data-setting="duration" />
-        </label>
-        <label class="field grow" style="min-width:150px">
-          <span class="label">Language</span>
-          <input class="input" value="${esc(settings.language)}" data-setting="language" />
-        </label>
-        <label class="field grow" style="min-width:220px">
-          <span class="label">Tone</span>
-          <input class="input" value="${esc(settings.tone)}" data-setting="tone" />
-        </label>
-        <label class="field" style="min-width:130px">
-          <span class="label">Resolution</span>
-          <select class="select" data-setting="resolution">
-            ${['480p', '720p', '1080p'].map((r) => `<option ${settings.resolution === r ? 'selected' : ''}>${r}</option>`).join('')}
-          </select>
-        </label>
-        <label class="field grow" style="min-width:260px">
-          <span class="label">Script AI model</span>
-          <input class="input mono" list="script-model-options" data-setting="scriptModel" value="${esc(settings.scriptModel || config?.models?.script?.model || '')}" placeholder="openrouter/free" />
-          <datalist id="script-model-options">${modelOptions.map((id) => `<option value="${esc(id)}"></option>`).join('')}</datalist>
-          <span class="hint">Used for script generation. Leave blank to use the admin default.</span>
-        </label>
+      <div class="card card-pad script-config mt-3">
+        <div class="between wrap" style="gap:10px;align-items:flex-start">
+          <div>
+            <h3 style="margin:0;font-size:16px">Global configuration</h3>
+            <p class="small muted" style="margin:4px 0 0">These settings apply to every scene and clip in this tour. Duration controls the narration word budget, and the style preset shapes the writing and visual direction.</p>
+          </div>
+          <div class="flex wrap" style="gap:6px">
+            <span class="chip">${icon('video')} ${esc(style.label)}</span>
+            <span class="chip">${icon('mic')} ${esc(voice.label)}</span>
+            <span class="chip">${esc(settings.resolution)}</span>
+          </div>
+        </div>
+        <div class="config-grid mt-3">
+          <label class="field">
+            <span class="label">Video style</span>
+            <select class="select" data-setting="videoStyle">
+              ${Object.entries(STYLE_PRESETS).map(([value, preset]) => `<option value="${esc(value)}" ${(settings.videoStyle || 'walkthrough') === value ? 'selected' : ''}>${esc(preset.label)}</option>`).join('')}
+            </select>
+            <span class="hint">${esc(style.hint)}</span>
+          </label>
+          <label class="field">
+            <span class="label">Default resolution</span>
+            <select class="select" data-setting="resolution">
+              ${['480p', '720p', '1080p'].map((r) => `<option value="${esc(r)}" ${settings.resolution === r ? 'selected' : ''}>${esc(r)}</option>`).join('')}
+            </select>
+            <span class="hint">Applied to every rendered clip.</span>
+          </label>
+          <label class="field">
+            <span class="label">AI voice provider</span>
+            <select class="select" data-setting="voiceProvider">
+              ${VOICE_PROVIDER_OPTIONS.map((option) => `<option value="${esc(option.value)}" ${(settings.voiceProvider || 'auto') === option.value ? 'selected' : ''}>${esc(option.label)}</option>`).join('')}
+            </select>
+            <span class="hint">${voice.configured ? `Using ${esc(voice.label)}.` : 'No voice is ready yet — add an ElevenLabs key or clone the presenter voice.'}</span>
+          </label>
+          <label class="field">
+            <span class="label">Number of scenes</span>
+            <input class="input" type="number" min="1" max="12" value="${esc(settings.sceneCount)}" data-setting="sceneCount" />
+            <span class="hint">1–12 scenes.</span>
+          </label>
+          <label class="field">
+            <span class="label">Seconds / scene</span>
+            <input class="input" type="number" min="4" max="30" value="${esc(settings.duration)}" data-setting="duration" />
+            <span class="hint">Each narration is fitted to ~${Math.round((Number(settings.duration) || 8) * 2.4)} words.</span>
+          </label>
+          <label class="field">
+            <span class="label">Language</span>
+            <input class="input" value="${esc(settings.language)}" data-setting="language" />
+          </label>
+          <label class="field">
+            <span class="label">Tone</span>
+            <input class="input" value="${esc(settings.tone)}" data-setting="tone" />
+          </label>
+          <label class="field full">
+            <span class="label">Script AI model</span>
+            <input class="input mono" list="script-model-options" data-setting="scriptModel" value="${esc(settings.scriptModel || config?.models?.script?.model || '')}" placeholder="openrouter/free" />
+            <datalist id="script-model-options">${modelOptions.map((id) => `<option value="${esc(id)}"></option>`).join('')}</datalist>
+            <span class="hint">Used for script generation. Leave blank to use the admin default.</span>
+          </label>
+        </div>
       </div>
 
       ${mock ? `<div class="callout mock mt-2">${icon('info')} Script generation is running in mock mode. Add an OpenRouter API key in the admin console to write narration with a real model. You can still edit everything manually.</div>` : ''}
@@ -1570,7 +1686,7 @@ export default async function render(root, params) {
             <div class="between wrap" style="gap:10px;align-items:flex-start">
               <div>
                 <h3 style="margin:0;font-size:15px">Scene image groups</h3>
-                <p class="small muted" style="margin:4px 0 0">Images were auto-assigned from the segmentation step. Drag thumbnails between scenes, or use the menus to add, move, or remove references.</p>
+                <p class="small muted" style="margin:4px 0 0">Pre-assign exact reference categories per scene so the AI never groups unrelated rooms. Toggling a category moves all its photos into that scene and out of the others; you can still drag thumbnails or use the menus to fine-tune.</p>
               </div>
               <div class="flex wrap" style="gap:8px">
                 <button class="btn btn-sm" data-add-scene>${icon('plus')} Add scene</button>
@@ -1613,11 +1729,7 @@ export default async function render(root, params) {
     const property = currentProperty();
     const photos = property?.photos || [];
     const photoIndex = propertyPhotoIndex(scene, index);
-    const approved = (Array.isArray(scene.photoIndexes) && scene.photoIndexes.length
-      ? scene.photoIndexes
-      : scene.photoIndex != null
-        ? [scene.photoIndex]
-        : []).filter((i) => photos[i]);
+    const approved = scenePhotoList(scene).filter((i) => photos[i]);
     const categories = sceneCategories(approved);
     const modelOptions = [...new Set([scene.model || project.script.settings.scriptModel || config?.models?.script?.model || '', ...state.scriptModels.map((m) => m.id)])].filter(Boolean);
 
@@ -1696,12 +1808,8 @@ export default async function render(root, params) {
     const ttsReady = config?.features?.tts !== false;
     const ttsLive = Boolean(config?.models?.voice?.configured) && !config?.models?.voice?.mockMode;
     const mic = microphoneStatus();
-    const agent = currentAgent();
-    const voiceName = agent?.voiceId
-      ? agent.voiceClone?.status === 'cloned'
-        ? `${agent.name}'s cloned voice`
-        : `${agent.name}'s voice`
-      : 'the default studio voice';
+    const voice = voiceProviderInfo();
+    const voiceName = voice.label;
     return `
       <div class="between wrap" style="align-items:flex-start;gap:14px">
         <div>
@@ -1841,7 +1949,7 @@ export default async function render(root, params) {
         <div class="grow">
           <div class="between" style="margin-bottom:6px">
             <span class="small" style="font-weight:650" data-gen-count>${stats.done} of ${stats.total} clips complete${stats.failed ? ` · ${stats.failed} failed` : ''}</span>
-            <span class="tiny faint">${esc(project.script.settings.resolution)} · ${esc(project.script.settings.aspectRatio)} · ${esc(project.script.settings.concurrency)} parallel</span>
+            <span class="tiny faint">${esc(project.script.settings.resolution)} · ${esc(project.script.settings.aspectRatio)} · ${esc(project.script.settings.concurrency)} parallel · ${esc(voiceProviderInfo().modeLabel)} voice</span>
           </div>
           <div class="progress-bar"><span data-gen-progress style="width:${stats.percent}%"></span></div>
         </div>
@@ -1868,12 +1976,19 @@ export default async function render(root, params) {
     const property = currentProperty();
     const agent = currentAgent();
     const photos = property?.photos || [];
+    const approved = scenePhotoList(scene).filter((i) => photos[i]);
     const photoIndex = propertyPhotoIndex(scene, index);
     const scenePhoto = photoIndex != null ? photos[photoIndex] : null;
     const preview = presenter ? agent?.image || scenePhoto : scenePhoto || agent?.image;
-    const canCancel = ACTIVE_STATUSES.includes(status);
+    const categories = sceneCategories(approved);
+    const voice = voiceProviderInfo();
+    const editing = state.editingClip === scene.id;
+    const stale = Boolean(clip?.stale);
+    const active = ACTIVE_STATUSES.includes(status);
+    const canCancel = active;
     const canRetry = ['failed', 'nsfw', 'canceled'].includes(status);
     const isMockDone = clip?.mock && status === 'completed' && !clip.videoUrl;
+    const generateLabel = clip?.videoUrl ? 'Regenerate clip' : 'Generate clip';
 
     return `<article class="clip-card" data-clip="${scene.id}">
       <div class="clip-media" style="aspect-ratio:${project.script.settings.aspectRatio === '9:16' ? '9/16' : '16/9'}">
@@ -1886,27 +2001,71 @@ export default async function render(root, params) {
         }
         ${status !== 'pending' ? `<span class="badge ${esc(status)}">${esc(String(status).replace(/_/g, ' '))}</span>` : ''}
         ${clip?.mock ? '<span class="badge mock mockflag">mock</span>' : ''}
+        ${stale ? '<span class="badge stale mockflag" title="Edited after rendering">edited</span>' : ''}
       </div>
       <div class="clip-body">
-        <div class="between" style="align-items:flex-start">
+        <div class="between" style="align-items:flex-start;gap:8px">
           <div class="grow">
             <div class="clip-room truncate">${index + 1}. ${esc(scene.room)}</div>
             <div class="clip-narr">${esc(scene.narration || '')}</div>
           </div>
+          <button class="btn btn-sm btn-icon btn-ghost" data-edit-clip="${scene.id}" aria-pressed="${editing ? 'true' : 'false'}" title="${editing ? 'Close clip editor' : 'Edit clip details'}">${icon(editing ? 'x' : 'edit')}</button>
         </div>
+        ${categories.length
+          ? `<div class="scene-cats clip-cats">${categories.map((label) => `<span class="scene-cat">${esc(label)}</span>`).join('')}</div>`
+          : ''}
         <div class="clip-foot">
           <div class="flex wrap" style="gap:5px">
             <span class="chip">${presenter ? icon('mic') + ' Lip-sync' : icon('video') + ' B-roll'}</span>
             <span class="chip">${esc(scene.duration || 8)}s</span>
+            <span class="chip" title="${esc(voice.label)}">${icon('mic')} ${esc(voice.modeLabel)} · ${esc(voice.provider)}</span>
+            ${stale ? `<span class="chip warn">${icon('refresh')} Needs render</span>` : ''}
           </div>
-          <div class="flex" style="gap:4px">
+          <div class="flex wrap" style="gap:4px">
             ${canCancel ? `<button class="btn btn-sm" data-cancel-job="${scene.id}">Cancel</button>` : ''}
+            <button class="btn btn-sm ${clip?.videoUrl ? '' : 'btn-accent'}" data-generate-clip="${scene.id}" ${active ? 'disabled' : ''}>${icon('sparkles')} ${generateLabel}</button>
             ${canRetry ? `<button class="btn btn-sm" data-retry-scene="${scene.id}">${icon('refresh')} Retry</button>` : ''}
             ${clip?.videoUrl ? `<a class="btn btn-sm btn-icon" href="${esc(clip.videoUrl)}" target="_blank" rel="noopener" title="Open clip">${icon('external')}</a>` : ''}
             ${isMockDone ? '<span class="tiny faint">Simulated render</span>' : ''}
           </div>
         </div>
         ${clip?.error ? `<div class="callout warn mt-2" style="font-size:11px">${icon('alert')} ${esc(clip.error)}</div>` : ''}
+        ${editing
+          ? `<div class="clip-edit">
+              <label class="field">
+                <span class="label">Room</span>
+                <input class="input input-sm" data-clip-field="room" data-clip-id="${scene.id}" value="${esc(scene.room)}" />
+              </label>
+              <label class="field">
+                <span class="label">Narration</span>
+                <textarea class="textarea" rows="3" data-clip-field="narration" data-clip-id="${scene.id}">${esc(scene.narration || '')}</textarea>
+              </label>
+              <label class="field">
+                <span class="label">Visual direction</span>
+                <textarea class="textarea" rows="2" data-clip-field="visualPrompt" data-clip-id="${scene.id}">${esc(scene.visualPrompt || '')}</textarea>
+              </label>
+              <div class="clip-edit-row">
+                <label class="field">
+                  <span class="label">Camera move</span>
+                  <input class="input input-sm" data-clip-field="camera" data-clip-id="${scene.id}" value="${esc(scene.camera || '')}" placeholder="slow dolly-in" />
+                </label>
+                <label class="field" style="max-width:118px">
+                  <span class="label">Seconds</span>
+                  <input class="input input-sm" type="number" min="4" max="30" data-clip-field="duration" data-clip-id="${scene.id}" value="${esc(scene.duration || 8)}" />
+                </label>
+              </div>
+              <div class="field">
+                <span class="label">Primary image <span class="tiny faint">— the clip starts from this reference</span></span>
+                ${approved.length
+                  ? `<div class="clip-edit-images">${approved.map((i) => `<button type="button" class="clip-edit-img ${i === photoIndex ? 'selected' : ''}" data-clip-primary="${scene.id}" data-photo-index="${i}" title="${esc(propertyPhotoLabel(i))}">
+                      <img src="${esc(photos[i])}" alt="" loading="lazy" />
+                      <span>${esc(propertyPhotoLabel(i))}</span>
+                    </button>`).join('')}</div>`
+                  : `<span class="tiny faint">No approved images for this scene.</span>`}
+              </div>
+              <div class="callout info" style="font-size:11px">${icon('info')} Editing marks this clip stale. Use <strong>Regenerate clip</strong> to re-render only this scene.</div>
+            </div>`
+          : ''}
       </div>
     </article>`;
   }
@@ -2001,11 +2160,7 @@ export default async function render(root, params) {
   }
 
   function refreshGenerationUI() {
-    if (state.step === 6) {
-      paint();
-      return;
-    }
-    if (state.step !== 5) return;
+    if (state.step !== 6) return;
 
     const stats = projectStats(project);
     const count = root.querySelector('[data-gen-count]');
@@ -2014,6 +2169,8 @@ export default async function render(root, params) {
     if (progress) progress.style.width = `${stats.percent}%`;
 
     for (const scene of scenes()) {
+      // Never replace the card the user is editing — it would steal focus.
+      if (state.editingClip === scene.id) continue;
       const el = root.querySelector(`[data-clip="${scene.id}"]`);
       if (el) {
         const temp = document.createElement('div');
@@ -2098,11 +2255,14 @@ export default async function render(root, params) {
 
   function scenePhotoList(scene) {
     if (!scene) return [];
-    return (Array.isArray(scene.photoIndexes) && scene.photoIndexes.length
+    // An explicit photoIndexes array is authoritative, even when empty — that
+    // is how a scene records "all of its references were removed".
+    const source = Array.isArray(scene.photoIndexes)
       ? scene.photoIndexes
       : scene.photoIndex != null
         ? [scene.photoIndex]
-        : []).map(Number).filter((n) => Number.isInteger(n) && n >= 0);
+        : [];
+    return source.map(Number).filter((n) => Number.isInteger(n) && n >= 0);
   }
 
   function syncScenePrimary(scene) {
@@ -2124,6 +2284,66 @@ export default async function render(root, params) {
     scene.photoLabel = propertyPhotoLabel(scene.photoIndex);
     await save();
     paintStepBodyOnly();
+  }
+
+  // Toggle an entire reference category for one scene. Assigning a category
+  // removes those photos from every other scene so unrelated rooms cannot be
+  // merged into a single AI scene.
+  async function assignSceneCategory(sceneId, label) {
+    const scene = findScene(sceneId);
+    const indexes = categoryPhotoIndexes(label);
+    if (!scene || !indexes.length) return;
+    const current = scenePhotoList(scene);
+    const wasEmpty = current.length === 0;
+    const allAssigned = indexes.every((i) => current.includes(i));
+    if (allAssigned) {
+      scene.photoIndexes = current.filter((i) => !indexes.includes(i));
+    } else {
+      scenes().forEach((other) => {
+        if (other.id === scene.id) return;
+        const remaining = scenePhotoList(other).filter((i) => !indexes.includes(i));
+        if (remaining.length !== scenePhotoList(other).length) {
+          other.photoIndexes = remaining;
+          syncScenePrimary(other);
+        }
+      });
+      scene.photoIndexes = [...new Set([...current.filter((i) => !indexes.includes(i)), ...indexes])];
+    }
+    syncScenePrimary(scene);
+    if (wasEmpty && scene.photoIndexes.length) scene.room = label;
+    await save();
+    paintStepBodyOnly();
+  }
+
+  async function setClipPrimary(sceneId, index) {
+    const scene = findScene(sceneId);
+    const i = Number(index);
+    const photos = currentProperty()?.photos || [];
+    if (!scene || !Number.isInteger(i) || !photos[i]) return;
+    const approved = scenePhotoList(scene);
+    if (!approved.includes(i)) approved.push(i);
+    scene.photoIndexes = [i, ...approved.filter((n) => n !== i)];
+    scene.photoIndex = i;
+    scene.photoLabel = propertyPhotoLabel(i);
+    if (project.clips[scene.id]) project.clips[scene.id].stale = true;
+    await save();
+    paint();
+  }
+
+  // Render one scene independently from the queue.
+  async function generateSingleClip(sceneId) {
+    const scene = findScene(sceneId);
+    if (!scene) return;
+    if (!String(scene.narration || '').trim()) {
+      state.editingClip = scene.id;
+      paint();
+      return toast('Add narration to this scene before generating its clip.', 'err', 6000);
+    }
+    if (sceneIsPresenter(scene) && !project.audio[scene.id]?.url) {
+      return toast('This is a lip-sync scene. Generate or record narration for it in the Voice step first.', 'info', 8000);
+    }
+    state.editingClip = null;
+    await controller.submitOne(sceneId);
   }
 
   async function removeScenePhoto(sceneId, index) {
@@ -2302,6 +2522,29 @@ export default async function render(root, params) {
     if (e.target.closest('[data-gen-script]')) return generateScript();
     if (e.target.closest('[data-analyze-images]')) return analyzePropertyImages({ force: true });
 
+    const categoryToggle = e.target.closest('[data-scene-category]');
+    if (categoryToggle) {
+      return assignSceneCategory(categoryToggle.dataset.sceneCategory, categoryToggle.dataset.categoryLabel);
+    }
+
+    const clipGenerate = e.target.closest('[data-generate-clip]');
+    if (clipGenerate) return generateSingleClip(clipGenerate.dataset.generateClip);
+
+    const clipEdit = e.target.closest('[data-edit-clip]');
+    if (clipEdit) {
+      const id = clipEdit.dataset.editClip;
+      state.editingClip = state.editingClip === id ? null : id;
+      // Repaint the step body directly: the polling refresh deliberately skips
+      // the card being edited so it never steals focus from an open editor.
+      paintStepBodyOnly();
+      return;
+    }
+
+    const clipPrimary = e.target.closest('[data-clip-primary]');
+    if (clipPrimary) {
+      return setClipPrimary(clipPrimary.dataset.clipPrimary, Number(clipPrimary.dataset.photoIndex));
+    }
+
     const photoPick = e.target.closest('[data-scene-photo-pick]');
     if (photoPick) {
       return assignScenePhoto(photoPick.dataset.scenePhotoPick, Number(photoPick.dataset.photoIndex));
@@ -2479,6 +2722,22 @@ export default async function render(root, params) {
       return;
     }
 
+    const clipField = e.target.closest('[data-clip-field]');
+    if (clipField) {
+      const scene = findScene(clipField.dataset.clipId);
+      if (!scene) return;
+      const key = clipField.dataset.clipField;
+      if (key === 'duration') scene.duration = clamp(clipField.value, 4, 30);
+      else scene[key] = clipField.value;
+      const clip = project.clips[scene.id];
+      if (clip) {
+        clip.stale = true;
+        clip.updatedAt = new Date().toISOString();
+      }
+      saveSoon();
+      return;
+    }
+
     const field = e.target.closest('[data-scene-field]');
     if (field) {
       const scene = findScene(field.dataset.sceneId);
@@ -2527,6 +2786,15 @@ export default async function render(root, params) {
       state.scriptReview = false;
       await save();
       paint();
+      return;
+    }
+
+    const selectSetting = e.target.closest('[data-setting="videoStyle"], [data-setting="voiceProvider"], [data-setting="resolution"]');
+    if (selectSetting) {
+      const key = selectSetting.dataset.setting;
+      project.script.settings[key] = selectSetting.value;
+      await save();
+      paintStepBodyOnly();
       return;
     }
 
