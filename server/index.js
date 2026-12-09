@@ -348,6 +348,7 @@ app.get('/api/config', wrap(async (req, res) => {
           direction: guide.direction,
         })),
         continuity: scriptEngine.CONTINUITY_DIRECTIVE,
+        negativePrompt: scriptEngine.DEFAULT_NEGATIVE_PROMPT,
       },
       imageAnalysis: {
         model: models.imageAnalysis?.model || 'google/gemini-3.5-flash-lite',

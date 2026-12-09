@@ -101,6 +101,8 @@ const STYLE_PROMPT_FALLBACK = {
 };
 const CONTINUITY_FALLBACK =
   'Maintain strict narrative continuity across all scenes. Synthesize every assigned category — from exterior to interior spaces — into a cohesive tour. Each segment must logically transition from the last, explicitly referencing the previous space while describing fluid, continuous camera movements that showcase the entire property.';
+const NEGATIVE_PROMPT_FALLBACK =
+  'No invented furniture, decor, fixtures, structures, views or finishes; no virtual staging; no architectural changes; no people or animals unless the presenter is on camera; no visible camera operator or crew; no text, captions, logos or watermarks; no distorted geometry, flickering, morphing, warped walls or duplicated rooms.';
 
 function isDefaultTitle(title) {
   const value = String(title || '').trim();
@@ -381,6 +383,54 @@ export default async function render(root, params) {
     return config?.models?.script?.continuity || CONTINUITY_FALLBACK;
   }
 
+  function defaultNegatives() {
+    return config?.models?.script?.negativePrompt || NEGATIVE_PROMPT_FALLBACK;
+  }
+
+  function sceneNegatives(scene) {
+    return String(scene?.negatives || '').trim() || defaultNegatives();
+  }
+
+  // Build the full prompt handed to the video agent. It carries every approved
+  // image and category by name, the must-show details and the negative
+  // guardrails, so the renderer has the complete approved brief.
+  function videoPromptFor(scene) {
+    if (!scene) return '';
+    const property = currentProperty();
+    const photos = property?.photos || [];
+    const approved = scenePhotoList(scene).filter((i) => photos[i]);
+    const images = approved.map((i) => propertyPhotoTitle(i));
+    const categories = sceneCategories(approved);
+    const important = String(scene.important || '').trim();
+    const negatives = sceneNegatives(scene);
+    const list = scenes();
+    const index = list.findIndex((item) => item.id === scene.id);
+    const previous = index > 0 ? list[index - 1]?.room : '';
+    const next = index >= 0 && index < list.length - 1 ? list[index + 1]?.room : '';
+    const continuity = [
+      previous ? `Continue the same walkthrough from the ${previous}` : 'Open the tour at this space',
+      next ? `and hand off naturally toward the ${next}` : 'and close the tour here',
+      'keeping the same architecture, finishes, furniture and lighting.',
+    ].join(' ');
+    return [
+      `Cinematic real-estate clip${scene.room ? ` of the ${scene.room}` : ''}${list.length ? ` — scene ${index + 1} of ${list.length}` : ''}.`,
+      images.length ? `Approved reference images — use exactly these individually: ${images.join('; ')}.` : '',
+      categories.length ? `Approved reference categories that must appear: ${categories.join(', ')}.` : '',
+      important ? `Important details that must be visible: ${important}.` : '',
+      scene.visualPrompt ? `Camera and visual direction: ${scene.visualPrompt}` : '',
+      scene.camera ? `Camera move: ${scene.camera}.` : '',
+      continuity,
+      `Negative prompt — never include: ${negatives}.`,
+    ].filter(Boolean).join(' ');
+  }
+
+  function refreshVideoPrompt(scene) {
+    if (!scene) return;
+    root.querySelectorAll(`[data-video-prompt="${scene.id}"]`).forEach((el) => {
+      el.value = videoPromptFor(scene);
+    });
+  }
+
   // The selected AI voice provider resolves to a concrete ElevenLabs voice ID.
   // Auto prefers the presenter clone so the tour keeps the presenter's accent.
   function voiceProviderInfo() {
@@ -606,7 +656,7 @@ export default async function render(root, params) {
           mode: presenter ? 'reference' : 'image',
           image,
           audio: presenter ? audio?.url : undefined,
-          prompt: scene.visualPrompt || `Cinematic real-estate shot of the ${scene.room}, slow push-in, natural light.`,
+          prompt: videoPromptFor(scene),
           duration,
           resolution: project.script.settings.resolution,
           aspectRatio: project.script.settings.aspectRatio,
@@ -985,6 +1035,8 @@ export default async function render(root, params) {
             room: item.room,
             narration: item.narration,
             visualPrompt: item.visualPrompt,
+            important: item.important,
+            negatives: item.negatives,
             camera: item.camera,
             duration: item.duration,
             photoIndex: item.photoIndex,
@@ -1011,6 +1063,8 @@ export default async function render(root, params) {
             room: scene.room,
             narration: scene.narration,
             visualPrompt: scene.visualPrompt,
+            important: scene.important,
+            negatives: sceneNegatives(scene),
             camera: scene.camera,
             photoIndex: scene.photoIndex,
             photoIndexes: scenePhotoList(scene),
@@ -1027,6 +1081,8 @@ export default async function render(root, params) {
       scene.room = next.room || scene.room;
       scene.narration = next.narration || scene.narration;
       scene.visualPrompt = next.visualPrompt || scene.visualPrompt;
+      scene.important = next.important || scene.important;
+      scene.negatives = next.negatives || sceneNegatives(scene);
       scene.camera = next.camera || scene.camera;
       scene.duration = clamp(next.duration || scene.duration, 4, 30);
       if (Number.isInteger(Number(next.photoIndex))) {
@@ -1119,6 +1175,8 @@ export default async function render(root, params) {
           room: planned.room || s.room || `Scene ${index + 1}`,
           narration: s.narration || planned.narration || '',
           visualPrompt: s.visualPrompt || planned.visualPrompt || '',
+          important: s.important || planned.important || '',
+          negatives: s.negatives || planned.negatives || defaultNegatives(),
           camera: s.camera || planned.camera || 'slow push-in',
           photoIndex,
           photoIndexes,
@@ -1430,6 +1488,8 @@ export default async function render(root, params) {
         room: keep ? (prev.room || label) : label,
         narration: prev.narration || '',
         visualPrompt: prev.visualPrompt || '',
+        important: prev.important || '',
+        negatives: prev.negatives || defaultNegatives(),
         camera: prev.camera || 'slow push-in',
         duration: secs,
         presenter: prev.presenter,
@@ -1865,16 +1925,24 @@ export default async function render(root, params) {
             <input class="input mono" list="script-model-options" data-scene-field="model" data-scene-id="${scene.id}" value="${esc(scene.model || project.script.settings.scriptModel || config?.models?.script?.model || '')}" placeholder="${esc(config?.models?.script?.model || 'anthropic/claude-sonnet-5')}" />
           </label>
           <div class="field">
-            <span class="label">Clip actions</span>
+            <span class="label">Script actions</span>
             <div class="flex wrap" style="gap:6px">
               <button class="btn btn-sm" data-copy-scene="${scene.id}">${icon('copy')} Copy</button>
-              <button class="btn btn-sm" data-regenerate-scene="${scene.id}">${icon('refresh')} Regenerate clip</button>
+              <button class="btn btn-sm" data-regenerate-scene="${scene.id}">${icon('refresh')} Regenerate script</button>
             </div>
           </div>
         </div>
+        <label class="field full">
+          <span class="label">Important details <span class="tiny faint">— must appear in the clip</span></span>
+          <textarea class="textarea" rows="2" data-scene-field="important" data-scene-id="${scene.id}" placeholder="White shaker cabinets; stone island; north-facing window…">${esc(scene.important || '')}</textarea>
+        </label>
         <label class="field">
           <span class="label">Visual direction</span>
           <textarea class="textarea" rows="2" data-scene-field="visualPrompt" data-scene-id="${scene.id}" placeholder="Slow push-in, soft window light…">${esc(scene.visualPrompt || '')}</textarea>
+        </label>
+        <label class="field full">
+          <span class="label">Negative prompt <span class="tiny faint">— elements the video agent must avoid</span></span>
+          <textarea class="textarea mono" rows="2" data-scene-field="negatives" data-scene-id="${scene.id}" placeholder="No invented furniture, no people, no text…">${esc(sceneNegatives(scene))}</textarea>
         </label>
         <div class="stack" style="gap:12px">
           <label class="field">
@@ -1886,6 +1954,11 @@ export default async function render(root, params) {
             <input class="input" type="number" min="4" max="30" value="${esc(scene.duration || 8)}" data-scene-field="duration" data-scene-id="${scene.id}" />
           </label>
         </div>
+        <details class="video-agent-prompt">
+          <summary>${icon('sparkles')} Full prompt sent to the video agent</summary>
+          <textarea class="textarea mono" rows="6" readonly data-video-prompt="${scene.id}">${esc(videoPromptFor(scene))}</textarea>
+          <span class="hint">Includes every approved image, category, must-show detail, camera direction, continuity hand-off and negative constraint.</span>
+        </details>
       </div>
     </article>`;
   }
@@ -2133,8 +2206,16 @@ export default async function render(root, params) {
                 <textarea class="textarea" rows="3" data-clip-field="narration" data-clip-id="${scene.id}">${esc(scene.narration || '')}</textarea>
               </label>
               <label class="field">
+                <span class="label">Important details <span class="tiny faint">— must appear</span></span>
+                <textarea class="textarea" rows="2" data-clip-field="important" data-clip-id="${scene.id}" placeholder="White shaker cabinets; stone island…">${esc(scene.important || '')}</textarea>
+              </label>
+              <label class="field">
                 <span class="label">Visual direction</span>
                 <textarea class="textarea" rows="2" data-clip-field="visualPrompt" data-clip-id="${scene.id}">${esc(scene.visualPrompt || '')}</textarea>
+              </label>
+              <label class="field">
+                <span class="label">Negative prompt <span class="tiny faint">— avoid</span></span>
+                <textarea class="textarea mono" rows="2" data-clip-field="negatives" data-clip-id="${scene.id}">${esc(sceneNegatives(scene))}</textarea>
               </label>
               <div class="clip-edit-row">
                 <label class="field">
@@ -2155,6 +2236,10 @@ export default async function render(root, params) {
                     </button>`).join('')}</div>`
                   : `<span class="tiny faint">No approved images for this scene.</span>`}
               </div>
+              <details class="video-agent-prompt">
+                <summary>${icon('sparkles')} Full prompt sent to the video agent</summary>
+                <textarea class="textarea mono" rows="6" readonly data-video-prompt="${scene.id}">${esc(videoPromptFor(scene))}</textarea>
+              </details>
               <div class="callout info" style="font-size:11px">${icon('info')} Editing marks this clip stale. Use <strong>Regenerate clip</strong> to re-render only this scene.</div>
             </div>`
           : ''}
@@ -2651,7 +2736,15 @@ export default async function render(root, params) {
     if (copyBtn) {
       const scene = findScene(copyBtn.dataset.copyScene);
       if (!scene) return;
-      const text = [scene.room, '', scene.narration, '', scene.visualPrompt ? `Visual: ${scene.visualPrompt}` : ''].filter(Boolean).join('\n');
+      const text = [
+        scene.room,
+        '',
+        scene.narration,
+        '',
+        scene.important ? `Important: ${scene.important}` : '',
+        scene.visualPrompt ? `Visual: ${scene.visualPrompt}` : '',
+        `Negative: ${sceneNegatives(scene)}`,
+      ].filter(Boolean).join('\n');
       try {
         await navigator.clipboard.writeText(text);
         toast('Scene copied.', 'ok');
@@ -2674,6 +2767,8 @@ export default async function render(root, params) {
         room: nextPhoto >= 0 ? propertyPhotoLabel(nextPhoto) : 'New room',
         narration: '',
         visualPrompt: '',
+        important: '',
+        negatives: defaultNegatives(),
         camera: 'slow push-in',
         duration: Number(project.script.settings.duration) || 8,
         presenter: undefined,
@@ -2826,6 +2921,7 @@ export default async function render(root, params) {
         clip.stale = true;
         clip.updatedAt = new Date().toISOString();
       }
+      refreshVideoPrompt(scene);
       saveSoon();
       return;
     }
@@ -2854,6 +2950,7 @@ export default async function render(root, params) {
           badge.classList.toggle('warn', seconds > target + 2.5);
         }
       }
+      refreshVideoPrompt(scene);
       saveSoon();
     }
   });

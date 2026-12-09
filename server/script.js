@@ -30,6 +30,21 @@ const STYLE_GUIDES = {
 
 const WORDS_PER_SECOND = 2.4;
 
+// Shared guardrail list sent to the video model. It keeps unauthorised props,
+// people and motion artefacts out of the render.
+const DEFAULT_NEGATIVE_PROMPT =
+  'No invented furniture, decor, fixtures, structures, views or finishes; no virtual staging; no architectural changes; ' +
+  'no people or animals unless the presenter is on camera; no visible camera operator or crew; no text, captions, logos or watermarks; ' +
+  'no distorted geometry, flickering, morphing, warped walls or duplicated rooms.';
+
+// Normalise a free-form list (array or text) into one readable sentence.
+function cleanDetails(value, max = 1200) {
+  if (Array.isArray(value)) {
+    return value.map((item) => clean(item, 400)).filter(Boolean).join('; ').slice(0, max);
+  }
+  return clean(value, max);
+}
+
 // Shared across every style. This is the contract that makes separate scenes
 // read as one continuous tour of the whole property.
 const CONTINUITY_DIRECTIVE =
@@ -48,7 +63,7 @@ const NARRATIVE_DIRECTIVE =
 // from inventing furniture or producing the generic "AI look".
 const REFERENCE_LOCK_RULES =
   'REFERENCE LOCK — non-negotiable: every scene is anchored to its approved reference photos. ' +
-  'Explicitly name every approved reference image individually by its image number and label in that scene\'s visualPrompt. ' +
+  'Explicitly name every approved reference image individually by its image number and label, and reference every approved category, in that scene\'s visualPrompt. ' +
   'Never invent, add, remove, move or restyle any room, furniture, fixture, structure, view, finish or amenity that is not clearly visible in the reference photos. ' +
   'No virtual staging, no added decor, no architectural changes, no people or animals unless the presenter is on camera. ' +
   'Describe real surfaces, proportions and imperfections honestly so the footage reads as documentary real-estate coverage rather than a rendered showroom.';
@@ -113,6 +128,45 @@ function referenceLabelsFor(scene, index, { scenePlan = [], imagePlan = [] } = {
   return descriptors;
 }
 
+// Collect the approved categories for one scene so the video agent sees the
+// same grouping the user approved, even when several rooms share a category.
+function referenceCategoriesFor(scene, index, { scenePlan = [], imagePlan = [] } = {}) {
+  const categories = [];
+  const seen = new Set();
+  const add = (value) => {
+    const label = clean(value, 60);
+    const key = label.toLowerCase();
+    if (label && !seen.has(key)) {
+      seen.add(key);
+      categories.push(label);
+    }
+  };
+  const planned = scenePlan[index];
+  const indexes = planned
+    ? Array.isArray(planned.photoIndexes) && planned.photoIndexes.length
+      ? planned.photoIndexes
+      : planned.photoIndex != null
+        ? [planned.photoIndex]
+        : []
+    : Array.isArray(scene.photoIndexes) && scene.photoIndexes.length
+      ? scene.photoIndexes
+      : scene.photoIndex != null
+        ? [scene.photoIndex]
+        : [];
+  indexes.forEach((value) => {
+    const i = Number(value);
+    if (Number.isInteger(i) && i >= 0 && imagePlan[i]) {
+      add(imagePlan[i].category || imagePlan[i].label || imagePlan[i].room);
+    }
+  });
+  if (planned) {
+    (Array.isArray(planned.categories) ? planned.categories : []).forEach(add);
+    // Labels are only a category fallback when the plan has no photo indexes.
+    if (!indexes.length) (Array.isArray(planned.labels) ? planned.labels : []).forEach(add);
+  }
+  return categories;
+}
+
 // The visual recommendation must name every approved reference image and must
 // forbid invented furniture, fixtures, structures or finishes. This runs after
 // the model response so the guarantee holds even when the model ignores the
@@ -123,6 +177,7 @@ function enforceReferenceLock(scenes, { scenePlan = [], imagePlan = [] } = {}) {
   const humanOperator = /\b(camera ?operator|videographer|cameraman)\b/i;
   return scenes.map((scene, index) => {
     const labels = referenceLabelsFor(scene, index, { scenePlan, imagePlan });
+    const categories = referenceCategoriesFor(scene, index, { scenePlan, imagePlan });
     let prompt = clean(scene.visualPrompt, 1500);
     if (!prompt) {
       prompt = `Fluid, continuous camera movement glides through the ${clean(scene.room, 80).toLowerCase()}, carrying the viewer forward from the previous space.`;
@@ -135,6 +190,14 @@ function enforceReferenceLock(scenes, { scenePlan = [], imagePlan = [] } = {}) {
     if (labels.length && missing.length) {
       prompt = `${prompt} Approved reference image${labels.length === 1 ? '' : 's'}: ${labels.join(', ')}. Show only what appears in ${labels.length === 1 ? 'this photo' : 'these photos'}.`;
     }
+    const missingCategories = categories.filter((label) => !lower.includes(label.toLowerCase()));
+    if (categories.length && missingCategories.length) {
+      prompt = `${prompt} Approved reference categories: ${missingCategories.join(', ')}.`;
+    }
+    const important = cleanDetails(scene.important, 1200);
+    if (important && !prompt.toLowerCase().includes(important.toLowerCase())) {
+      prompt = `${prompt} Important visible details: ${important}.`;
+    }
     if (!antiInvention.test(prompt)) {
       prompt = `${prompt} Do not invent, add, move or virtually stage any furniture, fixture, structure, view or finish that is not visible in the reference photos.`;
     }
@@ -142,6 +205,8 @@ function enforceReferenceLock(scenes, { scenePlan = [], imagePlan = [] } = {}) {
       prompt = `${prompt} Use fluid, continuous camera movement that transitions naturally from the previous space.`;
     }
     scene.visualPrompt = clean(prompt, 2000);
+    scene.important = important;
+    scene.negatives = cleanDetails(scene.negatives, 1200) || DEFAULT_NEGATIVE_PROMPT;
     return scene;
   });
 }
@@ -406,6 +471,7 @@ REQUIREMENTS
 - Make it interactive and conversational: ask the viewer a question, point things out, use natural transitions ("Now, come with me…", "Notice how…", "Picture yourself…").
 - Every scene after the first must explicitly reference the previous space and describe a fluid, continuous camera movement from it into this one ("moving from the sitting room into the dining room through the wide doorway"), so the whole tour reads as one seamless walk. Never mention a human operator, videographer or crew.
 - Every scene must highlight at least one concrete selling point taken from the property description/specs. Never invent facts, prices, dimensions or amenities that are not provided.
+- Every narration must naturally reference each approved category assigned to that scene as the walkthrough reaches it. Do not list image numbers or filenames in spoken narration.
 - Follow the narrative directive for the walkthrough order: exterior first, then immersive interior spaces, then a closing summary with a clear call to action. Adapt to the rooms that actually exist in the photos and property description.
 - Open with a welcoming exterior establishing shot and close on the strongest final impression — do not end on a random room.
 - Use the analysed photo list below to choose each scene's room. Do not invent rooms that are not present in the photos or property description.
@@ -416,13 +482,17 @@ ${sceneBrief}
 ${lengthRule}
 - Each scene must fill its full word budget with useful detail, not filler. A 20-second scene needs roughly 48 words, a 10-second scene roughly 24, and a 4-second scene roughly 10.
 - Do not include stage directions, emojis, scene labels or markdown inside narration.
-- visualPrompt: a cinematic camera direction for an image-to-video model. Name every approved image individually by its image number and label (for example, "Image 3 — Kitchen"). Describe fluid, continuous camera movement transitioning from the previous room, and keep the same light, layout and spatial continuity. Do not mention a human operator, crew or any people unless the scene is the presenter speaking to camera. Do not add furniture, fixtures, structures, views or finishes that are not visible in the reference photos. No virtual staging, on-screen text, captions, logos or watermarks.
+- visualPrompt: a cinematic camera direction for an image-to-video model. Name every approved image individually by its image number and label (for example, "Image 3 — Kitchen"), and explicitly reference every approved category in this scene. Describe fluid, continuous camera movement transitioning from the previous room, and keep the same light, layout and spatial continuity. Do not mention a human operator, crew or any people unless the scene is the presenter speaking to camera. Do not add furniture, fixtures, structures, views or finishes that are not visible in the reference photos. No virtual staging, on-screen text, captions, logos or watermarks.
+- important: comma- or semicolon-separated must-show details taken only from the approved reference images (for example, "white shaker cabinets; stone island; north-facing window"). These are the concrete features the video agent must preserve.
+- negatives: concrete things the video agent must avoid for this scene. Start from the standard guardrail list (no invented furniture or structures, no people unless the presenter is on camera, no text/logos/watermarks, no distorted geometry, flicker or morphing) and add any scene-specific exclusions.
 - camera: a short fluid camera-move label (e.g. "continuous glide from hallway into living room").
 - duration: integer seconds between 4 and 30.
 
 ${transcript ? `The presenter already recorded this narration. Keep the script aligned to it and reuse its wording where possible:\n"""${transcript}"""` : ''}
 ${focus ? `REGENERATE ONE SCENE — this is scene ${focusPosition || '?'}${Number(focus.total) ? ` of ${Number(focus.total)}` : ''}. Keep the same room (${clean(focus.room, 80)}), duration and approved reference images.
 Current narration: ${clean(focus.narration, 800)}. Rewrite it fresh with a different, natural phrasing while keeping the same facts and the requested length.${focus.note ? ` Director note: ${clean(focus.note, 500)}` : ''}
+${clean(focus.important, 800) ? `PRESERVE these important visible details: ${clean(focus.important, 800)}.` : ''}
+${clean(focus.negatives, 800) ? `PRESERVE these negative constraints: ${clean(focus.negatives, 800)}.` : ''}
 ${previous ? `PREVIOUS SCENE — already generated and must be preserved exactly: ${clean(previous.room, 80) || 'previous space'}. Its narration was: """${clean(previous.narration, 800)}""".${clean(previous.visualPrompt, 600) ? ` Its visual direction was: """${clean(previous.visualPrompt, 600)}""".` : ''}${clean(previous.camera, 200) ? ` Its camera move was: ${clean(previous.camera, 200)}.` : ''} Your rewritten scene must open by explicitly referencing the ${clean(previous.room, 80).toLowerCase() || 'previous space'} and continue the exact camera movement from it. Do not contradict, repeat or restate the previous scene's wording.` : 'This is the opening scene. Establish the exterior and set up the tour without referencing a previous space.'}
 ${next ? `NEXT SCENE — already generated and must be preserved: ${clean(next.room, 80) || 'next space'}. Its narration was: """${clean(next.narration, 500)}""". Do not pre-empt, contradict or rewrite its content; hand off to it naturally.` : 'This is the final scene; land the summary and call to action.'}` : ''}
 
@@ -434,7 +504,9 @@ OUTPUT JSON SHAPE
       "room": "Kitchen",
       "photoIndex": 2,
       "narration": "spoken words only",
-      "visualPrompt": "cinematic visual direction",
+      "visualPrompt": "cinematic visual direction naming every approved image and category",
+      "important": "must-show details visible in the approved photos",
+      "negatives": "elements and artefacts the video agent must avoid",
       "camera": "shot label",
       "duration": ${duration}
     }
@@ -466,6 +538,9 @@ function normalizeScenes(payload, { sceneCount = 6, duration = 8, imagePlan = []
           ? index % imagePlan.length
           : null;
       const chosenPhoto = photoIndex != null ? imagePlan[photoIndex] : null;
+      const fallbackImportant = chosenPhoto
+        ? [chosenPhoto.label, chosenPhoto.category].map((value) => clean(value, 80)).filter(Boolean).join('; ')
+        : '';
       return {
         id: store.id(),
         room,
@@ -475,6 +550,12 @@ function normalizeScenes(payload, { sceneCount = 6, duration = 8, imagePlan = []
         visualPrompt:
           clean(scene?.visualPrompt ?? scene?.visual_prompt ?? scene?.prompt, 1500) ||
           `Cinematic real-estate shot of the ${room.toLowerCase()}, slow push-in, soft natural light, high-end listing photography, no people, no text.`,
+        important:
+          cleanDetails(scene?.important ?? scene?.importantDetails ?? scene?.mustShow ?? scene?.details, 1200) ||
+          fallbackImportant,
+        negatives:
+          cleanDetails(scene?.negatives ?? scene?.negative ?? scene?.negativePrompt ?? scene?.avoid, 1200) ||
+          DEFAULT_NEGATIVE_PROMPT,
         camera: clean(scene?.camera ?? scene?.shot ?? scene?.cameraMove, 120) || 'slow dolly-in',
         duration: Math.min(30, Math.max(4, Number(scene?.duration) || Number(duration) || 8)),
       };
@@ -537,6 +618,8 @@ function mockScenes(property = {}, { sceneCount = 6, duration = 8, imagePlan = [
       photoLabel: room,
       narration,
       visualPrompt: `Fluid, continuous camera movement glides through the ${room.toLowerCase()} from the previous space, with a slow push-in and natural parallax, soft available light, photorealistic documentary real-estate footage. Approved reference image: ${room}. Show only the furniture, fixtures, finishes, structures and views visible in the reference photo — no virtual staging, no invented decor, no human operators, no added people or text overlays.`,
+      important: [room, feature].map((value) => clean(value, 80)).filter(Boolean).join('; '),
+      negatives: DEFAULT_NEGATIVE_PROMPT,
       camera: index === 0 ? 'continuous establishing glide' : 'continuous glide from the previous space',
       duration: Math.min(30, Math.max(4, Number(duration) || 8)),
     };
@@ -548,6 +631,10 @@ function applyFocus(scenes, focus, imagePlan) {
   const scene = scenes[0];
   scene.id = clean(focus.id, 80) || scene.id;
   scene.room = clean(focus.room, 120) || scene.room;
+  // Keep the user-approved must-show details and negative guardrails exactly
+  // when regenerating one scene.
+  if (cleanDetails(focus.important, 1200)) scene.important = cleanDetails(focus.important, 1200);
+  if (cleanDetails(focus.negatives, 1200)) scene.negatives = cleanDetails(focus.negatives, 1200);
 
   // The regenerated clip keeps the exact reference set the user approved.
   const approved = (Array.isArray(focus.photoIndexes) ? focus.photoIndexes : [])
@@ -710,5 +797,6 @@ module.exports = {
   countWords,
   STYLE_GUIDES,
   CONTINUITY_DIRECTIVE,
+  DEFAULT_NEGATIVE_PROMPT,
   DEFAULT_ROOMS,
 };

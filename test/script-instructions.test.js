@@ -128,6 +128,7 @@ test('reference lock names every approved image individually and forbids inventi
   assert.match(scene.visualPrompt, /Image 3 — Kitchen/);
   // Only approved photos are named; unrelated plan labels are not invented.
   assert.doesNotMatch(scene.visualPrompt, /Dining room/);
+  assert.match(scene.visualPrompt, /Approved reference categories/);
   assert.match(scene.visualPrompt, /Do not invent/);
   assert.match(scene.visualPrompt, /camera movement/i);
   assert.doesNotMatch(scene.visualPrompt, /camera operator/i);
@@ -187,6 +188,8 @@ test('focused regeneration continues the previous scene and keeps approved image
         id: 'scene-3',
         room: 'Kitchen',
         narration: 'This kitchen pairs a wide island with warm north-facing light.',
+        important: 'stone island; white shaker cabinets; north-facing window',
+        negatives: 'No people, no text overlays, no invented furniture.',
         photoIndexes: [2],
         position: 3,
         total: 4,
@@ -208,4 +211,6 @@ test('focused regeneration continues the previous scene and keeps approved image
   assert.equal(scene.photoIndex, 2);
   assert.match(scene.narration, /living room/i);
   assert.match(scene.visualPrompt, /living room/i);
+  assert.match(scene.important, /stone island/);
+  assert.match(scene.negatives, /No people/);
 });
