@@ -2118,9 +2118,6 @@ export default async function render(root, params) {
           <p class="wizard-desc" style="margin-bottom:0">Set the global tour configuration, pre-assign the exact reference categories for every scene, then review the plan before generating the script.</p>
         </div>
         <div class="flex wrap" style="gap:8px">
-          ${list.length && !state.scriptReview
-            ? `<button class="btn btn-accent" data-gen-all-script ${state.analyzingImages ? 'disabled' : ''}>${icon('sparkles')} Generate all script</button>`
-            : ''}
           ${state.scriptReview || hasScript
             ? ''
             : `<button class="btn ${list.length ? '' : 'btn-accent'}" data-review-plan ${list.length ? '' : 'disabled'}>${icon('check')} Review plan</button>`}
@@ -2240,6 +2237,13 @@ export default async function render(root, params) {
               <button class="btn btn-accent" data-rebuild-plan>${icon('sparkles')} Create scene plan</button>
             </div>`}
           </div>`}
+
+      ${!state.scriptReview && list.length
+        ? `<div class="between wrap mt-3" style="gap:10px;align-items:center">
+            <span class="tiny faint">Generating replaces the current narration. The approved image groups stay attached to their scenes.</span>
+            <button class="btn btn-accent" data-gen-all-script ${state.analyzingImages ? 'disabled' : ''}>${icon('sparkles')} Generate all script</button>
+          </div>`
+        : ''}
 
       ${hasScript
         ? `<div class="between wrap mt-4" style="align-items:flex-end;gap:10px">
