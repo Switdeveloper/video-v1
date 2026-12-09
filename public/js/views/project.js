@@ -1399,11 +1399,12 @@ export default async function render(root, params) {
     if (!property) return toast('Choose a property first', 'err');
     const agent = currentAgent();
     const settings = project.script.settings;
-    const btn = root.querySelector('[data-gen-script]');
-    if (btn) {
+    const genButtons = [...root.querySelectorAll('[data-gen-script], [data-gen-all-script]')];
+    const originalLabels = new Map(genButtons.map((btn) => [btn, btn.innerHTML]));
+    genButtons.forEach((btn) => {
       btn.disabled = true;
       btn.innerHTML = '<span class="spinner light"></span> Writing…';
-    }
+    });
     try {
       let analysis = project.imageAnalysis;
       if (!analysis?.analyzedAt || !Array.isArray(analysis?.images) || analysis.images.length !== Math.min((property.photos || []).length, IMAGE_ANALYSIS_LIMIT) || analysis.propertyId !== property.id) {
@@ -1510,11 +1511,10 @@ export default async function render(root, params) {
     } catch (err) {
       toast(`Script generation failed: ${err.message}`, 'err', 7000);
     } finally {
-      const again = root.querySelector('[data-gen-script]');
-      if (again) {
-        again.disabled = false;
-        again.innerHTML = `${icon('sparkles')} Generate script`;
-      }
+      genButtons.forEach((btn) => {
+        btn.disabled = false;
+        btn.innerHTML = originalLabels.get(btn) || `${icon('sparkles')} Generate script`;
+      });
     }
   }
 
@@ -2118,6 +2118,9 @@ export default async function render(root, params) {
           <p class="wizard-desc" style="margin-bottom:0">Set the global tour configuration, pre-assign the exact reference categories for every scene, then review the plan before generating the script.</p>
         </div>
         <div class="flex wrap" style="gap:8px">
+          ${list.length && !state.scriptReview
+            ? `<button class="btn btn-accent" data-gen-all-script ${state.analyzingImages ? 'disabled' : ''}>${icon('sparkles')} Generate all script</button>`
+            : ''}
           ${state.scriptReview || hasScript
             ? ''
             : `<button class="btn ${list.length ? '' : 'btn-accent'}" data-review-plan ${list.length ? '' : 'disabled'}>${icon('check')} Review plan</button>`}
@@ -2269,6 +2272,11 @@ export default async function render(root, params) {
     const photoIndex = propertyPhotoIndex(scene, index);
     const approved = scenePhotoList(scene).filter((i) => photos[i]);
     const categories = sceneCategories(approved);
+    // Lip-sync scenes send the presenter portrait first, ahead of the room
+    // photos, so show it as reference 1 in the gallery.
+    const agent = currentAgent();
+    const presenterRef = presenter && agent?.image ? agent : null;
+    const presenterRefLabel = presenterRef ? `Presenter ref — ${agent.name || 'Presenter'}` : '';
     const modelOptions = [...new Set([scene.model || project.script.settings.scriptModel || config?.models?.script?.model || '', ...state.scriptModels.map((m) => m.id)])].filter(Boolean);
 
     return `<article class="scene-card" data-scene-card="${scene.id}">
@@ -2294,10 +2302,15 @@ export default async function render(root, params) {
           <textarea class="textarea" rows="3" data-scene-field="narration" data-scene-id="${scene.id}" placeholder="What the presenter says, in their own voice…">${esc(scene.narration)}</textarea>
         </label>
         <div class="field full">
-          <span class="label">Approved reference images <span class="tiny faint">— tap a thumbnail to make it this clip’s primary image</span></span>
+          <span class="label">Approved reference images <span class="tiny faint">— ${presenterRef ? 'presenter portrait is reference 1; tap a room thumbnail to make it primary' : 'tap a thumbnail to make it this clip’s primary image'}</span></span>
           ${categories.length ? `<div class="scene-cats">${categories.map((label) => `<span class="scene-cat">${esc(label)}</span>`).join('')}</div>` : ''}
-          ${approved.length
+          ${approved.length || presenterRef
             ? `<div class="scene-gallery" role="group" aria-label="Approved reference images for this clip">
+                ${presenterRef ? `<div class="scene-gallery-item presenter-ref" title="${esc(presenterRefLabel)} — identity reference sent first to the video agent">
+                    <span class="scene-gallery-num">P</span>
+                    <img src="${esc(presenterRef.image)}" alt="${esc(presenterRefLabel)}" loading="lazy" />
+                    <span class="scene-gallery-label">${esc(presenterRefLabel)}</span>
+                  </div>` : ''}
                 ${approved.map((i) => {
                   const selected = i === photoIndex;
                   return `<button type="button" class="scene-gallery-item approved ${selected ? 'selected' : ''}" data-scene-photo-pick="${scene.id}" data-photo-index="${i}" aria-pressed="${selected}" title="${esc(propertyPhotoTitle(i))}">
@@ -2599,14 +2612,13 @@ export default async function render(root, params) {
         ${categories.length
           ? `<div class="scene-cats clip-cats">${categories.map((label) => `<span class="scene-cat">${esc(label)}</span>`).join('')}</div>`
           : ''}
-        ${approved.length
-          ? `<div class="scene-cats clip-cats clip-image-cats">${approved.map((i) => `<span class="scene-cat image-ref" title="Approved reference image">${esc(propertyPhotoTitle(i))}</span>`).join('')}</div>`
+        ${approved.length || (presenter && agent?.image)
+          ? `<div class="scene-cats clip-cats clip-image-cats">${presenter && agent?.image ? `<span class="scene-cat image-ref presenter-ref-chip" title="Presenter identity reference — sent first to the video agent"><img class="presenter-ref-thumb" src="${esc(agent.image)}" alt="" loading="lazy" />${esc(`Presenter ref — ${agent.name || 'Presenter'}`)}</span>` : ''}${approved.map((i) => `<span class="scene-cat image-ref" title="Approved reference image">${esc(propertyPhotoTitle(i))}</span>`).join('')}</div>`
           : ''}
         <div class="clip-foot">
           <div class="flex wrap" style="gap:5px">
             <span class="chip">${presenter ? icon('mic') + ' Presenter walkthrough' : icon('video') + ' B-roll'}</span>
             <span class="chip" title="${presenter ? `${timing.speech}s narration + ${timing.lead}s walk-in + ${timing.tail}s tail` : `${timing.speech}s narration`}">${esc(timing.clip)}s clip</span>
-            ${presenter && agent?.image ? `<span class="chip">${icon('user')} Presenter ref</span>` : ''}
             <span class="chip" title="${esc(voice.label)}">${icon('mic')} ${esc(voice.modeLabel)} · ${esc(voice.provider)}</span>
             ${stale ? `<span class="chip warn">${icon('refresh')} Needs render</span>` : ''}
           </div>
@@ -3136,7 +3148,7 @@ export default async function render(root, params) {
       return;
     }
     if (e.target.closest('[data-rebuild-plan]')) return rebuildScenePlan();
-    if (e.target.closest('[data-gen-script]')) return generateScript();
+    if (e.target.closest('[data-gen-script], [data-gen-all-script]')) return generateScript();
     if (e.target.closest('[data-analyze-images]')) return analyzePropertyImages({ force: true });
 
     const categoryToggle = e.target.closest('[data-scene-category]');
