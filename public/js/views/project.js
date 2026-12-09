@@ -4,6 +4,7 @@ import {
   dbGetAll,
   saveProject,
   getAppSettings,
+  saveAppSettings,
   projectStats,
   deriveStatus,
   statusBadge,
@@ -516,11 +517,44 @@ export default async function render(root, params) {
     return labels.sort((a, b) => rank(a) - rank(b));
   }
 
+  // User-created video styles live in the shared app settings, so they are
+  // available in every project. Each carries its own designated prompt.
+  function customStyleList() {
+    const raw = project.script.settings.customStyles;
+    return (Array.isArray(raw) ? raw : [])
+      .map((item) => ({
+        value: String(item?.value || '').trim(),
+        label: String(item?.label || '').trim(),
+        direction: String(item?.direction || '').trim(),
+      }))
+      .filter((item) => item.value && item.label && item.direction);
+  }
+
+  function customStyleByValue(value) {
+    return customStyleList().find((item) => item.value === value) || null;
+  }
+
+  // The designated prompt to send with the script request, when the active
+  // style is a user-created one. Null for the built-in presets.
+  function activeCustomGuide() {
+    const custom = customStyleByValue(project.script.settings.videoStyle);
+    return custom ? { label: custom.label, direction: custom.direction } : null;
+  }
+
+  async function persistCustomStyles(next) {
+    project.script.settings.customStyles = next;
+    await saveAppSettings({ customStyles: next });
+  }
+
   function stylePreset(value = project.script.settings.videoStyle) {
+    const custom = customStyleByValue(value);
+    if (custom) return { label: custom.label, hint: 'Your custom style — its instruction prompt below is sent with every generation.' };
     return STYLE_PRESETS[value] || STYLE_PRESETS.walkthrough;
   }
 
   function styleGuide(value = project.script.settings.videoStyle) {
+    const custom = customStyleByValue(value);
+    if (custom) return { label: custom.label, hint: stylePreset(value).hint, direction: custom.direction };
     const fromServer = Array.isArray(config?.models?.script?.styles) ? config.models.script.styles : [];
     const guide = fromServer.find((item) => item?.value === value);
     return guide || STYLE_PROMPT_FALLBACK[value] || STYLE_PROMPT_FALLBACK.walkthrough;
@@ -1330,6 +1364,7 @@ export default async function render(root, params) {
           language: settings.language,
           tone: settings.tone,
           style: settings.videoStyle || 'walkthrough',
+          styleGuide: activeCustomGuide() || undefined,
           instructionCustom: settings.instructionCustom || '',
           stageNotes: scriptStageNotes(),
           model: scene.model || settings.scriptModel || config?.models?.script?.model || undefined,
@@ -1438,6 +1473,7 @@ export default async function render(root, params) {
           language: settings.language,
           tone: settings.tone,
           style: settings.videoStyle || 'walkthrough',
+          styleGuide: activeCustomGuide() || undefined,
           instructionCustom: settings.instructionCustom || '',
           stageNotes: scriptStageNotes(),
           model: settings.scriptModel || config?.models?.script?.model || undefined,
@@ -2141,9 +2177,30 @@ export default async function render(root, params) {
             <span class="label">Video style</span>
             <select class="select" data-setting="videoStyle">
               ${Object.entries(STYLE_PRESETS).map(([value, preset]) => `<option value="${esc(value)}" ${(settings.videoStyle || 'walkthrough') === value ? 'selected' : ''}>${esc(preset.label)}</option>`).join('')}
+              ${customStyleList().map((item) => `<option value="${esc(item.value)}" ${(settings.videoStyle || '') === item.value ? 'selected' : ''}>${esc(item.label)} (custom)</option>`).join('')}
+              <option value="__new__">+ New custom style…</option>
             </select>
             <span class="hint">${esc(style.hint)}</span>
           </label>
+          ${state.showNewStyle
+            ? `<div class="instruction-panel full" data-new-style-form>
+                <div class="instruction-body">
+                  <label class="field full">
+                    <span class="label">Name for your video style</span>
+                    <input class="input" data-new-style-name placeholder="e.g. Coastal luxury" value="${esc(state.newStyleName || '')}" />
+                  </label>
+                  <label class="field full">
+                    <span class="label">Instruction prompt for this style</span>
+                    <textarea class="textarea mono" rows="4" data-new-style-direction placeholder="Write the designated prompt the scriptwriter should follow for this style — persona, tone, structure and must-mentions. Strict cross-scene continuity is always added on top.">${esc(state.newStyleDirection || '')}</textarea>
+                    <span class="hint">Saved to your styles and available in every project. You can edit it any time from the Instruction prompt panel.</span>
+                  </label>
+                  <div class="flex wrap" style="gap:8px">
+                    <button class="btn btn-accent btn-sm" data-save-new-style>${icon('check')} Save new style</button>
+                    <button class="btn btn-sm" data-cancel-new-style>Cancel</button>
+                  </div>
+                </div>
+              </div>`
+            : ''}
           <label class="field">
             <span class="label">Rendering resolution</span>
             <div class="locked-field" title="Rendering resolution is locked across VITOUR">
@@ -2160,10 +2217,18 @@ export default async function render(root, params) {
               </summary>
               <div class="instruction-body">
                 <label class="field full">
-                  <span class="label">Designated prompt for ${esc(promptGuide.label)}</span>
-                  <textarea class="textarea mono" rows="5" readonly data-instruction-prompt>${esc(instructionPrompt)}</textarea>
-                  <span class="hint">Updates automatically when you change the video style. It includes strict cross-scene narrative continuity.</span>
+                  <span class="label">Designated prompt for ${esc(promptGuide.label)}${activeCustomGuide() ? ' <span class="tiny faint">— yours, editable</span>' : ''}</span>
+                  ${activeCustomGuide()
+                    ? `<textarea class="textarea mono" rows="5" data-custom-style-direction placeholder="Write the instruction prompt for this style…">${esc(promptGuide.direction)}</textarea>
+                       <span class="hint">This custom prompt is saved with your style and sent with every script generation. Strict cross-scene narrative continuity is added on top.</span>`
+                    : `<textarea class="textarea mono" rows="5" readonly data-instruction-prompt>${esc(instructionPrompt)}</textarea>
+                       <span class="hint">Updates automatically when you change the video style. It includes strict cross-scene narrative continuity.</span>`}
                 </label>
+                ${activeCustomGuide()
+                  ? `<div class="flex wrap" style="gap:8px">
+                      <button class="btn btn-sm btn-danger" data-delete-custom-style>${icon('trash')} Delete this custom style</button>
+                    </div>`
+                  : ''}
                 <label class="field full">
                   <span class="label">How you want the script written — your custom instruction</span>
                   <textarea class="textarea" rows="4" data-setting="instructionCustom" placeholder="e.g. Open with the garden, keep each scene under 30 words, use first-person storytelling, and end with “Book your private viewing today.”">${esc(settings.instructionCustom || '')}</textarea>
@@ -3083,6 +3148,53 @@ export default async function render(root, params) {
 
   // ── Event wiring (attached once per mount) ───────────────────────────
   root.addEventListener('click', async (e) => {
+    if (e.target.closest('[data-cancel-new-style]')) {
+      state.showNewStyle = false;
+      state.newStyleName = '';
+      state.newStyleDirection = '';
+      paintStepBodyOnly();
+      return;
+    }
+
+    if (e.target.closest('[data-save-new-style]')) {
+      const name = String(root.querySelector('[data-new-style-name]')?.value || '').trim();
+      const direction = String(root.querySelector('[data-new-style-direction]')?.value || '').trim();
+      if (!name || !direction) {
+        toast('Give your new style a name and an instruction prompt.', 'warn', 6000);
+        return;
+      }
+      const value = `custom-${uid()}`;
+      await persistCustomStyles([...customStyleList(), { value, label: name, direction }]);
+      project.script.settings.videoStyle = value;
+      state.showNewStyle = false;
+      state.newStyleName = '';
+      state.newStyleDirection = '';
+      state.scriptReview = false;
+      await save();
+      paintStepBodyOnly();
+      toast(`Custom style “${name}” saved and selected.`, 'ok');
+      return;
+    }
+
+    if (e.target.closest('[data-delete-custom-style]')) {
+      const active = customStyleByValue(project.script.settings.videoStyle);
+      if (!active) return;
+      const confirmed = await confirmDialog({
+        title: 'Delete custom style',
+        message: `Delete “${active.label}”? Projects using it will fall back to the Walkthrough style.`,
+        confirmLabel: 'Delete style',
+        danger: true,
+      });
+      if (!confirmed) return;
+      await persistCustomStyles(customStyleList().filter((item) => item.value !== active.value));
+      project.script.settings.videoStyle = 'walkthrough';
+      state.scriptReview = false;
+      await save();
+      paintStepBodyOnly();
+      toast('Custom style deleted.', 'ok');
+      return;
+    }
+
     const stepBtn = e.target.closest('[data-step]');
     if (stepBtn) return setStep(Number(stepBtn.dataset.step));
 
@@ -3338,6 +3450,36 @@ export default async function render(root, params) {
       return;
     }
 
+    const newStyleNameInput = e.target.closest('[data-new-style-name]');
+    if (newStyleNameInput) {
+      state.newStyleName = newStyleNameInput.value;
+      return;
+    }
+
+    const newStyleDirectionInput = e.target.closest('[data-new-style-direction]');
+    if (newStyleDirectionInput) {
+      state.newStyleDirection = newStyleDirectionInput.value;
+      return;
+    }
+
+    // Editing the designated prompt of the active custom style updates that
+    // style everywhere; debounce the shared-settings write.
+    const customDirectionInput = e.target.closest('[data-custom-style-direction]');
+    if (customDirectionInput) {
+      const active = customStyleByValue(project.script.settings.videoStyle);
+      if (active) {
+        project.script.settings.customStyles = customStyleList().map((item) =>
+          item.value === active.value ? { ...item, direction: customDirectionInput.value } : item
+        );
+        clearTimeout(state.customStyleTimer);
+        state.customStyleTimer = setTimeout(() => {
+          saveAppSettings({ customStyles: project.script.settings.customStyles }).catch(() => {});
+        }, 600);
+        saveSoon();
+      }
+      return;
+    }
+
     const stageInstructionInput = e.target.closest('[data-stage-instruction]');
     if (stageInstructionInput) {
       const stage = stageInstructionInput.dataset.stageInstruction;
@@ -3353,6 +3495,9 @@ export default async function render(root, params) {
     if (setting) {
       const key = setting.dataset.setting;
       let value = setting.value;
+      // The style picker is handled on change (it can open the new-style
+      // form); never persist the pseudo-value.
+      if (key === 'videoStyle') return;
       if (['sceneCount', 'duration', 'walkLead', 'walkTail'].includes(key)) value = Number(value);
       if (key === 'sceneCount') value = clamp(value, 1, 12);
       if (key === 'duration') value = clamp(value, 4, 30);
@@ -3453,6 +3598,16 @@ export default async function render(root, params) {
     const selectSetting = e.target.closest('[data-setting="videoStyle"]');
     if (selectSetting) {
       const key = selectSetting.dataset.setting;
+      // "+ New custom style…" opens the creator form instead of switching.
+      if (selectSetting.value === '__new__') {
+        state.showNewStyle = true;
+        state.newStyleName = '';
+        state.newStyleDirection = '';
+        selectSetting.value = project.script.settings.videoStyle || 'walkthrough';
+        paintStepBodyOnly();
+        root.querySelector('[data-new-style-name]')?.focus();
+        return;
+      }
       project.script.settings[key] = selectSetting.value;
       // Switching into the timestamped style forces the fixed four-beat,
       // 30-second cut so the plan, word budgets and clip renders stay in sync.

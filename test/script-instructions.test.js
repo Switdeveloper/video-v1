@@ -324,6 +324,46 @@ test('timestamped prompts sync camera path, visual action and voiceover', () => 
   assert.match(all, /Return exactly these four scenes/);
 });
 
+test('user-created custom style prompt overrides the built-in presets', () => {
+  const messages = script.buildMessages({
+    property: PROPERTY,
+    options: {
+      style: 'custom-abc123',
+      styleGuide: {
+        label: 'Coastal luxury',
+        direction: 'You are a seaside sommelier of homes. Speak of salt air, golden light and slow mornings by the water.',
+      },
+      imagePlan: IMAGE_PLAN,
+      sceneCount: 3,
+      duration: 8,
+    },
+  });
+  const all = messages.map((m) => m.content).join('\n');
+  assert.match(all, /COASTAL LUXURY/);
+  assert.match(all, /seaside sommelier of homes/);
+  assert.match(all, /salt air/);
+  assert.doesNotMatch(all, /TIMESTAMPED DIRECTOR SEQUENCE/);
+  // Continuity still applies on top of the custom prompt.
+  assert.match(all, /strict narrative continuity/i);
+});
+
+test('custom style generation reports the custom style without forcing beats', async () => {
+  const result = await script.generateScript({
+    property: PROPERTY,
+    options: {
+      style: 'custom-abc123',
+      styleGuide: { label: 'Coastal luxury', direction: 'You are a seaside sommelier of homes.' },
+      imagePlan: IMAGE_PLAN,
+      scenePlan: TIMESTAMPED_PLAN.slice(0, 3),
+      sceneCount: 3,
+      duration: 8,
+    },
+  });
+  assert.equal(result.style, 'custom');
+  assert.equal(result.scenes.length, 3);
+  assert.ok(result.scenes.every((s) => !s.timestamp), 'custom styles do not stamp timestamped beats');
+});
+
 test('timestamped fallback fills a short model response with the fixed beats', () => {
   const plan = script.buildTimestampedPlan(TIMESTAMPED_PLAN, IMAGE_PLAN);
   const scenes = script.normalizeScenes(

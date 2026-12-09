@@ -216,6 +216,9 @@ export const DEFAULT_PREFS = {
   aspectRatio: '16:9',
   concurrency: 1,
   videoStyle: 'walkthrough',
+  // User-created video styles: [{ value, label, direction }]. Shared across
+  // every project so a custom instruction prompt only has to be written once.
+  customStyles: [],
   voiceProvider: 'auto',
   instructionCustom: '',
   // Presenter clips get a silent walk-in before the voiceover and a short tail

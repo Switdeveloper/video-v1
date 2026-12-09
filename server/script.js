@@ -556,7 +556,15 @@ function buildMessages({ property, agent, options = {} }) {
   const duration = Math.min(30, Math.max(4, Number(options.duration) || 8));
   const language = clean(options.language, 40) || 'English';
   const tone = clean(options.tone, 200) || 'warm, confident, conversational luxury real-estate host';
-  const styleKey = cleanStyle(options.style);
+  // A user-created style supplies its own designated prompt; it overrides the
+  // built-in presets and never triggers timestamped mode.
+  const customGuide = options.styleGuide && typeof options.styleGuide === 'object'
+    ? {
+        label: clean(options.styleGuide.label, 80) || 'Custom style',
+        direction: clean(options.styleGuide.direction, 4000),
+      }
+    : null;
+  const styleKey = customGuide?.direction ? 'custom' : cleanStyle(options.style);
   const timestamped = styleKey === 'timestamped';
   // Timestamped mode always uses the fixed four-beat 30-second plan, either
   // supplied by generateScript or rebuilt here for direct prompt tests.
@@ -566,7 +574,7 @@ function buildMessages({ property, agent, options = {} }) {
         : buildTimestampedPlan(approvedScenePlan, imagePlan))
     : approvedScenePlan;
   const sceneCount = focus ? 1 : (scenePlan.length || Math.min(12, Math.max(1, Number(options.sceneCount) || 6)));
-  const styleGuide = STYLE_GUIDES[styleKey];
+  const styleGuide = customGuide?.direction ? customGuide : STYLE_GUIDES[styleKey];
   const customInstruction = clean(options.instructionCustom, 2000);
   const stageNotes = options.stageNotes && typeof options.stageNotes === 'object' ? options.stageNotes : {};
   const stageLabels = {
@@ -990,7 +998,8 @@ async function generateScript({ property, agent, options = {} }) {
   const focus = options.focus || null;
   const approvedScenePlan = Array.isArray(options.scenePlan) ? options.scenePlan.slice(0, 12) : [];
   const duration = Math.min(30, Math.max(4, Number(options.duration) || 8));
-  const styleKey = cleanStyle(options.style);
+  const hasCustomGuide = Boolean(clean(options.styleGuide?.direction, 4000));
+  const styleKey = hasCustomGuide ? 'custom' : cleanStyle(options.style);
   const timestamped = styleKey === 'timestamped';
   // The timestamped style always generates the fixed four-beat 30-second cut.
   // Regenerating one scene keeps that scene's approved timestamp from the focus.
