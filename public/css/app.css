@@ -90,6 +90,8 @@ p { margin: 0; }
 }
 .nav-item:hover { background: rgba(255, 255, 255, 0.06); color: #fff; text-decoration: none; }
 .nav-item.active { background: rgba(194, 43, 43, 0.16); color: #fff; border-color: rgba(194, 43, 43, 0.35); }
+/* Every inline icon has a sane default size; context rules below may resize it. */
+.icon { width: 16px; height: 16px; flex: 0 0 auto; vertical-align: -2px; }
 .nav-item .icon { width: 18px; height: 18px; opacity: 0.9; }
 .nav-badge {
   margin-left: auto; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px;
