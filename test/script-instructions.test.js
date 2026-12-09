@@ -65,6 +65,45 @@ test('injects the selected style prompt, continuity directive and custom rules',
   assert.match(user, /strict narrative continuity across all scenes/);
   assert.match(user, /Always mention the north-facing light\./);
   assert.match(user, /REFERENCE LOCK/);
+  assert.match(user, /Image 1 — Exterior/);
+  assert.match(user, /Image 3 — Kitchen/);
+});
+
+test('focused regeneration prompt carries the previous and next scene results', () => {
+  const messages = script.buildMessages({
+    property: PROPERTY,
+    agent: { name: 'Ava' },
+    options: {
+      style: 'walkthrough',
+      imagePlan: IMAGE_PLAN,
+      sceneCount: 1,
+      duration: 8,
+      focus: {
+        room: 'Kitchen',
+        narration: 'This kitchen pairs a wide island with warm north-facing light.',
+        photoIndexes: [2],
+        position: 3,
+        total: 4,
+        previous: {
+          room: 'Living room',
+          narration: 'We step out of the living room through the wide opening.',
+          visualPrompt: 'The camera glides across the living room toward the kitchen.',
+          camera: 'continuous glide from the living room',
+        },
+        next: {
+          room: 'Bedroom',
+          narration: 'Beyond the kitchen, the private wing stays quiet and calm.',
+        },
+      },
+    },
+  });
+  const user = messages.find((m) => m.role === 'user').content;
+  assert.match(user, /scene 3 of 4/);
+  assert.match(user, /PREVIOUS SCENE/);
+  assert.match(user, /We step out of the living room/);
+  assert.match(user, /The camera glides across the living room/);
+  assert.match(user, /NEXT SCENE/);
+  assert.match(user, /Beyond the kitchen, the private wing/);
 });
 
 test('unknown styles fall back to the walkthrough prompt', () => {
