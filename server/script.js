@@ -26,7 +26,170 @@ const STYLE_GUIDES = {
     direction:
       'You are a property management specialist. Focus your narrative on practicality, durability, and long-term value, clearly explaining how the space accommodates functional, everyday living.',
   },
+  timestamped: {
+    label: 'Timestamped sequence',
+    hint: '30-second director cut — four timed segments synced to camera, action and voiceover.',
+    direction:
+      'Act as a video director and generate a timestamped sequence where the camera path, visual action, and voiceover sync dynamically to the specified category order within a thirty-second window. ' +
+      'For segment one, timestamp zero to eight seconds, specify an anchor frame and introduce the category for the arrival. ' +
+      'For segment two, eight to eighteen seconds, direct a slow pan into the next category, highlighting its features. ' +
+      'For segment three, eighteen to twenty-five seconds, detail the flow into an adjoining category. ' +
+      'For the final segment, twenty-five to thirty seconds, specify a clean exit through the hallway.',
+  },
 };
+
+// Fixed 30-second director cut used by the timestamped style. The four beats
+// add up to exactly 30 seconds; every generated scene maps to one beat and the
+// voiceover word budget is fitted to that window.
+const TIMESTAMPED_SEGMENTS = [
+  {
+    start: 0,
+    end: 8,
+    role: 'arrival',
+    camera: 'steady anchor frame on the arrival category',
+  },
+  {
+    start: 8,
+    end: 18,
+    role: 'features',
+    camera: 'slow pan into the next category',
+  },
+  {
+    start: 18,
+    end: 25,
+    role: 'adjoining',
+    camera: 'fluid move into the adjoining category',
+  },
+  {
+    start: 25,
+    end: 30,
+    role: 'exit',
+    camera: 'clean exit through the hallway',
+  },
+];
+
+function clock(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+}
+
+function timestampLabel(start, end) {
+  return `${clock(start)}–${clock(end)}`;
+}
+
+// Collect the approved spaces in the order the user assigned them. Rows keep
+// their own categories and photo references so the timestamped plan can name
+// every approved image individually later.
+function timestampedSpaces(scenePlan = [], imagePlan = []) {
+  const entries = [];
+  const push = (entry) => {
+    const photoIndexes = (Array.isArray(entry.photoIndexes) ? entry.photoIndexes : [])
+      .map(Number)
+      .filter((n) => Number.isInteger(n) && n >= 0 && n < Math.max(1, imagePlan.length));
+    const labels = (Array.isArray(entry.labels) ? entry.labels : []).map((value) => clean(value, 80)).filter(Boolean);
+    const categories = (Array.isArray(entry.categories) ? entry.categories : []).map((value) => clean(value, 60)).filter(Boolean);
+    const room = clean(entry.room, 80) || labels[0] || categories[0];
+    if (!room && !photoIndexes.length) return;
+    entries.push({
+      room: room || 'Approved space',
+      categories,
+      labels,
+      photoIndexes,
+    });
+  };
+
+  if (scenePlan.length) {
+    scenePlan.forEach((row) => {
+      const photoIndexes = Array.isArray(row.photoIndexes) && row.photoIndexes.length
+        ? row.photoIndexes
+        : row.photoIndex != null
+          ? [row.photoIndex]
+          : [];
+      push({ room: row.room, labels: row.labels, categories: row.categories || row.labels, photoIndexes });
+    });
+  }
+
+  if (!entries.length && imagePlan.length) {
+    const groups = new Map();
+    imagePlan.forEach((photo, index) => {
+      const category = clean(photo.category || photo.label || photo.room, 60) || 'Interior';
+      const key = category.toLowerCase();
+      if (!groups.has(key)) {
+        groups.set(key, {
+          room: clean(photo.label || photo.room || category, 80) || category,
+          categories: [category],
+          labels: [],
+          photoIndexes: [],
+        });
+      }
+      const group = groups.get(key);
+      group.labels.push(clean(photo.label || category, 80));
+      group.photoIndexes.push(index);
+    });
+    groups.forEach(push);
+  }
+
+  if (!entries.length) {
+    DEFAULT_ROOMS.slice(0, 4).forEach((room) => push({ room, categories: [], labels: [], photoIndexes: [] }));
+  }
+  return entries;
+}
+
+const HALLWAY_PATTERN = /\b(hallway|hall|stair|staircase|foyer|entry|entryway|landing|corridor|passage)\b/i;
+
+function isHallwaySpace(space) {
+  return [space.room, ...(space.categories || []), ...(space.labels || [])].some((value) => HALLWAY_PATTERN.test(value || ''));
+}
+
+// Build the fixed four-beat plan from the approved category order:
+// arrival → next category → adjoining category → hallway exit. If the photos
+// contain no hallway, the final approved space becomes the exit instead of
+// inventing architecture that is not there.
+function buildTimestampedPlan(scenePlan = [], imagePlan = []) {
+  const spaces = timestampedSpaces(scenePlan, imagePlan);
+  const hallway = spaces.find(isHallwaySpace) || null;
+  const arrival = spaces[0];
+  let feature = spaces[1] || arrival;
+  let adjoining = spaces[2] || spaces[spaces.length - 1] || arrival;
+  let exit = hallway || spaces[3] || spaces[spaces.length - 1] || adjoining;
+
+  // Keep adjacent beats on different approved spaces where alternatives exist.
+  if (feature === arrival && spaces.length > 1) feature = spaces[1];
+  if (adjoining === feature && spaces.length > 2) adjoining = spaces[2];
+  if (exit === adjoining) {
+    const alternative = spaces.find((space) => space !== adjoining && space !== feature && space !== arrival);
+    if (alternative) exit = alternative;
+  }
+
+  const picked = [arrival, feature, adjoining, exit];
+  return TIMESTAMPED_SEGMENTS.map((segment, index) => {
+    const space = picked[index] || arrival;
+    const category = space.categories[0] || space.room;
+    const hallwayExit = segment.role === 'exit' && isHallwaySpace(space);
+    const direction =
+      segment.role === 'arrival'
+        ? `Anchor frame: establish the ${space.room} and introduce the ${category} category for the arrival.`
+        : segment.role === 'features'
+          ? `Slow pan into the ${space.room}, highlighting the features of the ${category} category.`
+          : segment.role === 'adjoining'
+            ? `Detail the flow into the adjoining ${space.room}${space.categories.length ? ` (${space.categories.join(', ')})` : ''}.`
+            : hallwayExit
+              ? `Clean exit through the hallway${space.room && !HALLWAY_PATTERN.test(space.room) ? '' : `, the ${space.room}`}.`
+              : `Clean exit through the final approved space, the ${space.room}.`;
+
+    return {
+      ...segment,
+      room: space.room,
+      categories: space.categories,
+      labels: space.labels,
+      photoIndexes: space.photoIndexes,
+      photoIndex: space.photoIndexes[0] ?? null,
+      duration: segment.end - segment.start,
+      timestamp: timestampLabel(segment.start, segment.end),
+      direction,
+    };
+  });
+}
 
 const WORDS_PER_SECOND = 2.4;
 
@@ -389,12 +552,20 @@ function buildMessages({ property, agent, options = {} }) {
   const focusPosition = Math.max(0, Number(focus?.position) || 0);
   const previous = focus?.previous && typeof focus.previous === 'object' ? focus.previous : null;
   const next = focus?.next && typeof focus.next === 'object' ? focus.next : null;
-  const scenePlan = Array.isArray(options.scenePlan) ? options.scenePlan.slice(0, 12) : [];
-  const sceneCount = focus ? 1 : (scenePlan.length || Math.min(12, Math.max(1, Number(options.sceneCount) || 6)));
+  const approvedScenePlan = Array.isArray(options.scenePlan) ? options.scenePlan.slice(0, 12) : [];
   const duration = Math.min(30, Math.max(4, Number(options.duration) || 8));
   const language = clean(options.language, 40) || 'English';
   const tone = clean(options.tone, 200) || 'warm, confident, conversational luxury real-estate host';
   const styleKey = cleanStyle(options.style);
+  const timestamped = styleKey === 'timestamped';
+  // Timestamped mode always uses the fixed four-beat 30-second plan, either
+  // supplied by generateScript or rebuilt here for direct prompt tests.
+  const scenePlan = timestamped && !focus
+    ? (Array.isArray(options.timestampedPlan) && options.timestampedPlan.length
+        ? options.timestampedPlan.slice(0, 4)
+        : buildTimestampedPlan(approvedScenePlan, imagePlan))
+    : approvedScenePlan;
+  const sceneCount = focus ? 1 : (scenePlan.length || Math.min(12, Math.max(1, Number(options.sceneCount) || 6)));
   const styleGuide = STYLE_GUIDES[styleKey];
   const customInstruction = clean(options.instructionCustom, 2000);
   const stageNotes = options.stageNotes && typeof options.stageNotes === 'object' ? options.stageNotes : {};
@@ -420,6 +591,9 @@ function buildMessages({ property, agent, options = {} }) {
     'You write spoken walkthrough narration that guides the viewer seamlessly through the property with fluid, continuous camera movement.',
     'Every script is one continuous, progressive walkthrough — exterior first, then logically through the interior, ending with a strong summary and call to action.',
     'Scenes must flow into one another with natural transitions, one consistent tone, and no fragmented or repetitive descriptions.',
+    ...(timestamped
+      ? ['This request is a 30-second timestamped director sequence: the camera path, visual action and voiceover must sync to the exact segment order and timestamps.']
+      : []),
     'Each scene must meet its word budget. Never return an abbreviated summary when a full scene is requested.',
     'The property photos are the only source of truth. Never invent rooms, furniture, fixtures, structures, views or finishes that are not visible in them.',
     'Never mention a human camera operator, videographer or crew in the narration.',
@@ -445,18 +619,40 @@ function buildMessages({ property, agent, options = {} }) {
               ? [scene.photoIndex]
               : []
           ).map(Number).filter((n) => Number.isInteger(n) && n >= 0);
-          return `${index + 1}. ${clean(scene.room, 80) || `Scene ${index + 1}`} — ${seconds}s — ${budget.min}–${budget.max} words — approved categories: ${categories
+          const stamp = clean(scene.timestamp, 40)
+            || (Number.isFinite(Number(scene.start)) && Number.isFinite(Number(scene.end))
+              ? timestampLabel(scene.start, scene.end)
+              : '');
+          const beat = clean(scene.direction, 300);
+          return `${index + 1}. ${stamp ? `${stamp} — ` : ''}${clean(scene.room, 80) || `Scene ${index + 1}`} — ${seconds}s — ${budget.min}–${budget.max} words${beat ? ` — camera/action beat: ${beat}` : ''} — approved categories: ${categories
             .map((label) => clean(label, 60))
             .filter(Boolean)
             .join(', ') || 'none'} — approved images (identify every one individually): ${indexes.map((i) => imageDescriptor(imagePlan, i)).filter(Boolean).join('; ') || 'none'}`;
         })
-        .join('\n')}\nWrite each scene for the room shown and set photoIndex to that scene's first approved photo index. Keep the approved scenes, rooms, durations, categories and photo groups exactly as given. Do not merge unrelated room categories into one scene. Name every approved image individually by its image number and label in that scene's visualPrompt. If the approved order differs from a perfect exterior-to-interior flow, use the narration to bridge the spaces so the tour still feels continuous and progressive. The final scene must land the summary and call to action.`
+        .join('\n')}\nWrite each scene for the room shown and set photoIndex to that scene's first approved photo index. Keep the approved scenes, rooms, durations, categories and photo groups exactly as given. Do not merge unrelated room categories into one scene. Name every approved image individually by its image number and label in that scene's visualPrompt. If the approved order differs from a perfect exterior-to-interior flow, use the narration to bridge the spaces so the tour still feels continuous and progressive. The final scene must land the summary and call to action.` +
+      (timestamped ? '\nThe approved scene plan is the fixed 30-second timestamped sequence. Return exactly these four scenes in this order, keep each timestamp window, and write each scene\'s camera path and visual action to match its beat. Do not add, remove, merge or reorder segments.' : '')
     : '';
 
   const singleScene = focus ? ' — regenerate exactly one scene' : '';
+  const timestampBudgets = scenePlan
+    .map((scene, index) => {
+      const budget = wordBudget(Number(scene.duration) || duration);
+      return `scene ${index + 1}${scene.timestamp ? ` (${scene.timestamp})` : ''} ${budget.min}–${budget.max} words`;
+    })
+    .join('; ');
   const lengthRule = focus
     ? `- This scene must be ${focusBudget.min}–${focusBudget.max} words so it fills ${Number(options.focus?.duration) || duration} seconds of narration. Do not return a one-line summary.`
-    : `- Narration must be speakable in about ${duration} seconds at ~2.4 words per second: ${globalBudget.min}–${globalBudget.max} words per scene. This is a hard length requirement — never truncate a scene early and never write a short summary in place of a full scene.`;
+    : timestamped
+      ? `- Match the timestamp windows exactly — ${timestampBudgets}. These are hard limits so the voiceover stays in sync with the 30-second camera walkthrough.`
+      : `- Narration must be speakable in about ${duration} seconds at ~2.4 words per second: ${globalBudget.min}–${globalBudget.max} words per scene. This is a hard length requirement — never truncate a scene early and never write a short summary in place of a full scene.`;
+
+  const timestampBlock = timestamped
+    ? `TIMESTAMPED DIRECTOR SEQUENCE — 30-second window
+${styleGuide.direction}
+SEGMENT MAP — follow this exact order and sync the camera path, visual action and voiceover:
+${scenePlan.map((scene, index) => `${index + 1}. ${scene.timestamp || timestampLabel(scene.start, scene.end)} (${scene.start}s–${scene.end}s) — ${scene.room}${scene.categories?.length ? ` [${scene.categories.join(', ')}]` : ''} — ${scene.direction}`).join('\n')}
+Each scene is one timestamped beat. The narration must be written so its words fit inside that segment, and the visualPrompt must describe the camera path and visual action for that beat. Do not put timecodes, timestamps or stage directions inside the narration itself.`
+    : '';
 
   const user = `Create a ${sceneCount}-scene video tour script${singleScene}.
 
@@ -466,6 +662,7 @@ The property images have already been analysed; their labels are listed under AV
 
 VIDEO STYLE — ${styleGuide.label.toUpperCase()}
 ${styleGuide.direction}
+${timestampBlock ? `\n${timestampBlock}` : ''}
 
 CONTINUITY DIRECTIVE — applies to the whole tour
 ${CONTINUITY_DIRECTIVE}
@@ -505,6 +702,7 @@ ${lengthRule}
 
 ${transcript ? `The presenter already recorded this narration. Keep the script aligned to it and reuse its wording where possible:\n"""${transcript}"""` : ''}
 ${focus ? `REGENERATE ONE SCENE — this is scene ${focusPosition || '?'}${Number(focus.total) ? ` of ${Number(focus.total)}` : ''}. Keep the same room (${clean(focus.room, 80)}), duration and approved reference images.
+${clean(focus.timestamp, 40) ? `This scene is the ${clean(focus.timestamp, 40)} segment of the 30-second timestamped sequence. Keep its camera path and visual action beat${clean(focus.direction, 300) ? `: ${clean(focus.direction, 300)}` : '.'}` : ''}
 Current narration: ${clean(focus.narration, 800)}. Rewrite it fresh with a different, natural phrasing while keeping the same facts and the requested length.${focus.note ? ` Director note: ${clean(focus.note, 500)}` : ''}
 ${clean(focus.important, 800) ? `PRESERVE these important visible details: ${clean(focus.important, 800)}.` : ''}
 ${clean(focus.negatives, 800) ? `PRESERVE these negative constraints: ${clean(focus.negatives, 800)}.` : ''}
@@ -517,7 +715,11 @@ OUTPUT JSON SHAPE
   "scenes": [
     {
       "room": "Kitchen",
-      "photoIndex": 2,
+      "photoIndex": 2,${timestamped ? `
+      "start": 0,
+      "end": 8,
+      "timestamp": "0:00–0:08",
+      "role": "arrival",` : ''}
       "narration": "spoken words only",
       "visualPrompt": "cinematic visual direction naming every approved image and category",
       "important": "must-show details visible in the approved photos",
@@ -556,10 +758,27 @@ function normalizeScenes(payload, { sceneCount = 6, duration = 8, imagePlan = []
       const fallbackImportant = chosenPhoto
         ? [chosenPhoto.label, chosenPhoto.category].map((value) => clean(value, 80)).filter(Boolean).join('; ')
         : '';
+      const approvedIndexes = (Array.isArray(scene?.photoIndexes)
+        ? scene.photoIndexes
+        : Array.isArray(scene?.photo_indexes)
+          ? scene.photo_indexes
+          : []
+      )
+        .map(Number)
+        .filter((n) => Number.isInteger(n) && n >= 0 && n < Math.max(1, imagePlan.length))
+        .slice(0, 4);
+      const photoIndexes = approvedIndexes.length ? approvedIndexes : photoIndex != null ? [photoIndex] : [];
+      const startRaw = Number(scene?.start ?? scene?.startTime ?? scene?.startSeconds);
+      const endRaw = Number(scene?.end ?? scene?.endTime ?? scene?.endSeconds);
+      const start = Number.isFinite(startRaw) ? Math.max(0, startRaw) : null;
+      const end = Number.isFinite(endRaw) ? Math.max(start ?? 0, endRaw) : null;
+      const timestamp = clean(scene?.timestamp ?? scene?.timecode ?? scene?.time, 40)
+        || (start != null && end != null ? timestampLabel(start, end) : '');
       return {
         id: store.id(),
         room,
         photoIndex,
+        photoIndexes,
         photoLabel: chosenPhoto ? clean(chosenPhoto.label || chosenPhoto.room || chosenPhoto.category, 80) : '',
         narration,
         visualPrompt:
@@ -573,6 +792,11 @@ function normalizeScenes(payload, { sceneCount = 6, duration = 8, imagePlan = []
           DEFAULT_NEGATIVE_PROMPT,
         camera: clean(scene?.camera ?? scene?.shot ?? scene?.cameraMove, 120) || 'slow dolly-in',
         duration: Math.min(30, Math.max(4, Number(scene?.duration) || Number(duration) || 8)),
+        start,
+        end,
+        timestamp,
+        role: clean(scene?.role, 40),
+        direction: clean(scene?.direction ?? scene?.beat, 300),
       };
     })
     .filter(Boolean);
@@ -669,6 +893,14 @@ function applyFocus(scenes, focus, imagePlan) {
   const focusSeconds = Number(focus.duration);
   if (Number.isFinite(focusSeconds) && focusSeconds > 0) scene.duration = Math.min(30, Math.max(4, focusSeconds));
 
+  // The timestamped cut keeps each regenerated scene on its original beat,
+  // camera path and visual action so the 30-second sequence stays in sync.
+  if (clean(focus.timestamp, 40)) scene.timestamp = clean(focus.timestamp, 40);
+  if (Number.isFinite(Number(focus.start))) scene.start = Math.max(0, Number(focus.start));
+  if (Number.isFinite(Number(focus.end))) scene.end = Math.max(Number(scene.start) || 0, Number(focus.end));
+  if (clean(focus.role, 40)) scene.role = clean(focus.role, 40);
+  if (clean(focus.direction, 300)) scene.direction = clean(focus.direction, 300);
+
   // Regenerating any scene after the first must continue the exact tour that
   // was already approved: open by explicitly referencing the previous space
   // and carry the same physical camera movement into this one.
@@ -693,15 +925,78 @@ function applyFocus(scenes, focus, imagePlan) {
   return scenes;
 }
 
+// A local, spoken-only line for each timestamped beat. It is used only when
+// the script model returns fewer scenes than the four-beat cut, so the fallback
+// still follows the ordered arrival → pan → adjoining flow → hallway exit.
+function timestampedFallbackNarration(segment = {}) {
+  const room = clean(segment.room, 80) || 'this space';
+  const category = clean(segment.categories?.[0], 60) || room;
+  if (segment.role === 'arrival') {
+    return `Welcome. We begin at the ${room}, holding a steady anchor frame as the ${category} sets the tone for the tour.`;
+  }
+  if (segment.role === 'features') {
+    return `A slow pan carries us into the ${room}, revealing the ${category} and the details that make this space feel considered.`;
+  }
+  if (segment.role === 'adjoining') {
+    return `The flow leads naturally into the adjoining ${room}, where the ${category} continues the same calm, open rhythm.`;
+  }
+  return 'A clean exit through the hallway closes the tour, with one last look at the home and a simple next step.';
+}
+
+// Force the model output onto the fixed timestamped plan. Missing scenes are
+// filled from the deterministic fallback so the 30-second cut is never short a
+// beat; every scene carries its start, end, timestamp and camera/action beat.
+function applyTimestampedPlan(scenes, plan, { property = {}, imagePlan = [] } = {}) {
+  if (!Array.isArray(plan) || !plan.length) return scenes;
+  const fallback = mockScenes(property, {
+    sceneCount: plan.length,
+    duration: plan[0]?.duration || 8,
+    imagePlan,
+    style: 'timestamped',
+  });
+  return plan.map((segment, index) => {
+    const generated = scenes[index] || null;
+    const base = { ...(generated || fallback[index] || {}) };
+    if (!generated) base.narration = timestampedFallbackNarration(segment);
+    base.room = segment.room || base.room;
+    if (segment.photoIndexes?.length) {
+      base.photoIndexes = segment.photoIndexes.slice();
+      base.photoIndex = segment.photoIndexes[0];
+      base.photoLabel = clean(segment.labels?.[0] || imagePlan[segment.photoIndexes[0]]?.label || segment.room, 80);
+    } else if (segment.photoIndex != null) {
+      base.photoIndex = segment.photoIndex;
+      base.photoIndexes = [segment.photoIndex];
+    }
+    base.duration = segment.duration;
+    base.start = segment.start;
+    base.end = segment.end;
+    base.timestamp = segment.timestamp;
+    base.role = segment.role;
+    base.camera = segment.camera;
+    base.direction = segment.direction;
+    const beat = `Timestamp ${segment.timestamp} — ${segment.direction}`;
+    const prompt = clean(base.visualPrompt, 2000);
+    base.visualPrompt = prompt && prompt.toLowerCase().includes(segment.timestamp.toLowerCase())
+      ? prompt
+      : `${beat} ${prompt || `Fluid, continuous camera movement through the ${segment.room} from the previous space.`}`;
+    return base;
+  });
+}
+
 async function generateScript({ property, agent, options = {} }) {
   const models = store.getModels().script;
   const scriptModel = clean(options.model, 200) || models.model;
   const imagePlan = Array.isArray(options.imagePlan) ? options.imagePlan.slice(0, 32) : [];
   const focus = options.focus || null;
-  const scenePlan = Array.isArray(options.scenePlan) ? options.scenePlan.slice(0, 12) : [];
-  const sceneCount = scenePlan.length || Math.min(12, Math.max(1, Number(options.sceneCount) || 6));
+  const approvedScenePlan = Array.isArray(options.scenePlan) ? options.scenePlan.slice(0, 12) : [];
   const duration = Math.min(30, Math.max(4, Number(options.duration) || 8));
   const styleKey = cleanStyle(options.style);
+  const timestamped = styleKey === 'timestamped';
+  // The timestamped style always generates the fixed four-beat 30-second cut.
+  // Regenerating one scene keeps that scene's approved timestamp from the focus.
+  const timestampedPlan = timestamped && !focus ? buildTimestampedPlan(approvedScenePlan, imagePlan) : null;
+  const scenePlan = timestampedPlan || approvedScenePlan;
+  const sceneCount = scenePlan.length || Math.min(12, Math.max(1, Number(options.sceneCount) || 6));
   const focusDuration = focus ? Math.min(30, Math.max(4, Number(focus.duration) || duration)) : duration;
 
   const localScenes = () => {
@@ -726,6 +1021,15 @@ async function generateScript({ property, agent, options = {} }) {
         }
         const plannedDuration = Number(planned.duration);
         scene.duration = Math.min(30, Math.max(4, (Number.isFinite(plannedDuration) && plannedDuration > 0 ? plannedDuration : 0) || scene.duration || duration));
+        if (planned.start != null) scene.start = planned.start;
+        if (planned.end != null) scene.end = planned.end;
+        if (planned.timestamp) scene.timestamp = planned.timestamp;
+        if (planned.role) scene.role = planned.role;
+        if (planned.direction) scene.direction = planned.direction;
+        if (planned.camera) scene.camera = planned.camera;
+        if (planned.direction) {
+          scene.visualPrompt = `Timestamp ${planned.timestamp || ''} — ${planned.direction} ${clean(scene.visualPrompt, 1500)}`.trim();
+        }
       });
     }
     if (focus && scenes[0]) {
@@ -760,13 +1064,21 @@ async function generateScript({ property, agent, options = {} }) {
   try {
     const result = await openrouter.chat({
       model: scriptModel,
-      messages: buildMessages({ property, agent, options }),
+      messages: buildMessages({
+        property,
+        agent,
+        options: { ...options, scenePlan: approvedScenePlan, timestampedPlan },
+      }),
       temperature: Number(models.temperature) || 0.7,
       maxTokens: Number(models.maxTokens) || 4096,
       jsonMode: true,
     });
     const parsed = openrouter.parseJsonLoose(result.content);
-    const fitted = applyFocus(normalizeScenes(parsed, { sceneCount, duration, imagePlan }), focus, imagePlan).slice(0, focus ? 1 : undefined);
+    let normalized = normalizeScenes(parsed, { sceneCount, duration, imagePlan });
+    if (timestampedPlan) {
+      normalized = applyTimestampedPlan(normalized, timestampedPlan, { property, imagePlan });
+    }
+    const fitted = applyFocus(normalized, focus, imagePlan).slice(0, focus ? 1 : undefined);
     const locked = enforceReferenceLock(fitted, {
       scenePlan: focus ? [] : scenePlan,
       imagePlan,
@@ -810,6 +1122,8 @@ module.exports = {
   enforceReferenceLock,
   wordBudget,
   countWords,
+  buildTimestampedPlan,
+  TIMESTAMPED_SEGMENTS,
   STYLE_GUIDES,
   CONTINUITY_DIRECTIVE,
   DEFAULT_NEGATIVE_PROMPT,

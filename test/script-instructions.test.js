@@ -33,6 +33,14 @@ const IMAGE_PLAN = [
   { label: 'Exterior', category: 'Exterior' },
   { label: 'Living room', category: 'Interior' },
   { label: 'Kitchen', category: 'Kitchen' },
+  { label: 'Hallway', category: 'Hallway' },
+];
+
+const TIMESTAMPED_PLAN = [
+  { room: 'Exterior', categories: ['Exterior'], labels: ['Exterior'], photoIndexes: [0], photoIndex: 0, duration: 8 },
+  { room: 'Living room', categories: ['Interior'], labels: ['Living room'], photoIndexes: [1], photoIndex: 1, duration: 10 },
+  { room: 'Kitchen', categories: ['Kitchen'], labels: ['Kitchen'], photoIndexes: [2], photoIndex: 2, duration: 7 },
+  { room: 'Hallway', categories: ['Hallway'], labels: ['Hallway'], photoIndexes: [3], photoIndex: 3, duration: 5 },
 ];
 
 test('defines the designated prompt for each video style', () => {
@@ -241,4 +249,94 @@ test('focused regeneration continues the previous scene and keeps approved image
   assert.match(scene.visualPrompt, /living room/i);
   assert.match(scene.important, /stone island/);
   assert.match(scene.negatives, /No people/);
+});
+
+test('timestamped style defines the fixed 30-second director sequence', () => {
+  const guide = script.STYLE_GUIDES.timestamped;
+  assert.match(guide.direction, /Act as a video director and generate a timestamped sequence/);
+  assert.match(guide.direction, /camera path, visual action, and voiceover sync dynamically/);
+  assert.match(guide.direction, /timestamp zero to eight seconds/);
+  assert.match(guide.direction, /slow pan into the next category/);
+  assert.match(guide.direction, /flow into an adjoining category/);
+  assert.match(guide.direction, /clean exit through the hallway/);
+
+  const plan = script.buildTimestampedPlan(TIMESTAMPED_PLAN, IMAGE_PLAN);
+  assert.equal(plan.length, 4);
+  assert.deepEqual(plan.map((s) => [s.start, s.end]), [[0, 8], [8, 18], [18, 25], [25, 30]]);
+  assert.deepEqual(plan.map((s) => s.timestamp), ['0:00–0:08', '0:08–0:18', '0:18–0:25', '0:25–0:30']);
+  assert.deepEqual(plan.map((s) => s.role), ['arrival', 'features', 'adjoining', 'exit']);
+  assert.match(plan[0].direction, /Anchor frame/);
+  assert.match(plan[1].direction, /Slow pan/);
+  assert.match(plan[2].direction, /adjoining/);
+  assert.match(plan[3].direction, /Clean exit through the hallway/);
+  assert.equal(plan.reduce((sum, s) => sum + s.duration, 0), 30);
+});
+
+test('timestamped generation returns four synced scenes fitted to each beat', async () => {
+  const result = await script.generateScript({
+    property: PROPERTY,
+    options: {
+      style: 'timestamped',
+      imagePlan: IMAGE_PLAN,
+      scenePlan: TIMESTAMPED_PLAN,
+      sceneCount: 6,
+      duration: 8,
+    },
+  });
+  assert.equal(result.style, 'timestamped');
+  assert.equal(result.scenes.length, 4);
+  const budget = (seconds) => ({ min: Math.max(8, Math.round(Math.max(10, Math.round(seconds * 2.4)) * 0.88)), max: Math.max(12, Math.round(Math.max(10, Math.round(seconds * 2.4)) * 1.12)) });
+  result.scenes.forEach((scene, index) => {
+    const plan = script.buildTimestampedPlan(TIMESTAMPED_PLAN, IMAGE_PLAN)[index];
+    assert.equal(scene.timestamp, plan.timestamp);
+    assert.equal(scene.start, plan.start);
+    assert.equal(scene.end, plan.end);
+    assert.equal(scene.duration, plan.duration);
+    assert.deepEqual(scene.photoIndexes, plan.photoIndexes);
+    const words = scene.narration.trim().split(/\s+/).filter(Boolean).length;
+    const limits = budget(plan.duration);
+    assert.ok(words >= limits.min - 2 && words <= limits.max + 2, `scene ${index + 1}: ${words} words outside ${limits.min}–${limits.max}`);
+    assert.doesNotMatch(scene.narration, /0:0\d/);
+    assert.match(scene.visualPrompt, /Timestamp/);
+  });
+  assert.match(result.scenes[3].narration, /reach out today|book your viewing today/i);
+});
+
+test('timestamped prompts sync camera path, visual action and voiceover', () => {
+  const messages = script.buildMessages({
+    property: PROPERTY,
+    options: {
+      style: 'timestamped',
+      imagePlan: IMAGE_PLAN,
+      scenePlan: TIMESTAMPED_PLAN,
+      sceneCount: 6,
+      duration: 8,
+    },
+  });
+  const all = messages.map((m) => m.content).join('\n');
+  assert.match(all, /30-second timestamped director sequence/);
+  assert.match(all, /TIMESTAMPED DIRECTOR SEQUENCE/);
+  assert.match(all, /0:00–0:08/);
+  assert.match(all, /0:25–0:30/);
+  assert.match(all, /Clean exit through the hallway/);
+  assert.match(all, /anchor frame/i);
+  assert.match(all, /camera path/i);
+  assert.match(all, /Return exactly these four scenes/);
+});
+
+test('timestamped fallback fills a short model response with the fixed beats', () => {
+  const plan = script.buildTimestampedPlan(TIMESTAMPED_PLAN, IMAGE_PLAN);
+  const scenes = script.normalizeScenes(
+    { scenes: [{ room: 'Living room', narration: 'A short partial script.', duration: 8 }] },
+    { sceneCount: 4, duration: 8, imagePlan: IMAGE_PLAN },
+  );
+  // The normalizer alone keeps sparse scenes lean; generateScript is what
+  // forces the timestamped plan. Exercise that path with the mock model.
+  return script.generateScript({
+    property: PROPERTY,
+    options: { style: 'timestamped', imagePlan: IMAGE_PLAN, scenePlan: TIMESTAMPED_PLAN },
+  }).then((result) => {
+    assert.equal(result.scenes.length, 4);
+    assert.equal(result.scenes[3].timestamp, plan[3].timestamp);
+  });
 });

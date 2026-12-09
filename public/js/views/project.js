@@ -71,7 +71,48 @@ const STYLE_PRESETS = {
     label: 'Rental',
     hint: 'Practical move-in and investment focus with location convenience.',
   },
+  timestamped: {
+    label: 'Timestamped sequence',
+    hint: '30-second director cut — four timed segments synced to camera, action and voiceover.',
+  },
 };
+
+// Fixed 30-second director cut: 0:00–0:08 arrival anchor, 0:08 slow pan into the
+// next category, 0:18 flow into the adjoining category, 0:25 hallway exit.
+const TIMESTAMPED_BEATS = [
+  { start: 0, end: 8, role: 'arrival', camera: 'steady anchor frame on the arrival category' },
+  { start: 8, end: 18, role: 'features', camera: 'slow pan into the next category' },
+  { start: 18, end: 25, role: 'adjoining', camera: 'fluid move into the adjoining category' },
+  { start: 25, end: 30, role: 'exit', camera: 'clean exit through the hallway' },
+];
+
+// Clamp a timestamped scene back onto its 30-second beat so edits never let
+// the camera path, visual action and voiceover drift out of sync. The fixed
+// beat table only applies while the timestamped style is active. The helper
+// takes the style explicitly because it is defined at module scope.
+function timestampedBeat(scene, index, style) {
+  if (scene && scene.timestamp && Number.isFinite(Number(scene.start)) && Number.isFinite(Number(scene.end))) {
+    return {
+      start: clamp(Number(scene.start), 0, 30),
+      end: clamp(Number(scene.end), 0, 30),
+      timestamp: String(scene.timestamp),
+      role: String(scene.role || ''),
+      camera: String(scene.camera || ''),
+      direction: String(scene.direction || '').trim(),
+    };
+  }
+  if (style !== 'timestamped') return null;
+  if (typeof index === 'number' && TIMESTAMPED_BEATS[index]) {
+    const beat = TIMESTAMPED_BEATS[index];
+    return { ...beat, timestamp: `${beatLabel(beat.start)}–${beatLabel(beat.end)}` };
+  }
+  return null;
+}
+
+function beatLabel(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+}
 
 // Render resolution is locked across the product.
 const LOCKED_RESOLUTION = '480p';
@@ -97,6 +138,12 @@ const STYLE_PROMPT_FALLBACK = {
     hint: 'Practical move-in and investment focus with location convenience.',
     direction:
       'You are a property management specialist. Focus your narrative on practicality, durability, and long-term value, clearly explaining how the space accommodates functional, everyday living.',
+  },
+  timestamped: {
+    label: 'Timestamped sequence',
+    hint: '30-second director cut — four timed segments synced to camera, action and voiceover.',
+    direction:
+      'Act as a video director and generate a timestamped sequence where the camera path, visual action, and voiceover sync dynamically to the specified category order within a thirty-second window. For segment one, timestamp zero to eight seconds, specify an anchor frame and introduce the category for the arrival. For segment two, eight to eighteen seconds, direct a slow pan into the next category, highlighting its features. For segment three, eighteen to twenty-five seconds, detail the flow into an adjoining category. For the final segment, twenty-five to thirty seconds, specify a clean exit through the hallway.',
   },
 };
 const CONTINUITY_FALLBACK =
@@ -500,8 +547,15 @@ export default async function render(root, params) {
   // tail to settle afterwards. Keep both values in one place so the script,
   // Voice step, clip cards and export agree.
   function walkTiming(scene) {
+    // A timestamped beat fixes the spoken window it must fill (e.g. 10s for
+    // the slow pan). Keep narration, clip buttons and export on that window.
+    const beatLength = scene && Number.isFinite(Number(scene.start)) && Number.isFinite(Number(scene.end))
+      ? Math.max(0, Number(scene.end) - Number(scene.start))
+      : 0;
     const speech = roundOne(clamp(
-      Number(project.audio?.[scene?.id]?.duration) || Number(scene?.duration) || Number(project.script.settings.duration) || 8,
+      beatLength > 0
+        ? beatLength
+        : Number(project.audio?.[scene?.id]?.duration) || Number(scene?.duration) || Number(project.script.settings.duration) || 8,
       4,
       30
     ));
@@ -589,6 +643,17 @@ export default async function render(root, params) {
       'keeping the same architecture, finishes, furniture and lighting.',
     ].join(' ');
 
+    // Timestamped sequences keep the same category order, camera path and
+    // narration window in every generated scene. The timestamp is carried on
+    // the scene itself, so regenerated clips stay on their original beat.
+    const activeStyle = project.script.settings.videoStyle || 'walkthrough';
+    const beat = timestampedBeat(scene, index, activeStyle);
+    const timestampedLine = activeStyle === 'timestamped' && beat
+      ? `Timestamped director sequence: this clip is the ${beat.timestamp} segment (${beat.start}s–${beat.end}s) of the 30-second cut. Camera path, visual action and voiceover stay in sync for this window — ${beat.direction || 'follow the approved category order and hand off to the next segment'} — then hold until the next segment begins.`
+      : scene.timestamp && beat
+        ? `Timestamped segment ${beat.timestamp} (${beat.start}s–${beat.end}s) of the 30-second director cut. Keep the camera path, visual action and voiceover in sync for this window${beat.direction ? `: ${beat.direction}` : ''}.`
+        : '';
+
     const referenceLine = presenter
       ? `Reference photos in order: 1 — ${presenterName} presenter portrait (identity reference; preserve their face, hair, build and outfit exactly); ${images.length ? images.map((label, i) => `${i + 2} — ${label}`).join('; ') : 'no room photo supplied'}. Use the room photos only for the real architecture, furniture, finishes and view.`
       : images.length
@@ -617,6 +682,7 @@ export default async function render(root, params) {
       scene.camera ? `Requested camera move: ${scene.camera}.` : '',
       cameraDirection,
       timingLine,
+      timestampedLine,
       continuity,
       stageInstruction('generate') ? `Director instructions for this stage: ${stageInstruction('generate')}.` : '',
       `Negative prompt — never include: ${negatives}.`,
@@ -1243,6 +1309,11 @@ export default async function render(root, params) {
             negatives: item.negatives,
             camera: item.camera,
             duration: item.duration,
+            start: item.start,
+            end: item.end,
+            timestamp: item.timestamp,
+            role: item.role,
+            direction: item.direction,
             photoIndex: item.photoIndex,
             photoIndexes: scenePhotoList(item),
             model: item.model,
@@ -1274,6 +1345,11 @@ export default async function render(root, params) {
             photoIndex: scene.photoIndex,
             photoIndexes: scenePhotoList(scene),
             duration: scene.duration || settings.duration,
+            start: scene.start,
+            end: scene.end,
+            timestamp: scene.timestamp,
+            role: scene.role,
+            direction: scene.direction,
             position,
             total: tourScenes.length,
             previous,
@@ -1289,7 +1365,19 @@ export default async function render(root, params) {
       scene.important = next.important || scene.important;
       scene.negatives = next.negatives || sceneNegatives(scene);
       scene.camera = next.camera || scene.camera;
-      scene.duration = clamp(next.duration || scene.duration, 4, 30);
+      // A regenerated timestamped scene keeps its original beat, camera path
+      // and window so the 30-second sequence stays in sync end to end.
+      if (next.timestamp || scene.timestamp) {
+        scene.timestamp = next.timestamp || scene.timestamp;
+        scene.start = Number.isFinite(Number(next.start)) ? Number(next.start) : scene.start;
+        scene.end = Number.isFinite(Number(next.end)) ? Number(next.end) : scene.end;
+        scene.role = next.role || scene.role || '';
+        scene.direction = next.direction || scene.direction || '';
+        const windowSeconds = scene.end != null && scene.start != null ? scene.end - scene.start : 0;
+        scene.duration = clamp(windowSeconds > 0 ? windowSeconds : (next.duration || scene.duration), 4, 30);
+      } else {
+        scene.duration = clamp(next.duration || scene.duration, 4, 30);
+      }
       if (Number.isInteger(Number(next.photoIndex))) {
         const suggested = clamp(Number(next.photoIndex), 0, Math.max(0, (property.photos || []).length - 1));
         const approved = scenePhotoList(scene);
@@ -1387,7 +1475,14 @@ export default async function render(root, params) {
           photoIndex,
           photoIndexes,
           photoLabel: photoIndex != null ? (plan[photoIndex]?.label || propertyPhotoLabel(photoIndex)) : '',
-          duration: planned.duration || s.duration,
+          duration: timestampedBeat(s, index, settings.videoStyle || 'walkthrough')?.end != null && timestampedBeat(s, index, settings.videoStyle || 'walkthrough')?.start != null
+            ? timestampedBeat(s, index, settings.videoStyle || 'walkthrough').end - timestampedBeat(s, index, settings.videoStyle || 'walkthrough').start
+            : (planned.duration || s.duration),
+          start: s.start ?? planned.start ?? (timestampedBeat(null, index, settings.videoStyle || 'walkthrough')?.start ?? null),
+          end: s.end ?? planned.end ?? (timestampedBeat(null, index, settings.videoStyle || 'walkthrough')?.end ?? null),
+          timestamp: s.timestamp || planned.timestamp || timestampedBeat(null, index, settings.videoStyle || 'walkthrough')?.timestamp || '',
+          role: s.role || planned.role || timestampedBeat(null, index, settings.videoStyle || 'walkthrough')?.role || '',
+          direction: s.direction || planned.direction || '',
           model: s.model || planned.model || settings.scriptModel || config?.models?.script?.model || '',
         };
         if (oldAudio[index] && (previous[index]?.id === scene.id || previous[index]?.room === scene.room)) {
@@ -1659,6 +1754,59 @@ export default async function render(root, params) {
     const existing = scenes();
     const labelsFor = photos.map((_, index) => propertyPhotoLabel(index));
 
+    // The timestamped 30-second cut always uses its four fixed beats: arrival,
+    // slow pan, adjoining flow and hallway exit.
+    if ((project.script.settings.videoStyle || 'walkthrough') === 'timestamped') {
+      const groupsByBeat = TIMESTAMPED_BEATS.map(() => []);
+      let aisle = 0;
+      while (photos.length && groupsByBeat.some((group) => !group.length)) {
+        const slot = groupsByBeat.findIndex((group) => !group.length);
+        groupsByBeat[slot].push(aisle++ % Math.max(1, photos.length));
+        if (aisle > photos.length * 4 + 4) break;
+      }
+      photos.forEach((_, index) => {
+        if (groupsByBeat.some((group) => group.includes(index))) return;
+        const label = labelsFor[index].toLowerCase();
+        const hallwayBeat = groupsByBeat[3];
+        const isHallway = /hallway|hall|stair|corridor|passage|foyer|entry/.test(label);
+        const target = isHallway && hallwayBeat.length < 6 ? 3 : groupsByBeat.reduce((best, group, i) => (group.length < groupsByBeat[best].length ? i : best), 0);
+        groupsByBeat[target].push(index);
+      });
+      const next = groupsByBeat.map((group, i) => {
+        const prev = existing[i] || {};
+        const primary = group[0] != null ? group[0] : null;
+        const label = primary != null ? labelsFor[primary] : (prev.room || `Scene ${i + 1}`);
+        const keep = preserveText && String(prev.narration || '').trim();
+        const beat = TIMESTAMPED_BEATS[i];
+        return {
+          id: prev.id || uid(),
+          room: keep ? (prev.room || label) : label,
+          narration: prev.narration || '',
+          visualPrompt: prev.visualPrompt || '',
+          important: prev.important || '',
+          negatives: prev.negatives || defaultNegatives(),
+          camera: prev.camera || beat.camera,
+          duration: beat.end - beat.start,
+          start: beat.start,
+          end: beat.end,
+          timestamp: `${beatLabel(beat.start)}–${beatLabel(beat.end)}`,
+          role: beat.role,
+          direction: '',
+          presenter: prev.presenter,
+          photoIndex: primary,
+          photoIndexes: group,
+          photoLabel: primary != null ? label : (prev.photoLabel || prev.room || ''),
+          model: prev.model || project.script.settings.scriptModel || '',
+          status: prev.status || 'draft',
+        };
+      });
+      project.script.scenes = next;
+      project.script.settings.sceneCount = 4;
+      // The global "seconds per scene" setting stays the fallback for other
+      // styles; timestamped beats carry their own durations.
+      return next;
+    }
+
     // Prefer one distinct category per scene, ordered as a logical walkthrough
     // (exterior → living spaces → private rooms → outdoor living).
     const firstOfLabel = [];
@@ -1726,9 +1874,14 @@ export default async function render(root, params) {
   function ensureScenePlan({ force = false, preserveText = true } = {}) {
     const property = currentProperty();
     const photos = property?.photos || [];
-    const desired = clamp(Number(project.script.settings.sceneCount) || 6, 1, 12);
+    const timestamped = (project.script.settings.videoStyle || 'walkthrough') === 'timestamped';
+    const desired = timestamped ? 4 : clamp(Number(project.script.settings.sceneCount) || 6, 1, 12);
     const list = scenes();
-    const needs = force || !list.length || list.length !== desired || list.some((s, i) => s.photoIndex == null && photos.length);
+    const needs = force
+      || !list.length
+      || list.length !== desired
+      || list.some((s, i) => s.photoIndex == null && photos.length)
+      || (timestamped && list.some((s, i) => !s.timestamp || s.start !== TIMESTAMPED_BEATS[i]?.start || s.end !== TIMESTAMPED_BEATS[i]?.end));
     if (!needs) return list;
     return buildScenePlan({ count: desired, duration: project.script.settings.duration, preserveText: preserveText && list.some((s) => String(s.narration || '').trim()) });
   }
@@ -1871,10 +2024,12 @@ export default async function render(root, params) {
             return `<article class="plan-scene" data-plan-scene="${scene.id}">
               <div class="plan-scene-head">
                 <span class="scene-index">${index + 1}</span>
+                ${scene.timestamp ? `<span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}
                 <input class="input input-sm" style="max-width:200px" data-scene-field="room" data-scene-id="${scene.id}" value="${esc(scene.room)}" aria-label="Scene ${index + 1} name" />
                 <span style="flex:1"></span>
                 <span class="tiny muted">${assigned.length} reference image${assigned.length === 1 ? '' : 's'}</span>
               </div>
+              ${scene.direction ? `<div class="tiny muted" style="margin:2px 0 6px">${esc(scene.direction)}</div>` : ''}
               <div class="plan-scene-cats">
                 ${cats.length
                   ? cats.map((label) => `<span class="scene-cat">${esc(label)}</span>`).join('')
@@ -1935,6 +2090,7 @@ export default async function render(root, params) {
               return `<div class="plan-review-row">
                 <div class="flex" style="gap:8px;align-items:center">
                   <span class="scene-index">${index + 1}</span>
+                  ${scene.timestamp ? `<span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}
                   <strong style="font-size:12.5px">${esc(scene.room)}</strong>
                   <span class="tiny faint">${assigned.length} image${assigned.length === 1 ? '' : 's'}</span>
                 </div>
@@ -2018,13 +2174,29 @@ export default async function render(root, params) {
           </div>
           <label class="field">
             <span class="label">Number of scenes</span>
-            <input class="input" type="number" min="1" max="12" value="${esc(settings.sceneCount)}" data-setting="sceneCount" />
-            <span class="hint">1–12 scenes.</span>
+            ${
+              (settings.videoStyle || 'walkthrough') === 'timestamped'
+                ? `<div class="locked-field" title="The timestamped sequence always uses the fixed four-segment 30-second cut">
+                     ${icon('lock')} <span class="mono">4 scenes</span>
+                     <span class="tiny faint">fixed</span>
+                   </div>
+                   <span class="hint">0:00–0:08 arrival · 0:08–0:18 slow pan · 0:18–0:25 adjoining flow · 0:25–0:30 hallway exit.</span>`
+                : `<input class="input" type="number" min="1" max="12" value="${esc(settings.sceneCount)}" data-setting="sceneCount" />
+                   <span class="hint">1–12 scenes.</span>`
+            }
           </label>
           <label class="field">
             <span class="label">Seconds / scene</span>
-            <input class="input" type="number" min="4" max="30" value="${esc(settings.duration)}" data-setting="duration" />
-            <span class="hint">Each narration is fitted to ~${Math.round((Number(settings.duration) || 8) * 2.4)} words.</span>
+            ${
+              (settings.videoStyle || 'walkthrough') === 'timestamped'
+                ? `<div class="locked-field" title="Timestamped beats set the length of each narration">
+                     ${icon('lock')} <span class="mono">8s · 10s · 7s · 5s</span>
+                     <span class="tiny faint">fixed</span>
+                   </div>
+                   <span class="hint">Each segment’s narration is fitted to its timestamp window, and the whole tour is 30 seconds.</span>`
+                : `<input class="input" type="number" min="4" max="30" value="${esc(settings.duration)}" data-setting="duration" />
+                   <span class="hint">Each narration is fitted to ~${Math.round((Number(settings.duration) || 8) * 2.4)} words.</span>`
+            }
           </label>
           <label class="field">
             <span class="label">Language</span>
@@ -2102,6 +2274,7 @@ export default async function render(root, params) {
     return `<article class="scene-card" data-scene-card="${scene.id}">
       <div class="scene-head">
         <span class="scene-index">${index + 1}</span>
+        ${scene.timestamp ? `<span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}${scene.role ? ` · ${esc(scene.role)}` : ''}</span>` : ''}
         <input class="input" style="max-width:180px;padding:5px 9px;font-weight:650;font-size:12.5px" value="${esc(scene.room)}" data-scene-field="room" data-scene-id="${scene.id}" aria-label="Room name" />
         <span class="spacer"></span>
         <label class="switch" title="Render this scene as a talking-head lip-sync shot">
@@ -2167,11 +2340,17 @@ export default async function render(root, params) {
             <input class="input" value="${esc(scene.camera || '')}" data-scene-field="camera" data-scene-id="${scene.id}" placeholder="slow dolly-in" />
           </label>
           <label class="field">
-            <span class="label">Narration length (4–30s)</span>
-            <input class="input" type="number" min="4" max="30" value="${esc(scene.duration || 8)}" data-scene-field="duration" data-scene-id="${scene.id}" />
-            <span class="hint">${presenter ? `Presenter clip: ${timing.clip}s total with ${timing.lead}s walk-in and ${timing.tail}s tail.` : 'B-roll clip length.'}</span>
+            <span class="label">Narration length (4–30s)${scene.timestamp ? ' — locked to this timestamped beat' : ''}</span>
+            <input class="input" type="number" min="4" max="30" value="${esc(scene.duration || 8)}" data-scene-field="duration" data-scene-id="${scene.id}" ${scene.timestamp ? 'readonly title="Locked to the timestamped segment window"' : ''} />
+            <span class="hint">${scene.timestamp ? `Timestamped segment ${esc(scene.timestamp)} — the narration must fill this window. ${presenter ? `Presenter clip: ${timing.clip}s total with ${timing.lead}s walk-in and ${timing.tail}s tail.` : ''}` : presenter ? `Presenter clip: ${timing.clip}s total with ${timing.lead}s walk-in and ${timing.tail}s tail.` : 'B-roll clip length.'}</span>
           </label>
         </div>
+        ${scene.timestamp || scene.direction
+          ? `<label class="field full">
+              <span class="label">Directorial beat <span class="tiny faint">— camera path, visual action${scene.timestamp ? ` for ${esc(scene.timestamp)}` : ''}</span></span>
+              <textarea class="textarea" rows="2" data-scene-field="direction" data-scene-id="${scene.id}" placeholder="Anchor frame on the arrival category; slow pan into the next category…">${esc(scene.direction || '')}</textarea>
+            </label>`
+          : ''}
         <details class="video-agent-prompt">
           <summary>${icon('sparkles')} Full prompt sent to the video agent</summary>
           <textarea class="textarea mono" rows="6" readonly data-video-prompt="${scene.id}">${esc(videoPromptFor(scene))}</textarea>
@@ -2307,6 +2486,7 @@ export default async function render(root, params) {
       <div class="voice-script">
         <div class="flex" style="gap:7px">
           <span class="scene-index">${index + 1}</span>
+          ${scene.timestamp ? `<span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}
           <strong>${esc(scene.room)}</strong>
           <span class="badge ${presenter ? 'ready' : 'draft'}">${presenter ? 'lip-sync' : 'b-roll'}</span>
           ${
@@ -2410,7 +2590,8 @@ export default async function render(root, params) {
       <div class="clip-body">
         <div class="between" style="align-items:flex-start;gap:8px">
           <div class="grow">
-            <div class="clip-room truncate">${index + 1}. ${esc(scene.room)}</div>
+            <div class="clip-room truncate">${index + 1}. ${esc(scene.room)}${scene.timestamp ? ` <span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}</div>
+            ${scene.direction ? `<div class="tiny muted truncate" title="${esc(scene.direction)}">${esc(scene.direction)}</div>` : ''}
             <div class="clip-narr">${esc(scene.narration || '')}</div>
           </div>
           <button class="btn btn-sm btn-icon btn-ghost" data-edit-clip="${scene.id}" aria-pressed="${editing ? 'true' : 'false'}" title="${editing ? 'Close clip editor' : 'Edit clip details'}">${icon(editing ? 'x' : 'edit')}</button>
@@ -2456,6 +2637,12 @@ export default async function render(root, params) {
                 <span class="label">Visual direction</span>
                 <textarea class="textarea" rows="2" data-clip-field="visualPrompt" data-clip-id="${scene.id}">${esc(scene.visualPrompt || '')}</textarea>
               </label>
+              ${scene.timestamp || scene.direction
+                ? `<label class="field">
+                    <span class="label">Directorial beat${scene.timestamp ? ` <span class="tiny faint">${esc(scene.timestamp)}</span>` : ''}</span>
+                    <textarea class="textarea" rows="2" data-clip-field="direction" data-clip-id="${scene.id}" placeholder="Anchor frame… slow pan… adjoining flow… hallway exit…">${esc(scene.direction || '')}</textarea>
+                  </label>`
+                : ''}
               <label class="field">
                 <span class="label">Negative prompt <span class="tiny faint">— avoid</span></span>
                 <textarea class="textarea mono" rows="2" data-clip-field="negatives" data-clip-id="${scene.id}">${esc(sceneNegatives(scene))}</textarea>
@@ -2560,7 +2747,7 @@ export default async function render(root, params) {
                 <span class="num">${index + 1}</span>
               </div>
               <div class="grow">
-                <div class="clip-room">${esc(scene.room)}</div>
+                <div class="clip-room">${esc(scene.room)}${scene.timestamp ? ` <span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}</div>
                 <div class="small muted truncate">${esc(scene.narration || '')}</div>
                 <div class="flex wrap mt-1" style="gap:5px">
                   ${statusBadge(clip?.status || 'pending', { mock: clip?.mock })}
@@ -2862,10 +3049,11 @@ export default async function render(root, params) {
       '',
       ...(stageNotes.length ? ['USER INSTRUCTIONS', ...stageNotes, ''] : []),
       ...scenes().flatMap((s, i) => [
-        `SCENE ${i + 1} — ${s.room} (${s.duration || 8}s)`,
+        `SCENE ${i + 1} — ${s.room} (${s.duration || 8}s)${s.timestamp ? ` [${s.timestamp}${s.role ? ` · ${s.role}` : ''}]` : ''}`,
+        s.direction ? `Beat: ${s.direction}` : '',
         s.narration || '',
         s.important ? `Important: ${s.important}` : '',
-        s.visualPrompt ? `Visual: ${s.visualPrompt}` : '',
+        s.visualPrompt ? `Camera action: ${s.visualPrompt}` : '',
         `Negative: ${sceneNegatives(s)}`,
         '',
       ]),
@@ -3237,7 +3425,9 @@ export default async function render(root, params) {
     if (durationChange) {
       const value = clamp(Number(durationChange.value) || 8, 4, 30);
       project.script.settings.duration = value;
-      scenes().forEach((scene) => { scene.duration = value; });
+      if ((project.script.settings.videoStyle || 'walkthrough') !== 'timestamped') {
+        scenes().forEach((scene) => { scene.duration = value; });
+      }
       state.scriptReview = false;
       await save();
       paint();
@@ -3248,6 +3438,11 @@ export default async function render(root, params) {
     if (selectSetting) {
       const key = selectSetting.dataset.setting;
       project.script.settings[key] = selectSetting.value;
+      // Switching into the timestamped style forces the fixed four-beat,
+      // 30-second cut so the plan, word budgets and clip renders stay in sync.
+      if (selectSetting.value === 'timestamped') {
+        buildScenePlan({ count: 4, duration: project.script.settings.duration, preserveText: true });
+      }
       await save();
       paintStepBodyOnly();
       return;
