@@ -189,6 +189,9 @@ export default async function render(root, params) {
   // Rendering resolution is locked to 480p for every tour.
   project.script.settings.resolution = LOCKED_RESOLUTION;
   project.script.settings.instructionCustom = project.script.settings.instructionCustom || '';
+  // Presenter clips carry silent walk-in/walk-out timing around the narration.
+  project.script.settings.walkLead = clamp(project.script.settings.walkLead ?? 1, 0, 5);
+  project.script.settings.walkTail = clamp(project.script.settings.walkTail ?? 0.6, 0, 5);
   // Per-stage user instructions. Kept separate from script settings so each
   // step can carry its own notes and they survive generation.
   project.instructions =
@@ -378,6 +381,47 @@ export default async function render(root, params) {
     throw new Error('No reference image for this scene. Add property photos or a presenter portrait.');
   }
 
+  // Every approved room image that belongs to this scene. Used by both the
+  // prompt and the reference upload so the labels the renderer reads match the
+  // photos it receives.
+  function sceneRoomIndexes(scene) {
+    const property = currentProperty();
+    const photos = property?.photos || [];
+    const approved = scenePhotoList(scene).filter((i) => photos[i]);
+    if (approved.length) return approved;
+    const fallback = propertyPhotoIndex(scene);
+    return fallback != null && photos[fallback] ? [fallback] : [];
+  }
+
+  // Presenter clips use up to four references: the portrait for identity plus
+  // the approved room photos for the actual space they walk through. B-roll
+  // clips keep a single room photo.
+  async function referenceImagesForScene(scene) {
+    const presenter = sceneIsPresenter(scene);
+    const agent = currentAgent();
+    const refs = [];
+    if (presenter && agent?.image) {
+      refs.push(await ensureUpload(`agent:${agent.id}`, agent.image, `presenter-${safeFileName(agent.name)}.jpg`));
+    }
+    const property = currentProperty();
+    const photos = property?.photos || [];
+    const indexes = presenter ? sceneRoomIndexes(scene).slice(0, 3) : [];
+    for (const index of indexes) {
+      refs.push(await ensureUpload(`property:${project.propertyId}:photo-${index}`, photos[index], `scene-${scene.id.slice(0, 6)}-image-${index}.jpg`));
+    }
+    if (!presenter) {
+      const photo = propertyPhotoFor(scene);
+      if (photo) {
+        const photoKey = propertyPhotoIndex(scene);
+        refs.push(await ensureUpload(`property:${project.propertyId}:photo-${photoKey}`, photo, `scene-${scene.id.slice(0, 6)}.jpg`));
+      }
+    }
+    if (!refs.length && agent?.image) {
+      refs.push(await ensureUpload(`agent:${agent.id}`, agent.image, `presenter-${safeFileName(agent.name)}.jpg`));
+    }
+    return refs;
+  }
+
   function imagePlan() {
     const property = currentProperty();
     const photos = property?.photos || [];
@@ -447,6 +491,35 @@ export default async function render(root, params) {
     return String(scene?.negatives || '').trim() || defaultNegatives();
   }
 
+  function roundOne(value) {
+    return Math.round((Number(value) || 0) * 10) / 10;
+  }
+
+  // Narration length and rendered clip length are different for presenter
+  // scenes: the presenter needs a silent walk-in before speaking and a short
+  // tail to settle afterwards. Keep both values in one place so the script,
+  // Voice step, clip cards and export agree.
+  function walkTiming(scene) {
+    const speech = roundOne(clamp(
+      Number(project.audio?.[scene?.id]?.duration) || Number(scene?.duration) || Number(project.script.settings.duration) || 8,
+      4,
+      30
+    ));
+    if (!sceneIsPresenter(scene)) return { speech, clip: speech, lead: 0, tail: 0, presenter: false };
+
+    const requestedLead = clamp(project.script.settings.walkLead ?? 1, 0, 5);
+    const requestedTail = clamp(project.script.settings.walkTail ?? 0.6, 0, 5);
+    const clip = roundOne(clamp(speech + requestedLead + requestedTail, 4, 30));
+    const room = Math.max(0, clip - speech);
+    const lead = roundOne(Math.min(requestedLead, room));
+    const tail = roundOne(Math.max(0, room - lead));
+    return { speech, clip, lead, tail, presenter: true };
+  }
+
+  function clipDurationFor(scene) {
+    return walkTiming(scene).clip;
+  }
+
   // Free-form user instruction for one stage. The Script stage reuses the
   // existing custom-rules setting so older projects keep their notes.
   function stageInstruction(stage) {
@@ -487,17 +560,25 @@ export default async function render(root, params) {
   }
 
   // Build the full prompt handed to the video agent. It carries every approved
-  // image and category by name, the must-show details and the negative
-  // guardrails, so the renderer has the complete approved brief.
+  // image and category by name, the must-show details, the presenter reference,
+  // the walkthrough timing and the negative guardrails, so the renderer has the
+  // complete approved brief.
   function videoPromptFor(scene) {
     if (!scene) return '';
     const property = currentProperty();
     const photos = property?.photos || [];
     const approved = scenePhotoList(scene).filter((i) => photos[i]);
-    const images = approved.map((i) => propertyPhotoTitle(i));
-    const categories = sceneCategories(approved);
+    const presenter = sceneIsPresenter(scene);
+    // Presenter mode accepts four references total; reserve the first for the
+    // portrait and name exactly the room photos that are sent with it.
+    const roomIndexes = presenter ? sceneRoomIndexes(scene).slice(0, 3) : approved;
+    const images = roomIndexes.map((i) => propertyPhotoTitle(i));
+    const categories = sceneCategories(roomIndexes);
     const important = String(scene.important || '').trim();
     const negatives = sceneNegatives(scene);
+    const agent = presenter ? currentAgent() : null;
+    const presenterName = String(agent?.name || 'the presenter').trim();
+    const timing = walkTiming(scene);
     const list = scenes();
     const index = list.findIndex((item) => item.id === scene.id);
     const previous = index > 0 ? list[index - 1]?.room : '';
@@ -507,13 +588,35 @@ export default async function render(root, params) {
       next ? `and hand off naturally toward the ${next}` : 'and close the tour here',
       'keeping the same architecture, finishes, furniture and lighting.',
     ].join(' ');
+
+    const referenceLine = presenter
+      ? `Reference photos in order: 1 — ${presenterName} presenter portrait (identity reference; preserve their face, hair, build and outfit exactly); ${images.length ? images.map((label, i) => `${i + 2} — ${label}`).join('; ') : 'no room photo supplied'}. Use the room photos only for the real architecture, furniture, finishes and view.`
+      : images.length
+        ? `Approved reference images — use exactly these individually: ${images.join('; ')}.`
+        : '';
+
+    const subject = presenter
+      ? `Subject: ${presenterName} is on camera for the whole clip, walking naturally through the ${scene.room || 'space'} at an unhurried real-estate-host pace. They enter from the ${previous || 'entrance'}, stay centred in the frame as they move, and continue toward the ${next || 'final view'}. When narration audio is supplied, they speak directly to camera in precise lip-sync while walking, with natural gestures and expression.`
+      : `Subject: the ${scene.room || 'room'} itself, empty of people, with every approved detail visible.`;
+
+    const cameraDirection = presenter
+      ? `Camera direction: one continuous eye-level gimbal follow shot. Start slightly wide as ${presenterName} enters the ${scene.room || 'space'}, ease into a medium three-quarter framing as they walk and speak, and keep the room's architecture, furniture and finishes visible around them. Match the camera pace to the narration; no cuts, no orbit, no whip pan, no second person and no visible crew.`
+      : `Camera direction: one continuous eye-level gimbal walkthrough that enters the ${scene.room || 'room'}${previous ? ` from the ${previous}` : ''} and moves steadily toward the ${next || 'the final view'}, matching the narration pace. No cuts, no orbit and no whip pan.`;
+
+    const timingLine = presenter && timing.clip !== timing.speech
+      ? `Walkthrough timing: ${timing.clip}s clip. The narration starts after a ${timing.lead}s silent walk-in and runs about ${timing.speech}s; use the final ${timing.tail}s for ${presenterName} to settle in the room before the cut.`
+      : '';
+
     return [
       `Cinematic real-estate clip${scene.room ? ` of the ${scene.room}` : ''}${list.length ? ` — scene ${index + 1} of ${list.length}` : ''}.`,
-      images.length ? `Approved reference images — use exactly these individually: ${images.join('; ')}.` : '',
+      referenceLine,
       categories.length ? `Approved reference categories that must appear: ${categories.join(', ')}.` : '',
       important ? `Important details that must be visible: ${important}.` : '',
-      scene.visualPrompt ? `Camera and visual direction: ${scene.visualPrompt}` : '',
-      scene.camera ? `Camera move: ${scene.camera}.` : '',
+      subject,
+      scene.visualPrompt ? `Visual direction: ${scene.visualPrompt}` : '',
+      scene.camera ? `Requested camera move: ${scene.camera}.` : '',
+      cameraDirection,
+      timingLine,
       continuity,
       stageInstruction('generate') ? `Director instructions for this stage: ${stageInstruction('generate')}.` : '',
       `Negative prompt — never include: ${negatives}.`,
@@ -747,13 +850,17 @@ export default async function render(root, params) {
           throw new Error('No narration audio recorded for this presenter scene.');
         }
         const image = await imageForScene(scene);
-        const duration = clamp(scene.duration || project.script.settings.duration, 4, 30);
+        const references = await referenceImagesForScene(scene);
+        const timing = walkTiming(scene);
         const { job } = await api.video({
           mode: presenter ? 'reference' : 'image',
           image,
+          images: references.length ? references : [image],
           audio: presenter ? audio?.url : undefined,
+          lead: presenter ? timing.lead : undefined,
+          tail: presenter ? timing.tail : undefined,
           prompt: videoPromptFor(scene),
-          duration,
+          duration: timing.clip,
           resolution: project.script.settings.resolution,
           aspectRatio: project.script.settings.aspectRatio,
         });
@@ -1984,6 +2091,7 @@ export default async function render(root, params) {
     const target = Number(scene.duration) || project.script.settings.duration;
     const tooLong = seconds > target + 2.5;
     const presenter = sceneIsPresenter(scene);
+    const timing = walkTiming(scene);
     const property = currentProperty();
     const photos = property?.photos || [];
     const photoIndex = propertyPhotoIndex(scene, index);
@@ -2009,7 +2117,7 @@ export default async function render(root, params) {
       </div>
       <div class="scene-body">
         <label class="field full">
-          <span class="label">Narration <span class="words ${tooLong ? 'warn' : ''}" data-words="${scene.id}">${words} words · ~${seconds}s${tooLong ? ` — too long for ${target}s` : ''}</span></span>
+          <span class="label">Narration <span class="words ${tooLong ? 'warn' : ''}" data-words="${scene.id}">${words} words · ~${seconds}s speech${presenter && timing.clip !== timing.speech ? ` · ${timing.clip}s clip (${timing.lead}s walk-in + ${timing.tail}s tail)` : ''}${tooLong ? ` — too long for ${target}s` : ''}</span></span>
           <textarea class="textarea" rows="3" data-scene-field="narration" data-scene-id="${scene.id}" placeholder="What the presenter says, in their own voice…">${esc(scene.narration)}</textarea>
         </label>
         <div class="field full">
@@ -2059,8 +2167,9 @@ export default async function render(root, params) {
             <input class="input" value="${esc(scene.camera || '')}" data-scene-field="camera" data-scene-id="${scene.id}" placeholder="slow dolly-in" />
           </label>
           <label class="field">
-            <span class="label">Shot length (4–30s)</span>
+            <span class="label">Narration length (4–30s)</span>
             <input class="input" type="number" min="4" max="30" value="${esc(scene.duration || 8)}" data-scene-field="duration" data-scene-id="${scene.id}" />
+            <span class="hint">${presenter ? `Presenter clip: ${timing.clip}s total with ${timing.lead}s walk-in and ${timing.tail}s tail.` : 'B-roll clip length.'}</span>
           </label>
         </div>
         <details class="video-agent-prompt">
@@ -2081,11 +2190,13 @@ export default async function render(root, params) {
     const mic = microphoneStatus();
     const voice = voiceProviderInfo();
     const voiceName = voice.label;
+    const walkLead = project.script.settings.walkLead ?? 1;
+    const walkTail = project.script.settings.walkTail ?? 0.6;
     return `
       <div class="between wrap" style="align-items:flex-start;gap:14px">
         <div>
           <h2 class="wizard-title">Narrate the tour</h2>
-          <p class="wizard-desc" style="margin-bottom:0">Generate AI voice from each scene’s script, record in the browser, or upload pre-recorded audio. Each clip uses its own track for precise lip-sync. 2–30 seconds per scene.</p>
+          <p class="wizard-desc" style="margin-bottom:0">Generate AI voice from each scene’s script, record in the browser, or upload pre-recorded audio. Presenter scenes add a silent walk-in before the voiceover and a short tail after it, so the narration lands while they are moving through the room. 2–30 seconds per scene.</p>
         </div>
         <div class="page-actions">
           <span class="badge ${ready === list.length && list.length ? 'completed' : 'draft'}">${ready}/${list.length} narrated</span>
@@ -2115,6 +2226,25 @@ export default async function render(root, params) {
           : `<div class="callout warn mt-2">${icon('alert')} ElevenLabs is not configured and mock mode is off, so AI voice is unavailable. Add a key in the admin console, or record/upload narration.</div>`
       }
 
+      <div class="card card-pad mt-3">
+        <div>
+          <h3 style="margin:0;font-size:15px">Walkthrough timing</h3>
+          <p class="small muted" style="margin:4px 0 0">Presenter clips are timed to physical movement: the voiceover starts after a silent walk-in and the clip holds for a short tail after the last word. B-roll clips use the narration length only.</p>
+        </div>
+        <div class="config-grid mt-2">
+          <label class="field">
+            <span class="label">Walk-in before speech (seconds)</span>
+            <input class="input" type="number" min="0" max="5" step="0.1" value="${esc(walkLead)}" data-setting="walkLead" />
+            <span class="hint">Silent time for the presenter to enter and face the room.</span>
+          </label>
+          <label class="field">
+            <span class="label">Walk-out after speech (seconds)</span>
+            <input class="input" type="number" min="0" max="5" step="0.1" value="${esc(walkTail)}" data-setting="walkTail" />
+            <span class="hint">Time to settle in the space before the clip ends.</span>
+          </label>
+        </div>
+      </div>
+
       ${
         list.length
           ? `<div class="mt-3">${list.map((scene, index) => voiceRow(scene, index)).join('')}</div>`
@@ -2133,6 +2263,7 @@ export default async function render(root, params) {
     const active = state.recScene === scene.id && state.recorder;
     const synthing = state.tts.has(scene.id);
     const presenter = sceneIsPresenter(scene);
+    const timing = walkTiming(scene);
     const canTts = config?.features?.tts !== false && Boolean(String(scene.narration || '').trim());
     const sourceLabel =
       audio?.source === 'recording'
@@ -2187,6 +2318,7 @@ export default async function render(root, params) {
           }
         </div>
         <p class="mt-1" style="color:var(--ink-2);font-size:12.5px;line-height:1.5">${esc(scene.narration || 'No narration text for this scene yet.')}</p>
+        ${presenter && timing.clip !== timing.speech ? `<p class="tiny faint" style="margin:4px 0 0">${timing.speech}s narration + ${timing.lead}s walk-in + ${timing.tail}s tail = ${timing.clip}s clip</p>` : ''}
       </div>
       <div class="voice-side">${side}</div>
     </div>`;
@@ -2201,7 +2333,7 @@ export default async function render(root, params) {
       <div class="between wrap" style="align-items:flex-start;gap:14px">
         <div>
           <h2 class="wizard-title">Generate the clips</h2>
-          <p class="wizard-desc" style="margin-bottom:0">Each scene becomes one HD clip. Lip-sync scenes send the presenter portrait plus your narration to Seedance 2.5; b-roll scenes use property photos.</p>
+          <p class="wizard-desc" style="margin-bottom:0">Each scene becomes one HD clip. Presenter scenes send the presenter portrait plus the room reference and timed narration to Seedance 2.5, so the presenter walks through the actual space while speaking. B-roll scenes use the property photo as their only reference.</p>
         </div>
         <div class="flex wrap">
           ${
@@ -2253,6 +2385,7 @@ export default async function render(root, params) {
     const preview = presenter ? agent?.image || scenePhoto : scenePhoto || agent?.image;
     const categories = sceneCategories(approved);
     const voice = voiceProviderInfo();
+    const timing = walkTiming(scene);
     const editing = state.editingClip === scene.id;
     const stale = Boolean(clip?.stale);
     const active = ACTIVE_STATUSES.includes(status);
@@ -2290,8 +2423,9 @@ export default async function render(root, params) {
           : ''}
         <div class="clip-foot">
           <div class="flex wrap" style="gap:5px">
-            <span class="chip">${presenter ? icon('mic') + ' Lip-sync' : icon('video') + ' B-roll'}</span>
-            <span class="chip">${esc(scene.duration || 8)}s</span>
+            <span class="chip">${presenter ? icon('mic') + ' Presenter walkthrough' : icon('video') + ' B-roll'}</span>
+            <span class="chip" title="${presenter ? `${timing.speech}s narration + ${timing.lead}s walk-in + ${timing.tail}s tail` : `${timing.speech}s narration`}">${esc(timing.clip)}s clip</span>
+            ${presenter && agent?.image ? `<span class="chip">${icon('user')} Presenter ref</span>` : ''}
             <span class="chip" title="${esc(voice.label)}">${icon('mic')} ${esc(voice.modeLabel)} · ${esc(voice.provider)}</span>
             ${stale ? `<span class="chip warn">${icon('refresh')} Needs render</span>` : ''}
           </div>
@@ -2331,8 +2465,8 @@ export default async function render(root, params) {
                   <span class="label">Camera move</span>
                   <input class="input input-sm" data-clip-field="camera" data-clip-id="${scene.id}" value="${esc(scene.camera || '')}" placeholder="slow dolly-in" />
                 </label>
-                <label class="field" style="max-width:118px">
-                  <span class="label">Seconds</span>
+                <label class="field" style="max-width:138px">
+                  <span class="label">Narration secs</span>
                   <input class="input input-sm" type="number" min="4" max="30" data-clip-field="duration" data-clip-id="${scene.id}" value="${esc(scene.duration || 8)}" />
                 </label>
               </div>
@@ -2363,7 +2497,7 @@ export default async function render(root, params) {
     const stitched = project.stitched;
     const videoClips = list.filter((s) => project.clips[s.id]?.videoUrl);
     const canStitch = videoClips.length >= 2;
-    const totalDuration = list.reduce((sum, s) => sum + (Number(project.clips[s.id]?.duration || s.duration) || 0), 0);
+    const totalDuration = list.reduce((sum, s) => sum + (Number(project.clips[s.id]?.duration || clipDurationFor(s)) || 0), 0);
 
     return `
       <div class="between wrap" style="align-items:flex-start;gap:14px">
@@ -2430,7 +2564,7 @@ export default async function render(root, params) {
                 <div class="small muted truncate">${esc(scene.narration || '')}</div>
                 <div class="flex wrap mt-1" style="gap:5px">
                   ${statusBadge(clip?.status || 'pending', { mock: clip?.mock })}
-                  <span class="chip">${esc(scene.duration || 8)}s</span>
+                  <span class="chip">${esc(clipDurationFor(scene))}s clip</span>
                   ${project.audio[scene.id]?.url ? `<span class="chip">${icon('music')} narrated</span>` : ''}
                 </div>
               </div>
@@ -3015,9 +3149,10 @@ export default async function render(root, params) {
     if (setting) {
       const key = setting.dataset.setting;
       let value = setting.value;
-      if (['sceneCount', 'duration'].includes(key)) value = Number(value);
+      if (['sceneCount', 'duration', 'walkLead', 'walkTail'].includes(key)) value = Number(value);
       if (key === 'sceneCount') value = clamp(value, 1, 12);
       if (key === 'duration') value = clamp(value, 4, 30);
+      if (['walkLead', 'walkTail'].includes(key)) value = clamp(value, 0, 5);
       project.script.settings[key] = value;
       saveSoon();
       return;
@@ -3073,9 +3208,11 @@ export default async function render(root, params) {
         const words = wordCount(field.value);
         const seconds = estimateSeconds(field.value);
         const target = Number(scene.duration) || project.script.settings.duration;
+        const timing = walkTiming(scene);
         const badge = root.querySelector(`[data-words="${scene.id}"]`);
         if (badge) {
-          badge.textContent = `${words} words · ~${seconds}s${seconds > target + 2.5 ? ` — too long for ${target}s` : ''}`;
+          const presenter = sceneIsPresenter(scene);
+          badge.textContent = `${words} words · ~${seconds}s speech${presenter && timing.clip !== timing.speech ? ` · ${timing.clip}s clip (${timing.lead}s walk-in + ${timing.tail}s tail)` : ''}${seconds > target + 2.5 ? ` — too long for ${target}s` : ''}`;
           badge.classList.toggle('warn', seconds > target + 2.5);
         }
       }

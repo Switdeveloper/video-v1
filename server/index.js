@@ -18,6 +18,7 @@ const voiceprofile = require('./voiceprofile');
 const accent = require('./accent');
 const scriptEngine = require('./script');
 const imageAnalysis = require('./imageAnalysis');
+const audioTools = require('./audio');
 const stitcher = require('./stitch');
 
 const PORT = Number(process.env.PORT) || 8787;
@@ -234,6 +235,47 @@ function mediaUrl(ref) {
   if (/^https:\/\//i.test(ref)) return ref;
   const record = store.getMedia(ref) || store.findMediaByPath(ref);
   return record?.url || null;
+}
+
+// Align the narration with the presenter's physical walkthrough. The original
+// audio is wrapped with a silent walk-in and walk-out and padded to the exact
+// clip length, so the lips start moving only after the presenter enters and the
+// final frame is not cut mid-word.
+function prepareWalkthroughAudio(ref, { leadSeconds = 0, tailSeconds = 0, duration = 0 } = {}) {
+  const record = store.getMedia(ref) || store.findMediaByPath(ref);
+  if (!record?.filename) return null;
+  const file = path.join(store.UPLOAD_DIR, record.filename);
+  if (!fs.existsSync(file)) return null;
+
+  let buffer;
+  try {
+    buffer = fs.readFileSync(file);
+  } catch {
+    return null;
+  }
+
+  const padded = audioTools.padNarration(buffer, {
+    leadSeconds,
+    tailSeconds,
+    preferredSeconds: duration,
+  });
+  if (!padded) return null;
+
+  const media = persistMedia(padded.buffer, {
+    contentType: 'audio/wav',
+    extension: '.wav',
+    name: `walkthrough-${record.id.slice(0, 6)}-${crypto.randomBytes(3).toString('hex')}.wav`,
+  });
+  return {
+    ref: media.url,
+    duration: padded.duration,
+    timing: {
+      speech: padded.speechSeconds,
+      lead: padded.leadSeconds,
+      tail: padded.tailSeconds,
+      trimmed: padded.trimmed,
+    },
+  };
 }
 
 // ── Provider job polling ───────────────────────────────────────────────
@@ -974,10 +1016,11 @@ app.post('/api/video', wrap(async (req, res) => {
   const body = req.body || {};
   const models = store.getModels().video;
   const mode = body.mode === 'reference' ? 'reference' : 'image';
-  const image = body.image;
   const audio = body.audio;
   const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 4000) : '';
-  const duration = Math.min(30, Math.max(4, Number(body.duration) || Number(models.duration) || 5));
+  let duration = Math.min(30, Math.max(4, Number(body.duration) || Number(models.duration) || 5));
+  const leadSeconds = Math.min(5, Math.max(0, Number(body.lead) || 0));
+  const tailSeconds = Math.min(5, Math.max(0, Number(body.tail) || 0));
   // Rendering is locked to 480p across the product for faster, cheaper output.
   const resolution = '480p';
   const aspectRatio = ['16:9', '4:3', '1:1', '3:4', '9:16', '21:9'].includes(body.aspectRatio) ? body.aspectRatio : models.aspectRatio;
@@ -988,6 +1031,15 @@ app.post('/api/video', wrap(async (req, res) => {
         ? models.referenceEndpoint
         : models.imageEndpoint;
 
+  // Reference mode can receive the presenter portrait plus the room photo. Keep
+  // the primary image first and cap the array at the provider's four references.
+  const imageRefs = (Array.isArray(body.images) ? body.images : [])
+    .filter((ref) => typeof ref === 'string' && ref.trim())
+    .map((ref) => ref.trim());
+  const image = typeof body.image === 'string' && body.image.trim() ? body.image.trim() : imageRefs[0];
+  if (image && !imageRefs.includes(image)) imageRefs.unshift(image);
+  const references = imageRefs.slice(0, 4);
+
   if (!image) throw httpError(400, 'image is required');
   if (mode === 'reference' && !audio) throw httpError(400, 'audio is required for lip-sync (reference) mode');
   if (!/^[a-z0-9][a-z0-9._/-]*$/i.test(endpoint)) throw httpError(400, 'Invalid model endpoint');
@@ -996,7 +1048,7 @@ app.post('/api/video', wrap(async (req, res) => {
   const finalPrompt =
     prompt ||
     (mode === 'reference'
-      ? 'The presenter speaks directly to camera with natural expression and precise lip-sync to the supplied narration audio.'
+      ? 'The presenter walks naturally through the room shown in the attached reference photo, speaking directly to camera with natural expression and precise lip-sync to the supplied narration audio. Keep their identity exactly consistent with the presenter reference portrait.'
       : 'Cinematic real-estate shot, smooth camera move, natural light, high-end listing footage.');
 
   function assertLocalMedia(ref, label) {
@@ -1006,11 +1058,25 @@ app.post('/api/video', wrap(async (req, res) => {
     if (!store.getMedia(ref) && !store.findMediaByPath(ref)) throw httpError(404, `Unknown ${label} reference`);
   }
 
+  // Presenter clips are timed to the physical walkthrough: silence before and
+  // after the narration gives the model room to enter, speak while moving, and
+  // settle in the room instead of cutting on the last syllable.
+  let audioRef = audio;
+  let audioTiming = null;
+  if (mode === 'reference' && audioRef) {
+    const prepared = prepareWalkthroughAudio(audioRef, { leadSeconds, tailSeconds, duration });
+    if (prepared) {
+      audioRef = prepared.ref;
+      duration = prepared.duration;
+      audioTiming = prepared.timing;
+    }
+  }
+
   const mock = MOCK_MODE || !higgsfield.isConfigured();
   if (mock) {
     // Validate references even without a provider so bad uploads fail fast.
-    assertLocalMedia(image, 'image');
-    if (audio) assertLocalMedia(audio, 'audio');
+    references.forEach((ref, index) => assertLocalMedia(ref, index === 0 ? 'image' : 'reference image'));
+    if (audioRef) assertLocalMedia(audioRef, 'audio');
     const job = store.createJob({
       kind: 'video',
       provider: 'higgsfield',
@@ -1020,19 +1086,19 @@ app.post('/api/video', wrap(async (req, res) => {
       status: 'queued',
       readyAt: Date.now() + 6000,
       posterUrl: mediaUrl(image),
-      input: { prompt: finalPrompt, duration, resolution, aspectRatio },
+      input: { prompt: finalPrompt, duration, resolution, aspectRatio, references, leadSeconds, tailSeconds, audioTiming },
       videoUrl: null,
     });
     return res.status(202).json({ job: publicJob(job), mock: true });
   }
 
-  const imageUrl = await resolvePublicMedia(image, 'image');
-  const audioUrl = audio ? await resolvePublicMedia(audio, 'audio') : null;
+  const imageUrls = await Promise.all(references.map((ref, index) => resolvePublicMedia(ref, index === 0 ? 'image' : 'reference image')));
+  const audioUrl = audioRef ? await resolvePublicMedia(audioRef, 'audio') : null;
 
   const payload =
     mode === 'reference'
       ? {
-          image_urls: [imageUrl],
+          image_urls: imageUrls,
           audio_urls: [audioUrl],
           prompt: finalPrompt,
           duration,
@@ -1043,7 +1109,7 @@ app.post('/api/video', wrap(async (req, res) => {
           generate_audio: true,
         }
       : {
-          image_url: imageUrl,
+          image_url: imageUrls[0],
           prompt: finalPrompt,
           duration,
           resolution,
@@ -1063,7 +1129,7 @@ app.post('/api/video', wrap(async (req, res) => {
     statusUrl: submission.status_url || null,
     cancelUrl: submission.cancel_url || null,
     posterUrl: mediaUrl(image),
-    input: { prompt, duration, resolution, aspectRatio },
+    input: { prompt: finalPrompt, duration, resolution, aspectRatio, references, leadSeconds, tailSeconds, audioTiming },
     videoUrl: null,
   });
   ensurePolling(job.id);

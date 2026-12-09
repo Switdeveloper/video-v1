@@ -218,6 +218,10 @@ export const DEFAULT_PREFS = {
   videoStyle: 'walkthrough',
   voiceProvider: 'auto',
   instructionCustom: '',
+  // Presenter clips get a silent walk-in before the voiceover and a short tail
+  // after it, so the edit matches the physical movement through the room.
+  walkLead: 1,
+  walkTail: 0.6,
 };
 
 export async function getAppSettings() {
