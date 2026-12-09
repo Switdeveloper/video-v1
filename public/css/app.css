@@ -460,6 +460,8 @@ p { margin: 0; }
 .clip-narr { font-size: 11.5px; color: var(--muted); margin-top: 4px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .clip-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; }
 .clip-cats { margin-top: 7px; }
+.clip-image-cats { margin-top: 4px; }
+.scene-cat.image-ref { font-family: var(--mono); font-size: 9.5px; font-weight: 600; background: transparent; border-style: dashed; color: var(--faint); }
 .clip-edit { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
 .clip-edit .field { gap: 3px; }
 .clip-edit-row { display: flex; gap: 8px; align-items: flex-start; }

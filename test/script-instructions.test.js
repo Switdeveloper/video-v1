@@ -77,16 +77,18 @@ test('unknown styles fall back to the walkthrough prompt', () => {
   assert.match(user, /VIDEO STYLE — WALKTHROUGH/);
 });
 
-test('reference lock names every approved image and forbids invention', () => {
+test('reference lock names every approved image individually and forbids invention', () => {
   const [scene] = script.enforceReferenceLock(
     [{ visualPrompt: 'Slow pan across the room.', room: 'Kitchen' }],
     {
-      scenePlan: [{ room: 'Kitchen', labels: ['Kitchen', 'Dining room'], photoIndexes: [2] }],
+      scenePlan: [{ room: 'Kitchen', labels: ['Kitchen', 'Dining room'], photoIndexes: [1, 2] }],
       imagePlan: IMAGE_PLAN,
     },
   );
-  assert.match(scene.visualPrompt, /Kitchen/);
-  assert.match(scene.visualPrompt, /Dining room/);
+  assert.match(scene.visualPrompt, /Image 2 — Living room/);
+  assert.match(scene.visualPrompt, /Image 3 — Kitchen/);
+  // Only approved photos are named; unrelated plan labels are not invented.
+  assert.doesNotMatch(scene.visualPrompt, /Dining room/);
   assert.match(scene.visualPrompt, /Do not invent/);
   assert.match(scene.visualPrompt, /camera movement/i);
   assert.doesNotMatch(scene.visualPrompt, /camera operator/i);
@@ -133,4 +135,38 @@ test('focused regeneration does not force a closing call to action', () => {
     { duration: 8, closing: false },
   );
   assert.doesNotMatch(scenes[0].narration, /reach out|book your viewing/i);
+});
+
+test('focused regeneration continues the previous scene and keeps approved images', async () => {
+  const result = await script.generateScript({
+    property: PROPERTY,
+    options: {
+      imagePlan: IMAGE_PLAN,
+      sceneCount: 1,
+      duration: 8,
+      focus: {
+        id: 'scene-3',
+        room: 'Kitchen',
+        narration: 'This kitchen pairs a wide island with warm north-facing light.',
+        photoIndexes: [2],
+        position: 3,
+        total: 4,
+        previous: {
+          room: 'Living room',
+          narration: 'We step out of the living room through the wide opening.',
+          visualPrompt: 'The camera glides across the living room toward the kitchen.',
+          camera: 'continuous glide from the living room',
+        },
+        next: {
+          room: 'Bedroom',
+          narration: 'Beyond the kitchen, the private wing stays quiet and calm.',
+        },
+      },
+    },
+  });
+  const [scene] = result.scenes;
+  assert.deepEqual(scene.photoIndexes, [2]);
+  assert.equal(scene.photoIndex, 2);
+  assert.match(scene.narration, /living room/i);
+  assert.match(scene.visualPrompt, /living room/i);
 });

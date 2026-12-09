@@ -48,45 +48,69 @@ const NARRATIVE_DIRECTIVE =
 // from inventing furniture or producing the generic "AI look".
 const REFERENCE_LOCK_RULES =
   'REFERENCE LOCK — non-negotiable: every scene is anchored to its approved reference photos. ' +
-  'Explicitly name every approved reference image/category in that scene\'s visualPrompt. ' +
+  'Explicitly name every approved reference image individually by its image number and label in that scene\'s visualPrompt. ' +
   'Never invent, add, remove, move or restyle any room, furniture, fixture, structure, view, finish or amenity that is not clearly visible in the reference photos. ' +
   'No virtual staging, no added decor, no architectural changes, no people or animals unless the presenter is on camera. ' +
   'Describe real surfaces, proportions and imperfections honestly so the footage reads as documentary real-estate coverage rather than a rendered showroom.';
 
-// Collect the human labels of every approved reference image for one scene.
+// Human identifier for one approved reference image. The property index is
+// preserved so the same photo always gets the same number in prompts and UI.
+function imageDescriptor(imagePlan, value) {
+  const i = Number(value);
+  if (!Number.isInteger(i) || i < 0 || !imagePlan[i]) return '';
+  const label = clean(imagePlan[i].label || imagePlan[i].category || imagePlan[i].room, 80) || 'Property view';
+  const display = Number.isInteger(Number(imagePlan[i].index)) ? Number(imagePlan[i].index) + 1 : i + 1;
+  return `Image ${display} — ${label}`;
+}
+
+// Collect an individual identifier for every approved reference image in one
+// scene. The identifier carries the image number and its label so prompts and
+// UI never collapse multiple photos into one generic category.
 function referenceLabelsFor(scene, index, { scenePlan = [], imagePlan = [] } = {}) {
-  const labels = [];
-  const add = (value) => {
-    const label = clean(value, 80);
-    if (label && !labels.some((existing) => existing.toLowerCase() === label.toLowerCase())) labels.push(label);
-  };
+  const descriptors = [];
+  const seen = new Set();
   const addIndex = (value) => {
     const i = Number(value);
-    if (Number.isInteger(i) && i >= 0 && imagePlan[i]) add(imagePlan[i].label || imagePlan[i].category || imagePlan[i].room);
+    if (!Number.isInteger(i) || i < 0 || !imagePlan[i] || seen.has(i)) return;
+    seen.add(i);
+    const descriptor = imageDescriptor(imagePlan, i);
+    if (descriptor) descriptors.push(descriptor);
+  };
+  const addLabel = (value) => {
+    const label = clean(value, 80);
+    if (!label) return;
+    // If a plan row carries labels but no indexes, resolve every matching photo
+    // so even that fallback stays individually identified.
+    const matches = imagePlan
+      .map((photo, i) => ({ i, label: clean(photo.label || photo.category || photo.room, 80) }))
+      .filter((photo) => photo.label.toLowerCase() === label.toLowerCase());
+    if (matches.length) {
+      matches.forEach((photo) => addIndex(photo.i));
+      return;
+    }
+    if (!descriptors.some((existing) => existing.toLowerCase() === label.toLowerCase())) descriptors.push(label);
   };
 
   const planned = scenePlan[index];
-  if (planned) {
-    (Array.isArray(planned.labels) ? planned.labels : []).forEach(add);
-    (Array.isArray(planned.categories) ? planned.categories : []).forEach(add);
-    const indexes = Array.isArray(planned.photoIndexes) && planned.photoIndexes.length
+  const indexes = planned
+    ? Array.isArray(planned.photoIndexes) && planned.photoIndexes.length
       ? planned.photoIndexes
       : planned.photoIndex != null
         ? [planned.photoIndex]
-        : [];
-    indexes.forEach(addIndex);
-  }
-
-  if (!labels.length) {
-    const indexes = Array.isArray(scene.photoIndexes) && scene.photoIndexes.length
+        : []
+    : Array.isArray(scene.photoIndexes) && scene.photoIndexes.length
       ? scene.photoIndexes
       : scene.photoIndex != null
         ? [scene.photoIndex]
         : [];
-    indexes.forEach(addIndex);
+  indexes.forEach(addIndex);
+
+  if (!descriptors.length && planned) {
+    (Array.isArray(planned.labels) ? planned.labels : []).forEach(addLabel);
+    (Array.isArray(planned.categories) ? planned.categories : []).forEach(addLabel);
   }
-  if (!labels.length) add(scene.photoLabel);
-  return labels;
+  if (!descriptors.length) addLabel(scene.photoLabel);
+  return descriptors;
 }
 
 // The visual recommendation must name every approved reference image and must
@@ -297,6 +321,9 @@ function agentBrief(agent = {}) {
 function buildMessages({ property, agent, options = {} }) {
   const imagePlan = Array.isArray(options.imagePlan) ? options.imagePlan.slice(0, 32) : [];
   const focus = options.focus && typeof options.focus === 'object' ? options.focus : null;
+  const focusPosition = Math.max(0, Number(focus?.position) || 0);
+  const previous = focus?.previous && typeof focus.previous === 'object' ? focus.previous : null;
+  const next = focus?.next && typeof focus.next === 'object' ? focus.next : null;
   const scenePlan = Array.isArray(options.scenePlan) ? options.scenePlan.slice(0, 12) : [];
   const sceneCount = focus ? 1 : (scenePlan.length || Math.min(12, Math.max(1, Number(options.sceneCount) || 6)));
   const duration = Math.min(30, Math.max(4, Number(options.duration) || 8));
@@ -322,9 +349,9 @@ function buildMessages({ property, agent, options = {} }) {
   ].join(' ');
 
   const imageBrief = imagePlan.length
-    ? `AVAILABLE PROPERTY PHOTOS (already analysed):\n${imagePlan
-        .map((photo, index) => `${index + 1}. ${clean(photo.label || photo.room || photo.category, 80) || 'Unlabelled photo'}${photo.category ? ` [${clean(photo.category, 60)}]` : ''}`)
-        .join('\n')}\nUse these exact labelled photos across the scenes in a natural walkthrough order.`
+    ? `AVAILABLE PROPERTY PHOTOS (already analysed, each identified individually):\n${imagePlan
+        .map((photo, index) => `${imageDescriptor(imagePlan, index)}${photo.category ? ` [${clean(photo.category, 60)}]` : ''}`)
+        .join('\n')}\nUse these exact identified photos across the scenes in a natural walkthrough order.`
     : '';
 
   const sceneBrief = scenePlan.length
@@ -333,12 +360,18 @@ function buildMessages({ property, agent, options = {} }) {
           const seconds = Math.min(30, Math.max(4, Number(scene.duration) || duration));
           const budget = wordBudget(seconds);
           const categories = (Array.isArray(scene.categories) ? scene.categories : scene.labels) || [];
+          const indexes = (Array.isArray(scene.photoIndexes) && scene.photoIndexes.length
+            ? scene.photoIndexes
+            : scene.photoIndex != null
+              ? [scene.photoIndex]
+              : []
+          ).map(Number).filter((n) => Number.isInteger(n) && n >= 0);
           return `${index + 1}. ${clean(scene.room, 80) || `Scene ${index + 1}`} — ${seconds}s — ${budget.min}–${budget.max} words — approved categories: ${categories
             .map((label) => clean(label, 60))
             .filter(Boolean)
-            .join(', ') || 'none'} — approved images: ${(Array.isArray(scene.labels) ? scene.labels : []).map((label) => clean(label, 60)).filter(Boolean).join(', ') || 'none'} (photo indexes: ${(Array.isArray(scene.photoIndexes) ? scene.photoIndexes : [scene.photoIndex]).filter((n) => Number.isInteger(Number(n))).join(', ') || 'none'})`;
+            .join(', ') || 'none'} — approved images (identify every one individually): ${indexes.map((i) => imageDescriptor(imagePlan, i)).filter(Boolean).join('; ') || 'none'}`;
         })
-        .join('\n')}\nWrite each scene for the room shown and set photoIndex to that scene's first approved photo index. Keep the approved scenes, rooms, durations, categories and photo groups exactly as given. Do not merge unrelated room categories into one scene. Name every approved image label in that scene's visualPrompt. If the approved order differs from a perfect exterior-to-interior flow, use the narration to bridge the spaces so the tour still feels continuous and progressive. The final scene must land the summary and call to action.`
+        .join('\n')}\nWrite each scene for the room shown and set photoIndex to that scene's first approved photo index. Keep the approved scenes, rooms, durations, categories and photo groups exactly as given. Do not merge unrelated room categories into one scene. Name every approved image individually by its image number and label in that scene's visualPrompt. If the approved order differs from a perfect exterior-to-interior flow, use the narration to bridge the spaces so the tour still feels continuous and progressive. The final scene must land the summary and call to action.`
     : '';
 
   const singleScene = focus ? ' — regenerate exactly one scene' : '';
@@ -383,12 +416,15 @@ ${sceneBrief}
 ${lengthRule}
 - Each scene must fill its full word budget with useful detail, not filler. A 20-second scene needs roughly 48 words, a 10-second scene roughly 24, and a 4-second scene roughly 10.
 - Do not include stage directions, emojis, scene labels or markdown inside narration.
-- visualPrompt: a cinematic camera direction for an image-to-video model. Explicitly name every approved reference image/category for this scene (for example, "the kitchen island and cabinetry shown in the Kitchen reference"). Describe fluid, continuous camera movement transitioning from the previous room, and keep the same light, layout and spatial continuity. Do not mention a human operator, crew or any people unless the scene is the presenter speaking to camera. Do not add furniture, fixtures, structures, views or finishes that are not visible in the reference photos. No virtual staging, on-screen text, captions, logos or watermarks.
+- visualPrompt: a cinematic camera direction for an image-to-video model. Name every approved image individually by its image number and label (for example, "Image 3 — Kitchen"). Describe fluid, continuous camera movement transitioning from the previous room, and keep the same light, layout and spatial continuity. Do not mention a human operator, crew or any people unless the scene is the presenter speaking to camera. Do not add furniture, fixtures, structures, views or finishes that are not visible in the reference photos. No virtual staging, on-screen text, captions, logos or watermarks.
 - camera: a short fluid camera-move label (e.g. "continuous glide from hallway into living room").
 - duration: integer seconds between 4 and 30.
 
 ${transcript ? `The presenter already recorded this narration. Keep the script aligned to it and reuse its wording where possible:\n"""${transcript}"""` : ''}
-${focus ? `REGENERATE ONE SCENE — keep the same room and photo. Current scene: ${clean(focus.room, 80)}. Current narration: ${clean(focus.narration, 800)}. Rewrite it fresh with a different, natural phrasing while keeping the same facts and the requested length.${focus.note ? ` Director note: ${clean(focus.note, 500)}` : ''}` : ''}
+${focus ? `REGENERATE ONE SCENE — this is scene ${focusPosition || '?'}${Number(focus.total) ? ` of ${Number(focus.total)}` : ''}. Keep the same room (${clean(focus.room, 80)}), duration and approved reference images.
+Current narration: ${clean(focus.narration, 800)}. Rewrite it fresh with a different, natural phrasing while keeping the same facts and the requested length.${focus.note ? ` Director note: ${clean(focus.note, 500)}` : ''}
+${previous ? `PREVIOUS SCENE — already generated and must be preserved exactly: ${clean(previous.room, 80) || 'previous space'}. Its narration was: """${clean(previous.narration, 800)}""".${clean(previous.visualPrompt, 600) ? ` Its visual direction was: """${clean(previous.visualPrompt, 600)}""".` : ''}${clean(previous.camera, 200) ? ` Its camera move was: ${clean(previous.camera, 200)}.` : ''} Your rewritten scene must open by explicitly referencing the ${clean(previous.room, 80).toLowerCase() || 'previous space'} and continue the exact camera movement from it. Do not contradict, repeat or restate the previous scene's wording.` : 'This is the opening scene. Establish the exterior and set up the tour without referencing a previous space.'}
+${next ? `NEXT SCENE — already generated and must be preserved: ${clean(next.room, 80) || 'next space'}. Its narration was: """${clean(next.narration, 500)}""". Do not pre-empt, contradict or rewrite its content; hand off to it naturally.` : 'This is the final scene; land the summary and call to action.'}` : ''}
 
 OUTPUT JSON SHAPE
 {
@@ -512,10 +548,45 @@ function applyFocus(scenes, focus, imagePlan) {
   const scene = scenes[0];
   scene.id = clean(focus.id, 80) || scene.id;
   scene.room = clean(focus.room, 120) || scene.room;
-  const photoIndex = Number(focus.photoIndex);
-  if (Number.isInteger(photoIndex) && photoIndex >= 0 && photoIndex < Math.max(1, imagePlan.length)) {
+
+  // The regenerated clip keeps the exact reference set the user approved.
+  const approved = (Array.isArray(focus.photoIndexes) ? focus.photoIndexes : [])
+    .map(Number)
+    .filter((n) => Number.isInteger(n) && n >= 0 && n < Math.max(1, imagePlan.length));
+  const photoIndex = approved.length ? approved[0] : Number(focus.photoIndex);
+  if (approved.length) {
+    scene.photoIndexes = approved;
+    scene.photoIndex = approved[0];
+  } else if (Number.isInteger(photoIndex) && photoIndex >= 0 && photoIndex < Math.max(1, imagePlan.length)) {
     scene.photoIndex = photoIndex;
-    scene.photoLabel = clean(imagePlan[photoIndex]?.label || imagePlan[photoIndex]?.category, 80) || scene.photoLabel;
+    scene.photoIndexes = [photoIndex];
+  }
+  if (scene.photoIndex != null) {
+    scene.photoLabel = clean(imagePlan[scene.photoIndex]?.label || imagePlan[scene.photoIndex]?.category, 80) || scene.photoLabel;
+  }
+  const focusSeconds = Number(focus.duration);
+  if (Number.isFinite(focusSeconds) && focusSeconds > 0) scene.duration = Math.min(30, Math.max(4, focusSeconds));
+
+  // Regenerating any scene after the first must continue the exact tour that
+  // was already approved: open by explicitly referencing the previous space
+  // and carry the same physical camera movement into this one.
+  const previous = focus.previous && typeof focus.previous === 'object' ? focus.previous : null;
+  const previousRoom = clean(previous?.room, 80);
+  const room = clean(scene.room, 80);
+  if (previousRoom && Number(focus.position) > 1) {
+    const previousLower = previousRoom.toLowerCase();
+    const roomLower = room.toLowerCase();
+    const narration = clean(scene.narration, 4000);
+    if (narration && !narration.toLowerCase().includes(previousLower)) {
+      const bridge = previousLower === roomLower
+        ? `Continuing in the ${roomLower}, `
+        : `Moving from the ${previousLower} into the ${roomLower}, `;
+      scene.narration = `${bridge}${narration.charAt(0).toLowerCase()}${narration.slice(1)}`;
+    }
+    const prompt = clean(scene.visualPrompt, 2000);
+    if (prompt && !prompt.toLowerCase().includes(previousLower)) {
+      scene.visualPrompt = `Continuous camera movement transitions from the ${previousLower} into the ${roomLower}. ${prompt}`;
+    }
   }
   return scenes;
 }

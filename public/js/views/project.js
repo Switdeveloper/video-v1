@@ -344,6 +344,14 @@ export default async function render(root, params) {
     return 'Interior';
   }
 
+  // Individual identifier for one property image. The stable image number makes
+  // duplicate room labels distinguishable everywhere in the studio.
+  function propertyPhotoTitle(index) {
+    const label = propertyPhotoLabel(index);
+    const n = Number(index);
+    return Number.isInteger(n) && n >= 0 ? `Image ${n + 1} — ${label}` : label;
+  }
+
   // Unique categories inside a scene's image group, listed in walkthrough order.
   function sceneCategories(indexes = []) {
     const seen = new Set();
@@ -966,6 +974,26 @@ export default async function render(root, params) {
         category: project.imageAnalysis?.images?.[index]?.category || propertyPhotoLabel(index),
         label: project.imageAnalysis?.images?.[index]?.label || propertyPhotoLabel(index),
       }));
+      // Regeneration keeps the exact tour context. A clip after the first one
+      // receives the previously generated scene so it continues that exact
+      // narration and camera path instead of restarting the walkthrough.
+      const tourScenes = scenes();
+      const position = tourScenes.findIndex((s) => s.id === sceneId) + 1;
+      const sceneContext = (item) => item
+        ? {
+            id: item.id,
+            room: item.room,
+            narration: item.narration,
+            visualPrompt: item.visualPrompt,
+            camera: item.camera,
+            duration: item.duration,
+            photoIndex: item.photoIndex,
+            photoIndexes: scenePhotoList(item),
+            model: item.model,
+          }
+        : null;
+      const previous = position > 1 ? sceneContext(tourScenes[position - 2]) : null;
+      const following = position > 0 && position < tourScenes.length ? sceneContext(tourScenes[position]) : null;
       const result = await api.script({
         property: propertyForApi(property),
         agent: agent || undefined,
@@ -982,8 +1010,15 @@ export default async function render(root, params) {
             id: scene.id,
             room: scene.room,
             narration: scene.narration,
+            visualPrompt: scene.visualPrompt,
+            camera: scene.camera,
             photoIndex: scene.photoIndex,
+            photoIndexes: scenePhotoList(scene),
             duration: scene.duration || settings.duration,
+            position,
+            total: tourScenes.length,
+            previous,
+            next: following,
           },
         },
       });
@@ -1582,9 +1617,9 @@ export default async function render(root, params) {
               </div>
               <div class="plan-scene-strip ${assigned.length ? '' : 'empty'}" data-plan-drop="${scene.id}">
                 ${assigned.length
-                  ? assigned.map((i) => `<div class="plan-thumb ${i === scene.photoIndex ? 'primary' : ''}" draggable="true" data-plan-drag="${scene.id}:${i}" data-photo-index="${i}" title="Drag to another scene">
-                      <img src="${esc(photos[i])}" alt="${esc(propertyPhotoLabel(i))}" loading="lazy" />
-                      <span class="plan-thumb-label">${esc(propertyPhotoLabel(i))}</span>
+                  ? assigned.map((i) => `<div class="plan-thumb ${i === scene.photoIndex ? 'primary' : ''}" draggable="true" data-plan-drag="${scene.id}:${i}" data-photo-index="${i}" title="${esc(propertyPhotoTitle(i))} — drag to another scene">
+                      <img src="${esc(photos[i])}" alt="${esc(propertyPhotoTitle(i))}" loading="lazy" />
+                      <span class="plan-thumb-label">${esc(propertyPhotoTitle(i))}</span>
                       <button type="button" class="plan-thumb-remove" data-scene-photo-remove="${scene.id}:${i}" title="Remove from scene" aria-label="Remove image ${i + 1}">${icon('x')}</button>
                       <select class="select select-xs" data-scene-photo-move="${scene.id}:${i}" aria-label="Move image ${i + 1} to another scene">
                         <option value="">Move to…</option>
@@ -1597,7 +1632,7 @@ export default async function render(root, params) {
               <div class="plan-scene-add">
                 <select class="select select-sm" data-scene-photo-add="${scene.id}" aria-label="Add image to scene ${index + 1}">
                   <option value="">Add image to this scene…</option>
-                  ${photos.map((_, i) => `<option value="${i}">${esc(propertyPhotoLabel(i))} (image ${i + 1})</option>`).join('')}
+                  ${photos.map((_, i) => `<option value="${i}">${esc(propertyPhotoTitle(i))}</option>`).join('')}
                 </select>
               </div>
             </article>`;
@@ -1634,7 +1669,7 @@ export default async function render(root, params) {
                 </div>
                 <div class="plan-review-thumbs">
                   ${assigned.length
-                    ? assigned.map((i) => `<div class="plan-review-thumb" title="${esc(propertyPhotoLabel(i))}"><img src="${esc(photos[i])}" alt="${esc(propertyPhotoLabel(i))}" loading="lazy" /><span>${esc(propertyPhotoLabel(i))}</span></div>`).join('')
+                    ? assigned.map((i) => `<div class="plan-review-thumb" title="${esc(propertyPhotoTitle(i))}"><img src="${esc(photos[i])}" alt="${esc(propertyPhotoTitle(i))}" loading="lazy" /><span>${esc(propertyPhotoTitle(i))}</span></div>`).join('')
                     : '<span class="tiny faint">No reference images</span>'}
                 </div>
               </div>`;
@@ -1651,9 +1686,9 @@ export default async function render(root, params) {
           <p class="wizard-desc" style="margin-bottom:0">Set the global tour configuration, pre-assign the exact reference categories for every scene, then review the plan before generating the script.</p>
         </div>
         <div class="flex wrap" style="gap:8px">
-          ${state.scriptReview
+          ${state.scriptReview || hasScript
             ? ''
-            : `<button class="btn ${list.length ? '' : 'btn-accent'}" data-review-plan ${list.length ? '' : 'disabled'}>${icon(hasScript ? 'refresh' : 'check')} ${hasScript ? 'Review &amp; regenerate' : 'Review plan'}</button>`}
+            : `<button class="btn ${list.length ? '' : 'btn-accent'}" data-review-plan ${list.length ? '' : 'disabled'}>${icon('check')} Review plan</button>`}
         </div>
       </div>
 
@@ -1815,10 +1850,10 @@ export default async function render(root, params) {
             ? `<div class="scene-gallery" role="group" aria-label="Approved reference images for this clip">
                 ${approved.map((i) => {
                   const selected = i === photoIndex;
-                  return `<button type="button" class="scene-gallery-item approved ${selected ? 'selected' : ''}" data-scene-photo-pick="${scene.id}" data-photo-index="${i}" aria-pressed="${selected}" title="${esc(propertyPhotoLabel(i))}">
+                  return `<button type="button" class="scene-gallery-item approved ${selected ? 'selected' : ''}" data-scene-photo-pick="${scene.id}" data-photo-index="${i}" aria-pressed="${selected}" title="${esc(propertyPhotoTitle(i))}">
                     <span class="scene-gallery-num">${selected ? '★' : approved.indexOf(i) + 1}</span>
-                    <img src="${esc(photos[i])}" alt="${esc(propertyPhotoLabel(i))}" loading="lazy" />
-                    <span class="scene-gallery-label">${esc(propertyPhotoLabel(i))}</span>
+                    <img src="${esc(photos[i])}" alt="${esc(propertyPhotoTitle(i))}" loading="lazy" />
+                    <span class="scene-gallery-label">${esc(propertyPhotoTitle(i))}</span>
                   </button>`;
                 }).join('')}
               </div>`
@@ -2068,6 +2103,9 @@ export default async function render(root, params) {
         ${categories.length
           ? `<div class="scene-cats clip-cats">${categories.map((label) => `<span class="scene-cat">${esc(label)}</span>`).join('')}</div>`
           : ''}
+        ${approved.length
+          ? `<div class="scene-cats clip-cats clip-image-cats">${approved.map((i) => `<span class="scene-cat image-ref" title="Approved reference image">${esc(propertyPhotoTitle(i))}</span>`).join('')}</div>`
+          : ''}
         <div class="clip-foot">
           <div class="flex wrap" style="gap:5px">
             <span class="chip">${presenter ? icon('mic') + ' Lip-sync' : icon('video') + ' B-roll'}</span>
@@ -2111,9 +2149,9 @@ export default async function render(root, params) {
               <div class="field">
                 <span class="label">Primary image <span class="tiny faint">— the clip starts from this reference</span></span>
                 ${approved.length
-                  ? `<div class="clip-edit-images">${approved.map((i) => `<button type="button" class="clip-edit-img ${i === photoIndex ? 'selected' : ''}" data-clip-primary="${scene.id}" data-photo-index="${i}" title="${esc(propertyPhotoLabel(i))}">
+                  ? `<div class="clip-edit-images">${approved.map((i) => `<button type="button" class="clip-edit-img ${i === photoIndex ? 'selected' : ''}" data-clip-primary="${scene.id}" data-photo-index="${i}" title="${esc(propertyPhotoTitle(i))}">
                       <img src="${esc(photos[i])}" alt="" loading="lazy" />
-                      <span>${esc(propertyPhotoLabel(i))}</span>
+                      <span>${esc(propertyPhotoTitle(i))}</span>
                     </button>`).join('')}</div>`
                   : `<span class="tiny faint">No approved images for this scene.</span>`}
               </div>
