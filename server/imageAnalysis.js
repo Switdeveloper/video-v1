@@ -157,7 +157,7 @@ function parseResult(content, images) {
   });
 }
 
-function buildPrompt(property, images) {
+function buildPrompt(property, images, instruction = '') {
   return [
     {
       type: 'text',
@@ -165,8 +165,9 @@ function buildPrompt(property, images) {
         `You are sorting real-estate listing photos for a video tour.\n` +
         `Property: ${clean(property?.title, 120) || 'Untitled property'}\n` +
         `Address: ${clean(property?.address, 180) || 'unknown'}\n` +
-        `Description: ${clean(property?.description, 900) || 'none'}\n\n` +
-        `For each image in order, decide what room/area it shows.\n` +
+        `Description: ${clean(property?.description, 900) || 'none'}\n` +
+        (instruction ? `User instructions: ${clean(instruction, 1200)}\n` : '') +
+        `\nFor each image in order, decide what room/area it shows.\n` +
         `You MUST classify each image into exactly ONE of these keywords (use the exact spelling):\n` +
         `${CATEGORIES.join(', ')}\n\n` +
         `Rules:\n` +
@@ -201,7 +202,7 @@ function candidateModels(requestedModel = '') {
   return [...new Set(list.filter((model) => /^[A-Za-z0-9._:\/-]{1,200}$/.test(model)))].slice(0, 6);
 }
 
-async function analyzeImages({ images = [], property = {}, model = '' } = {}) {
+async function analyzeImages({ images = [], property = {}, model = '', instruction = '' } = {}) {
   const safeImages = (Array.isArray(images) ? images : [])
     .slice(0, MAX_IMAGES)
     .map((image, index) => ({
@@ -222,7 +223,7 @@ async function analyzeImages({ images = [], property = {}, model = '' } = {}) {
     };
   }
 
-  const content = buildPrompt(property, safeImages);
+  const content = buildPrompt(property, safeImages, instruction);
   const errors = [];
   for (const selectedModel of candidateModels(model)) {
     try {

@@ -69,6 +69,34 @@ test('injects the selected style prompt, continuity directive and custom rules',
   assert.match(user, /Image 3 — Kitchen/);
 });
 
+test('injects per-stage user instructions into the script prompt', () => {
+  const messages = script.buildMessages({
+    property: PROPERTY,
+    agent: { name: 'Ava' },
+    options: {
+      style: 'walkthrough',
+      instructionCustom: 'End every scene on a question.',
+      stageNotes: {
+        property: 'Emphasise the north-facing garden and the quiet street.',
+        presenter: 'Warm and unhurried, first person.',
+        images: 'The small side room is a study.',
+        voice: 'Speak slowly and clearly.',
+      },
+      imagePlan: IMAGE_PLAN,
+      sceneCount: 2,
+      duration: 8,
+    },
+  });
+  const user = messages.find((m) => m.role === 'user').content;
+  assert.match(user, /ADDITIONAL USER RULES/);
+  assert.match(user, /End every scene on a question\./);
+  assert.match(user, /USER INSTRUCTIONS BY STAGE/);
+  assert.match(user, /PROPERTY STEP: Emphasise the north-facing garden/);
+  assert.match(user, /PRESENTER STEP: Warm and unhurried/);
+  assert.match(user, /IMAGES STEP: The small side room is a study\./);
+  assert.match(user, /VOICE STEP: Speak slowly and clearly\./);
+});
+
 test('focused regeneration prompt carries the previous and next scene results', () => {
   const messages = script.buildMessages({
     property: PROPERTY,

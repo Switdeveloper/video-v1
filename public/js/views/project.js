@@ -27,13 +27,13 @@ import { propertyModal, agentModal } from '../forms.js';
 import { VoiceRecorder, audioFileToWav, microphoneStatus } from '../voice.js';
 
 const STEPS = [
-  { n: 1, name: 'Property', icon: 'home' },
-  { n: 2, name: 'Presenter', icon: 'users' },
-  { n: 3, name: 'Images', icon: 'image' },
-  { n: 4, name: 'Script', icon: 'edit' },
-  { n: 5, name: 'Voice', icon: 'mic' },
-  { n: 6, name: 'Generate', icon: 'sparkles' },
-  { n: 7, name: 'Export', icon: 'film' },
+  { n: 1, name: 'Property', icon: 'home', key: 'property' },
+  { n: 2, name: 'Presenter', icon: 'users', key: 'presenter' },
+  { n: 3, name: 'Images', icon: 'image', key: 'images' },
+  { n: 4, name: 'Script', icon: 'edit', key: 'script' },
+  { n: 5, name: 'Voice', icon: 'mic', key: 'voice' },
+  { n: 6, name: 'Generate', icon: 'sparkles', key: 'generate' },
+  { n: 7, name: 'Export', icon: 'film', key: 'export' },
 ];
 
 const ACTIVE_STATUSES = ['submitting', 'queued', 'processing', 'in_progress'];
@@ -104,6 +104,53 @@ const CONTINUITY_FALLBACK =
 const NEGATIVE_PROMPT_FALLBACK =
   'No invented furniture, decor, fixtures, structures, views or finishes; no virtual staging; no architectural changes; no people or animals unless the presenter is on camera; no visible camera operator or crew; no text, captions, logos or watermarks; no distorted geometry, flickering, morphing, warped walls or duplicated rooms.';
 
+// Every stage accepts its own free-form instruction. The note is saved with the
+// project and passed to the stage that can honour it (analysis, script or video).
+const STAGE_INSTRUCTION_META = {
+  property: {
+    title: 'Your instructions for this property',
+    applies: 'script generation',
+    hint: 'Tell the scriptwriter what to emphasise or avoid for this listing — renovation highlights, neighbourhood selling points, features that must be mentioned. Applied the next time the script is generated or regenerated.',
+    placeholder: 'e.g. Emphasise the recent kitchen renovation and the quiet cul-de-sac; do not mention the pool.',
+  },
+  presenter: {
+    title: 'Your instructions for the presenter',
+    applies: 'script generation',
+    hint: 'Describe the presenter’s delivery and point of view — pace, energy, first-person stories, phrases they would use. Applied the next time the script is generated or regenerated.',
+    placeholder: 'e.g. Warm and unhurried, speaks like a friend showing their own home; avoid corporate sales language.',
+  },
+  images: {
+    title: 'Your instructions for image analysis',
+    applies: 'image analysis',
+    hint: 'Help the analyser interpret ambiguous photos. Labels still use the fixed room keywords, but this note gives extra context.',
+    placeholder: 'e.g. The second living area is a converted garage; the small room beside the stairs is a study.',
+  },
+  script: {
+    title: 'How you want the script written',
+    applies: 'script generation',
+    hint: 'Tell the scriptwriter exactly how you want the tour written — structure, must-mention features, phrases to avoid, pacing and tone.',
+    placeholder: 'e.g. Open with the garden, keep each scene under 30 words, and end with “Book your private viewing today.”',
+  },
+  voice: {
+    title: 'Your instructions for the voice',
+    applies: 'script generation and narration',
+    hint: 'Delivery notes for the narration — pace, energy, pronunciation or emphasis. These shape the script the voice reads; regenerate the script after changing them.',
+    placeholder: 'e.g. Speak slowly and clearly; sound genuinely excited about the garden; pronounce the street name “Bel-voy”.',
+  },
+  generate: {
+    title: 'Your instructions for clip generation',
+    applies: 'every clip render',
+    hint: 'Added to each clip’s video-agent prompt — lighting mood, camera energy, framing or elements to avoid.',
+    placeholder: 'e.g. Golden-hour warmth, slow elegant glides, no fast zooms, keep the presenter centred in lip-sync shots.',
+  },
+  export: {
+    title: 'Your instructions for export',
+    applies: 'exported project',
+    hint: 'Production notes saved with the project and included in the downloaded script.',
+    placeholder: 'e.g. Deliver a 9:16 cut for socials; keep the final tour under 60 seconds.',
+  },
+};
+
 function isDefaultTitle(title) {
   const value = String(title || '').trim();
   return !value || value === 'Untitled tour';
@@ -142,6 +189,15 @@ export default async function render(root, params) {
   // Rendering resolution is locked to 480p for every tour.
   project.script.settings.resolution = LOCKED_RESOLUTION;
   project.script.settings.instructionCustom = project.script.settings.instructionCustom || '';
+  // Per-stage user instructions. Kept separate from script settings so each
+  // step can carry its own notes and they survive generation.
+  project.instructions =
+    project.instructions && typeof project.instructions === 'object' && !Array.isArray(project.instructions)
+      ? project.instructions
+      : {};
+  for (const stage of Object.keys(STAGE_INSTRUCTION_META)) {
+    if (typeof project.instructions[stage] !== 'string') project.instructions[stage] = '';
+  }
 
   let properties = await dbGetAllSafe('properties');
   let agents = await dbGetAllSafe('agents');
@@ -391,6 +447,45 @@ export default async function render(root, params) {
     return String(scene?.negatives || '').trim() || defaultNegatives();
   }
 
+  // Free-form user instruction for one stage. The Script stage reuses the
+  // existing custom-rules setting so older projects keep their notes.
+  function stageInstruction(stage) {
+    if (stage === 'script') return String(project.script.settings.instructionCustom || '').trim();
+    return String(project.instructions?.[stage] || '').trim();
+  }
+
+  // Stage notes that can shape the written narration. Generate/export notes are
+  // applied to their own stages instead.
+  function scriptStageNotes() {
+    const notes = {};
+    for (const stage of ['property', 'presenter', 'images', 'voice']) {
+      const value = stageInstruction(stage);
+      if (value) notes[stage] = value;
+    }
+    return notes;
+  }
+
+  function stageInstructionPanel(stage) {
+    const meta = STAGE_INSTRUCTION_META[stage];
+    // The Script stage already surfaces this prominently in the instruction
+    // panel as "How you want the script written".
+    if (!meta || stage === 'script') return '';
+    const value = stageInstruction(stage);
+    return `<section class="card card-pad stage-instructions mt-3" data-stage-instruction-card="${stage}">
+      <div class="between wrap" style="gap:10px;align-items:flex-start">
+        <div>
+          <h3 style="margin:0;font-size:15px">${icon('edit')} ${esc(meta.title)}</h3>
+          <p class="small muted" style="margin:4px 0 0">${esc(meta.hint)}</p>
+        </div>
+        <span class="chip">${esc(meta.applies)}</span>
+      </div>
+      <label class="field full mt-3">
+        <textarea class="textarea" rows="3" data-stage-instruction="${stage}" placeholder="${esc(meta.placeholder)}">${esc(value)}</textarea>
+      </label>
+      <span class="hint">${value ? 'Saved automatically and applied to this stage.' : 'Optional. Add notes, must-mentions or constraints for this stage.'}</span>
+    </section>`;
+  }
+
   // Build the full prompt handed to the video agent. It carries every approved
   // image and category by name, the must-show details and the negative
   // guardrails, so the renderer has the complete approved brief.
@@ -420,6 +515,7 @@ export default async function render(root, params) {
       scene.visualPrompt ? `Camera and visual direction: ${scene.visualPrompt}` : '',
       scene.camera ? `Camera move: ${scene.camera}.` : '',
       continuity,
+      stageInstruction('generate') ? `Director instructions for this stage: ${stageInstruction('generate')}.` : '',
       `Negative prompt — never include: ${negatives}.`,
     ].filter(Boolean).join(' ');
   }
@@ -945,6 +1041,7 @@ export default async function render(root, params) {
             property: propertyForApi(property),
             images: prepared.map(({ index, image, name }) => ({ index, image, name })),
             model: config?.models?.imageAnalysis?.model || undefined,
+            instruction: stageInstruction('images') || undefined,
           });
           if (result?.model) usedModel = usedModel ? `${usedModel}, ${result.model}` : result.model;
           if (result?.mock) mocked = true;
@@ -1056,6 +1153,7 @@ export default async function render(root, params) {
           tone: settings.tone,
           style: settings.videoStyle || 'walkthrough',
           instructionCustom: settings.instructionCustom || '',
+          stageNotes: scriptStageNotes(),
           model: scene.model || settings.scriptModel || config?.models?.script?.model || undefined,
           imagePlan: plan,
           focus: {
@@ -1145,6 +1243,7 @@ export default async function render(root, params) {
           tone: settings.tone,
           style: settings.videoStyle || 'walkthrough',
           instructionCustom: settings.instructionCustom || '',
+          stageNotes: scriptStageNotes(),
           model: settings.scriptModel || config?.models?.script?.model || undefined,
           imagePlan: plan,
           scenePlan,
@@ -1274,24 +1373,34 @@ export default async function render(root, params) {
   }
 
   function stepBody() {
+    let body;
     switch (state.step) {
       case 1:
-        return stepProperty();
+        body = stepProperty();
+        break;
       case 2:
-        return stepPresenter();
+        body = stepPresenter();
+        break;
       case 3:
-        return stepImages();
+        body = stepImages();
+        break;
       case 4:
-        return stepScript();
+        body = stepScript();
+        break;
       case 5:
-        return stepVoice();
+        body = stepVoice();
+        break;
       case 6:
-        return stepGenerate();
+        body = stepGenerate();
+        break;
       case 7:
-        return stepExport();
+        body = stepExport();
+        break;
       default:
-        return stepProperty();
+        body = stepProperty();
     }
+    const stage = STEPS[Math.min(7, Math.max(1, state.step)) - 1]?.key;
+    return `${body}${stageInstructionPanel(stage)}`;
   }
 
   function stepProperty() {
@@ -1793,9 +1902,9 @@ export default async function render(root, params) {
                   <span class="hint">Updates automatically when you change the video style. It includes strict cross-scene narrative continuity.</span>
                 </label>
                 <label class="field full">
-                  <span class="label">Additional behavioral rules</span>
-                  <textarea class="textarea" rows="3" data-setting="instructionCustom" placeholder="Optional rules added to this prompt, e.g. always mention the north-facing light and never use the word “stunning”.">${esc(settings.instructionCustom || '')}</textarea>
-                  <span class="hint">Optional. These rules are added to the designated prompt and applied to every generated scene.</span>
+                  <span class="label">How you want the script written — your custom instruction</span>
+                  <textarea class="textarea" rows="4" data-setting="instructionCustom" placeholder="e.g. Open with the garden, keep each scene under 30 words, use first-person storytelling, and end with “Book your private viewing today.”">${esc(settings.instructionCustom || '')}</textarea>
+                  <span class="hint">Optional. Your instruction is added to the designated style prompt, continuity directive and every other stage note, then applied to every generated scene.</span>
                 </label>
               </div>
             </details>
@@ -2605,16 +2714,25 @@ export default async function render(root, params) {
   function downloadScript() {
     const property = currentProperty();
     const agent = currentAgent();
+    const stageNotes = Object.entries(STAGE_INSTRUCTION_META)
+      .map(([stage, meta]) => {
+        const value = stageInstruction(stage);
+        return value ? `${meta.title}: ${value}` : '';
+      })
+      .filter(Boolean);
     const lines = [
       `VITOUR — ${project.title || 'Property tour'}`,
       property ? `${property.title}${property.address ? ` · ${property.address}` : ''}` : '',
       agent ? `Presenter: ${agent.name}${agent.role ? ` (${agent.role})` : ''}` : '',
       property ? `Price: ${property.price || '—'} · ${property.beds || '—'} bd · ${property.baths || '—'} ba · ${property.sqft || '—'} sq ft` : '',
       '',
+      ...(stageNotes.length ? ['USER INSTRUCTIONS', ...stageNotes, ''] : []),
       ...scenes().flatMap((s, i) => [
         `SCENE ${i + 1} — ${s.room} (${s.duration || 8}s)`,
         s.narration || '',
+        s.important ? `Important: ${s.important}` : '',
         s.visualPrompt ? `Visual: ${s.visualPrompt}` : '',
+        `Negative: ${sceneNegatives(s)}`,
         '',
       ]),
     ].filter((line) => line !== undefined);
@@ -2879,6 +2997,17 @@ export default async function render(root, params) {
     if (title) {
       project.title = title.value;
       saveSoon();
+      return;
+    }
+
+    const stageInstructionInput = e.target.closest('[data-stage-instruction]');
+    if (stageInstructionInput) {
+      const stage = stageInstructionInput.dataset.stageInstruction;
+      if (STAGE_INSTRUCTION_META[stage]) {
+        if (stage === 'script') project.script.settings.instructionCustom = stageInstructionInput.value;
+        else project.instructions[stage] = stageInstructionInput.value;
+        saveSoon();
+      }
       return;
     }
 

@@ -409,6 +409,8 @@ p { margin: 0; }
 .locked-field { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-2); color: var(--muted); font-size: 12px; }
 .locked-field svg { width: 13px; height: 13px; }
 .instruction-panel { grid-column: 1 / -1; }
+.stage-instructions { border-left: 3px solid var(--brand); }
+.stage-instructions h3 { display: flex; align-items: center; gap: 6px; }
 .instruction-panel details { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); }
 .instruction-panel summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; cursor: pointer; font-size: 12px; font-weight: 600; color: var(--ink-2); list-style: none; }
 .instruction-panel summary::-webkit-details-marker { display: none; }

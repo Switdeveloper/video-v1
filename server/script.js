@@ -397,6 +397,20 @@ function buildMessages({ property, agent, options = {} }) {
   const styleKey = cleanStyle(options.style);
   const styleGuide = STYLE_GUIDES[styleKey];
   const customInstruction = clean(options.instructionCustom, 2000);
+  const stageNotes = options.stageNotes && typeof options.stageNotes === 'object' ? options.stageNotes : {};
+  const stageLabels = {
+    property: 'PROPERTY STEP',
+    presenter: 'PRESENTER STEP',
+    images: 'IMAGES STEP',
+    voice: 'VOICE STEP',
+  };
+  const stageInstruction = Object.entries(stageLabels)
+    .map(([key, label]) => {
+      const value = clean(stageNotes[key], 600);
+      return value ? `${label}: ${value}` : '';
+    })
+    .filter(Boolean)
+    .join('\n');
   const transcript = clean(options.transcript, 12000);
   const focusBudget = wordBudget(Number(options.focus?.duration) || duration);
   const globalBudget = wordBudget(duration);
@@ -456,6 +470,7 @@ ${styleGuide.direction}
 CONTINUITY DIRECTIVE — applies to the whole tour
 ${CONTINUITY_DIRECTIVE}
 ${customInstruction ? `ADDITIONAL USER RULES — must follow:\n${customInstruction}` : ''}
+${stageInstruction ? `USER INSTRUCTIONS BY STAGE — must follow where relevant to the narration:\n${stageInstruction}` : ''}
 
 ${REFERENCE_LOCK_RULES}
 
