@@ -212,6 +212,9 @@ export const DEFAULT_PREFS = {
   duration: 8,
   tone: 'warm, confident, conversational luxury host',
   presenterMode: true,
+  // Hard presenter-visibility override: when false the presenter face never
+  // appears in any clip, whatever per-scene switches or defaults say.
+  presenterVisible: true,
   resolution: '480p',
   aspectRatio: '16:9',
   concurrency: 1,

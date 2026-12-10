@@ -364,6 +364,68 @@ test('custom style generation reports the custom style without forcing beats', a
   assert.ok(result.scenes.every((s) => !s.timestamp), 'custom styles do not stamp timestamped beats');
 });
 
+test('presenter visibility off is a hard override in script prompts', () => {
+  const messages = script.buildMessages({
+    property: PROPERTY,
+    options: {
+      style: 'walkthrough',
+      presenterVisible: false,
+      imagePlan: IMAGE_PLAN,
+      scenePlan: [
+        { room: 'Exterior', categories: ['Exterior'], labels: ['Exterior'], photoIndexes: [0], photoIndex: 0, duration: 8, presenter: true },
+        { room: 'Kitchen', categories: ['Kitchen'], labels: ['Kitchen'], photoIndexes: [2], photoIndex: 2, duration: 8, presenter: false },
+      ],
+      sceneCount: 2,
+      duration: 8,
+    },
+  });
+  const all = messages.map((m) => m.content).join('\n');
+  assert.match(all, /PRESENTER VISIBILITY IS OFF \(hard override/);
+  assert.match(all, /presenter hidden by the visibility toggle/);
+  assert.match(all, /detached, third-person voiceover/);
+  assert.doesNotMatch(all, /unless the presenter is on camera/);
+  assert.doesNotMatch(all, /first person, directly to the viewer/);
+});
+
+test('presenter visibility on marks lip-sync and b-roll scenes from the plan', () => {
+  const messages = script.buildMessages({
+    property: PROPERTY,
+    options: {
+      style: 'walkthrough',
+      presenterVisible: true,
+      imagePlan: IMAGE_PLAN,
+      scenePlan: [
+        { room: 'Exterior', categories: ['Exterior'], labels: ['Exterior'], photoIndexes: [0], photoIndex: 0, duration: 8, presenter: true },
+        { room: 'Kitchen', categories: ['Kitchen'], labels: ['Kitchen'], photoIndexes: [2], photoIndex: 2, duration: 8, presenter: false },
+      ],
+      sceneCount: 2,
+      duration: 8,
+    },
+  });
+  const all = messages.map((m) => m.content).join('\n');
+  assert.match(all, /lip-sync — presenter on camera/);
+  assert.match(all, /b-roll — empty room, no people/);
+  assert.doesNotMatch(all, /PRESENTER VISIBILITY IS OFF/);
+});
+
+test('hidden presenter is scrubbed from generated negative prompts', async () => {
+  const result = await script.generateScript({
+    property: PROPERTY,
+    options: {
+      style: 'walkthrough',
+      presenterVisible: false,
+      imagePlan: IMAGE_PLAN,
+      sceneCount: 2,
+      duration: 8,
+    },
+  });
+  assert.ok(result.scenes.length >= 1);
+  for (const scene of result.scenes) {
+    assert.doesNotMatch(scene.negatives, /unless the presenter is on camera/i);
+    assert.match(scene.negatives, /no people/i);
+  }
+});
+
 test('timestamped fallback fills a short model response with the fixed beats', () => {
   const plan = script.buildTimestampedPlan(TIMESTAMPED_PLAN, IMAGE_PLAN);
   const scenes = script.normalizeScenes(

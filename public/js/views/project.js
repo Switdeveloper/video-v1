@@ -290,8 +290,14 @@ export default async function render(root, params) {
   const scenes = () => project.script.scenes || [];
   const currentProperty = () => properties.find((p) => p.id === project.propertyId) || null;
   const currentAgent = () => agents.find((a) => a.id === project.agentId) || null;
-  const sceneIsPresenter = (scene) =>
-    scene.presenter === undefined ? Boolean(project.script.settings.presenterMode) : Boolean(scene.presenter);
+  // Presenter visibility is a hard override: when the toggle is off, no
+  // scene renders the presenter — per-scene switches and defaults are
+  // ignored everywhere (script, references, prompts, voice step).
+  const presenterVisibilityOn = () => project.script.settings.presenterVisible !== false;
+  const sceneIsPresenter = (scene) => {
+    if (!presenterVisibilityOn()) return false;
+    return scene.presenter === undefined ? Boolean(project.script.settings.presenterMode) : Boolean(scene.presenter);
+  };
   const save = () => saveProject(project);
 
   const saveSoon = () => {
@@ -569,7 +575,18 @@ export default async function render(root, params) {
   }
 
   function sceneNegatives(scene) {
-    return String(scene?.negatives || '').trim() || defaultNegatives();
+    const text = String(scene?.negatives || '').trim() || defaultNegatives();
+    // Presenter hidden is a hard override: the "unless the presenter is on
+    // camera" exception must never reach the renderer.
+    if (!presenterVisibilityOn()) {
+      const scrubbed = text
+        .replace(/\s+unless the presenter is on camera/gi, '')
+        .replace(/\bno people or animals\b/gi, 'no people, presenter, host or human figures');
+      return /no people/i.test(scrubbed)
+        ? scrubbed
+        : `${scrubbed.replace(/\.?\s*$/, '')}; no people, presenter, host or human figures whatsoever.`;
+    }
+    return text;
   }
 
   function roundOne(value) {
@@ -1365,6 +1382,7 @@ export default async function render(root, params) {
           tone: settings.tone,
           style: settings.videoStyle || 'walkthrough',
           styleGuide: activeCustomGuide() || undefined,
+          presenterVisible: presenterVisibilityOn(),
           instructionCustom: settings.instructionCustom || '',
           stageNotes: scriptStageNotes(),
           model: scene.model || settings.scriptModel || config?.models?.script?.model || undefined,
@@ -1379,6 +1397,8 @@ export default async function render(root, params) {
             camera: scene.camera,
             photoIndex: scene.photoIndex,
             photoIndexes: scenePhotoList(scene),
+            presenter: sceneIsPresenter(scene),
+            presenterVisible: presenterVisibilityOn(),
             duration: scene.duration || settings.duration,
             start: scene.start,
             end: scene.end,
@@ -1460,6 +1480,8 @@ export default async function render(root, params) {
           photoIndexes: indexes,
           labels: indexes.map((i) => plan[i]?.label || propertyPhotoLabel(i)),
           categories: sceneCategories(indexes),
+          // The user's layout: lip-sync presenter scene or empty b-roll.
+          presenter: sceneIsPresenter(scene),
           duration: clamp(scene.duration || settings.duration, 4, 30),
         };
       });
@@ -1474,6 +1496,7 @@ export default async function render(root, params) {
           tone: settings.tone,
           style: settings.videoStyle || 'walkthrough',
           styleGuide: activeCustomGuide() || undefined,
+          presenterVisible: presenterVisibilityOn(),
           instructionCustom: settings.instructionCustom || '',
           stageNotes: scriptStageNotes(),
           model: settings.scriptModel || config?.models?.script?.model || undefined,
@@ -1688,7 +1711,8 @@ export default async function render(root, params) {
 
   function stepPresenter() {
     const selected = currentAgent();
-    const usingPresenter = project.script.settings.presenterMode !== false;
+    // One truth: presenterMode (default) AND presenterVisible (hard override).
+    const usingPresenter = presenterVisibilityOn() && project.script.settings.presenterMode !== false;
     return `
       <h2 class="wizard-title">Choose the presenter</h2>
       <p class="wizard-desc">A presenter portrait enables lip-synced delivery. Their bio and voice notes shape how the script is written.</p>
@@ -2209,6 +2233,15 @@ export default async function render(root, params) {
             </div>
             <span class="hint">Every clip renders at 480p for faster, lower-cost output.</span>
           </label>
+          <div class="field">
+            <span class="label">Presenter visibility</span>
+            <label class="switch" title="Show or hide the presenter face in every rendered clip">
+              <input type="checkbox" data-setting="presenterVisible" ${settings.presenterVisible !== false ? 'checked' : ''} />
+              <span class="switch-track"></span>
+              <span class="switch-label tiny">${settings.presenterVisible !== false ? 'Show presenter' : 'Presenter hidden'}</span>
+            </label>
+            <span class="hint">${settings.presenterVisible !== false ? 'The presenter appears in lip-sync scenes (per-scene switches still apply).' : 'Hard override: the presenter face never appears — every clip is b-roll with no portrait sent, whatever the per-scene switches say. The script is written as detached voiceover.'}</span>
+          </div>
           <div class="instruction-panel full">
             <details open>
               <summary>
@@ -2354,8 +2387,8 @@ export default async function render(root, params) {
         ${scene.timestamp ? `<span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}${scene.role ? ` · ${esc(scene.role)}` : ''}</span>` : ''}
         <input class="input" style="max-width:180px;padding:5px 9px;font-weight:650;font-size:12.5px" value="${esc(scene.room)}" data-scene-field="room" data-scene-id="${scene.id}" aria-label="Room name" />
         <span class="spacer"></span>
-        <label class="switch" title="Render this scene as a talking-head lip-sync shot">
-          <input type="checkbox" data-scene-field="presenter" data-scene-id="${scene.id}" ${presenter ? 'checked' : ''} />
+        <label class="switch" title="${presenterVisibilityOn() ? 'Render this scene as a talking-head lip-sync shot' : 'Presenter visibility is off — this scene always renders as b-roll'}">
+          <input type="checkbox" data-scene-field="presenter" data-scene-id="${scene.id}" ${presenter ? 'checked' : ''} ${presenterVisibilityOn() ? '' : 'disabled'} />
           <span class="switch-track"></span>
           <span class="switch-label tiny">${presenter ? 'Lip-sync' : 'B-roll'}</span>
         </label>
@@ -2444,7 +2477,7 @@ export default async function render(root, params) {
 
   function stepVoice() {
     const list = scenes();
-    const presenterMode = project.script.settings.presenterMode !== false;
+    const presenterMode = presenterVisibilityOn() && project.script.settings.presenterMode !== false;
     const ready = list.filter((s) => project.audio[s.id]?.url).length;
     const ttsReady = config?.features?.tts !== false;
     const ttsLive = Boolean(config?.models?.voice?.configured) && !config?.models?.voice?.mockMode;
@@ -3388,7 +3421,7 @@ export default async function render(root, params) {
     // Generation.
     if (e.target.closest('[data-start]')) {
       if (!scenes().length) return toast('Add scenes first', 'err');
-      const presenter = project.script.settings.presenterMode !== false;
+      const presenter = presenterVisibilityOn() && project.script.settings.presenterMode !== false;
       if (presenter) {
         const missing = scenes().filter((s) => sceneIsPresenter(s) && !project.audio[s.id]?.url);
         if (missing.length) {
@@ -3495,9 +3528,9 @@ export default async function render(root, params) {
     if (setting) {
       const key = setting.dataset.setting;
       let value = setting.value;
-      // The style picker is handled on change (it can open the new-style
-      // form); never persist the pseudo-value.
-      if (key === 'videoStyle') return;
+      // The style picker and presenter-visibility switch are handled on
+      // change (they repaint dependent UI); never persist raw values here.
+      if (key === 'videoStyle' || key === 'presenterVisible') return;
       if (['sceneCount', 'duration', 'walkLead', 'walkTail'].includes(key)) value = Number(value);
       if (key === 'sceneCount') value = clamp(value, 1, 12);
       if (key === 'duration') value = clamp(value, 4, 30);
@@ -3595,6 +3628,24 @@ export default async function render(root, params) {
       return;
     }
 
+    const presenterVisibleToggle = e.target.closest('[data-setting="presenterVisible"]');
+    if (presenterVisibleToggle) {
+      const visible = Boolean(presenterVisibleToggle.checked);
+      project.script.settings.presenterVisible = visible;
+      // Turning visibility back on restores presenter defaults; turning it
+      // off is a hard override the whole pipeline obeys immediately.
+      if (visible) project.script.settings.presenterMode = true;
+      const label = presenterVisibleToggle.parentElement?.querySelector('.switch-label');
+      if (label) label.textContent = visible ? 'Show presenter' : 'Presenter hidden';
+      await save();
+      paintStepBodyOnly();
+      toast(
+        visible ? 'Presenter will appear in lip-sync scenes.' : 'Presenter hidden — every clip renders as b-roll with no presenter face.',
+        'ok'
+      );
+      return;
+    }
+
     const selectSetting = e.target.closest('[data-setting="videoStyle"]');
     if (selectSetting) {
       const key = selectSetting.dataset.setting;
@@ -3677,6 +3728,8 @@ export default async function render(root, params) {
     const presenterToggle = e.target.closest('[data-presenter-mode]');
     if (presenterToggle) {
       project.script.settings.presenterMode = presenterToggle.checked;
+      // Keep the hard Script-step visibility toggle in sync with this switch.
+      project.script.settings.presenterVisible = presenterToggle.checked;
       await save();
       paint();
       return;

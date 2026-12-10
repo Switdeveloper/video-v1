@@ -334,7 +334,7 @@ function referenceCategoriesFor(scene, index, { scenePlan = [], imagePlan = [] }
 // forbid invented furniture, fixtures, structures or finishes. This runs after
 // the model response so the guarantee holds even when the model ignores the
 // instruction.
-function enforceReferenceLock(scenes, { scenePlan = [], imagePlan = [] } = {}) {
+function enforceReferenceLock(scenes, { scenePlan = [], imagePlan = [], presenterVisible = true } = {}) {
   const antiInvention = /(do not (?:add|invent|stage|introduce)|not (?:visible|present)|no (?:added|invented|virtual|extra)|only (?:show|include))/i;
   const cameraMotion = /(fluid|continuous|smooth|seamless|transition|moves? (?:from|through|into)|walk(?:ing|s)? (?:from|through|into))/i;
   const humanOperator = /\b(camera ?operator|videographer|cameraman)\b/i;
@@ -370,6 +370,16 @@ function enforceReferenceLock(scenes, { scenePlan = [], imagePlan = [] } = {}) {
     scene.visualPrompt = clean(prompt, 2000);
     scene.important = important;
     scene.negatives = cleanDetails(scene.negatives, 1200) || DEFAULT_NEGATIVE_PROMPT;
+    // Presenter hidden is a hard override: remove the "unless the presenter
+    // is on camera" exception so no renderer can slip a person in.
+    if (!presenterVisible) {
+      scene.negatives = scene.negatives
+        .replace(/\s+unless the presenter is on camera/gi, '')
+        .replace(/\bno people or animals\b/gi, 'no people, presenter, host or human figures');
+      if (!/no people/i.test(scene.negatives)) {
+        scene.negatives = `${scene.negatives.replace(/\.?\s*$/, '')}; no people, presenter, host or human figures whatsoever.`;
+      }
+    }
     return scene;
   });
 }
@@ -593,6 +603,11 @@ function buildMessages({ property, agent, options = {} }) {
   const transcript = clean(options.transcript, 12000);
   const focusBudget = wordBudget(Number(options.focus?.duration) || duration);
   const globalBudget = wordBudget(duration);
+  // The presenter-visibility toggle is a hard override from the UI: when it is
+  // off, no scene may put the presenter on camera, whatever any preset or
+  // per-scene default says. When it is on, each scene-plan row's presenter
+  // flag decides lip-sync vs b-roll.
+  const presenterVisible = options.presenterVisible !== false && focus?.presenterVisible !== false;
 
   const system = [
     'You are a senior real-estate video director and scriptwriter.',
@@ -602,10 +617,15 @@ function buildMessages({ property, agent, options = {} }) {
     ...(timestamped
       ? ['This request is a 30-second timestamped director sequence: the camera path, visual action and voiceover must sync to the exact segment order and timestamps.']
       : []),
+    ...(!presenterVisible
+      ? ['PRESENTER VISIBILITY IS OFF (hard override from the user): the presenter must never appear on camera in any scene. Write detached voiceover narration that describes the spaces without a person walking or speaking on screen, and direct every visual prompt as an empty room with no people whatsoever.']
+      : []),
     'Each scene must meet its word budget. Never return an abbreviated summary when a full scene is requested.',
     'The property photos are the only source of truth. Never invent rooms, furniture, fixtures, structures, views or finishes that are not visible in them.',
     'Never mention a human camera operator, videographer or crew in the narration.',
-    REFERENCE_LOCK_RULES,
+    presenterVisible
+      ? REFERENCE_LOCK_RULES
+      : REFERENCE_LOCK_RULES.replace(' unless the presenter is on camera', '').replace('no people or animals', 'no people, presenter, host or human figures whatsoever'),
     'Return ONLY valid JSON. No markdown fences, no commentary.',
   ].join(' ');
 
@@ -632,7 +652,14 @@ function buildMessages({ property, agent, options = {} }) {
               ? timestampLabel(scene.start, scene.end)
               : '');
           const beat = clean(scene.direction, 300);
-          return `${index + 1}. ${stamp ? `${stamp} — ` : ''}${clean(scene.room, 80) || `Scene ${index + 1}`} — ${seconds}s — ${budget.min}–${budget.max} words${beat ? ` — camera/action beat: ${beat}` : ''} — approved categories: ${categories
+          const presenterMode = !presenterVisible
+            ? 'b-roll — presenter hidden by the visibility toggle; empty room, no people'
+            : scene.presenter === true
+              ? 'lip-sync — presenter on camera, walking and speaking through the space'
+              : scene.presenter === false
+                ? 'b-roll — empty room, no people'
+                : '';
+          return `${index + 1}. ${stamp ? `${stamp} — ` : ''}${clean(scene.room, 80) || `Scene ${index + 1}`} — ${seconds}s — ${budget.min}–${budget.max} words${beat ? ` — camera/action beat: ${beat}` : ''}${presenterMode ? ` — presenter: ${presenterMode}` : ''} — approved categories: ${categories
             .map((label) => clean(label, 60))
             .filter(Boolean)
             .join(', ') || 'none'} — approved images (identify every one individually): ${indexes.map((i) => imageDescriptor(imagePlan, i)).filter(Boolean).join('; ') || 'none'}`;
@@ -676,8 +703,9 @@ CONTINUITY DIRECTIVE — applies to the whole tour
 ${CONTINUITY_DIRECTIVE}
 ${customInstruction ? `ADDITIONAL USER RULES — must follow:\n${customInstruction}` : ''}
 ${stageInstruction ? `USER INSTRUCTIONS BY STAGE — must follow where relevant to the narration:\n${stageInstruction}` : ''}
+${!presenterVisible ? `PRESENTER VISIBILITY — OFF (hard override): do not put the presenter, a host or any person on camera in any scene, and do not write first-person presenter narration. Every scene is an empty room with detached voiceover.` : ''}
 
-${REFERENCE_LOCK_RULES}
+${presenterVisible ? REFERENCE_LOCK_RULES : REFERENCE_LOCK_RULES.replace(' unless the presenter is on camera', '').replace('no people or animals', 'no people, presenter, host or human figures whatsoever')}
 
 PRESENTER
 ${agentBrief(agent)}
@@ -687,8 +715,8 @@ ${propertyBrief(property)}
 
 REQUIREMENTS
 - Language: ${language}. Tone: ${tone}.
-- The presenter speaks in first person, directly to the viewer, like a live walkthrough — not a corporate ad read.
-- Make it interactive and conversational: ask the viewer a question, point things out, use natural transitions ("Now, come with me…", "Notice how…", "Picture yourself…").
+- ${presenterVisible ? `The presenter speaks in first person, directly to the viewer, like a live walkthrough — not a corporate ad read.
+- Make it interactive and conversational: ask the viewer a question, point things out, use natural transitions ("Now, come with me…", "Notice how…", "Picture yourself…").` : `PRESENTER VISIBILITY IS OFF: write detached, third-person voiceover narration. Never use first-person presenter language ("come with me", "I", "let me show you") and never imply a person is walking through the space — simply describe what the viewer is seeing as the camera moves.`}
 - Every scene after the first must explicitly reference the previous space and describe a fluid, continuous camera movement from it into this one ("moving from the sitting room into the dining room through the wide doorway"), so the whole tour reads as one seamless walk. Never mention a human operator, videographer or crew.
 - Every scene must highlight at least one concrete selling point taken from the property description/specs. Never invent facts, prices, dimensions or amenities that are not provided.
 - Every narration must naturally reference each approved category assigned to that scene as the walkthrough reaches it. Do not list image numbers or filenames in spoken narration.
@@ -702,9 +730,9 @@ ${sceneBrief}
 ${lengthRule}
 - Each scene must fill its full word budget with useful detail, not filler. A 20-second scene needs roughly 48 words, a 10-second scene roughly 24, and a 4-second scene roughly 10.
 - Do not include stage directions, emojis, scene labels or markdown inside narration.
-- visualPrompt: a cinematic camera direction for an image-to-video model. Name every approved image individually by its image number and label (for example, "Image 3 — Kitchen"), and explicitly reference every approved category in this scene. Describe fluid, continuous camera movement transitioning from the previous room, and keep the same light, layout and spatial continuity. Do not mention a human operator, crew or any people unless the scene is the presenter speaking to camera. Do not add furniture, fixtures, structures, views or finishes that are not visible in the reference photos. No virtual staging, on-screen text, captions, logos or watermarks.
+- visualPrompt: a cinematic camera direction for an image-to-video model. Name every approved image individually by its image number and label (for example, "Image 3 — Kitchen"), and explicitly reference every approved category in this scene. Describe fluid, continuous camera movement transitioning from the previous room, and keep the same light, layout and spatial continuity. ${presenterVisible ? 'Do not mention a human operator, crew or any people unless the scene is the presenter speaking to camera.' : 'PRESENTER VISIBILITY IS OFF: do not mention a presenter, host, person or people anywhere — every scene is an empty room. Never mention a human operator or crew either.'} Do not add furniture, fixtures, structures, views or finishes that are not visible in the reference photos. No virtual staging, on-screen text, captions, logos or watermarks.
 - important: comma- or semicolon-separated must-show details taken only from the approved reference images (for example, "white shaker cabinets; stone island; north-facing window"). These are the concrete features the video agent must preserve.
-- negatives: concrete things the video agent must avoid for this scene. Start from the standard guardrail list (no invented furniture or structures, no people unless the presenter is on camera, no text/logos/watermarks, no distorted geometry, flicker or morphing) and add any scene-specific exclusions.
+- negatives: concrete things the video agent must avoid for this scene. Start from the standard guardrail list (no invented furniture or structures, ${presenterVisible ? 'no people unless the presenter is on camera' : 'no people, presenter, host or human figures whatsoever'}, no text/logos/watermarks, no distorted geometry, flicker or morphing) and add any scene-specific exclusions.
 - camera: a short fluid camera-move label (e.g. "continuous glide from hallway into living room").
 - duration: integer seconds between 4 and 30.
 
@@ -1050,6 +1078,7 @@ async function generateScript({ property, agent, options = {} }) {
     const locked = enforceReferenceLock(fitted, {
       scenePlan: focus ? [] : scenePlan,
       imagePlan,
+      presenterVisible: options.presenterVisible !== false,
     });
     return enforceNarrationLengths(locked, {
       property,
@@ -1091,6 +1120,7 @@ async function generateScript({ property, agent, options = {} }) {
     const locked = enforceReferenceLock(fitted, {
       scenePlan: focus ? [] : scenePlan,
       imagePlan,
+      presenterVisible: options.presenterVisible !== false,
     });
     const scenes = enforceNarrationLengths(locked, {
       property,
