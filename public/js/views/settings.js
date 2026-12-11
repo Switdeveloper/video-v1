@@ -54,8 +54,10 @@ export default async function render(root) {
           </label>
           <label class="field">
             <span class="label">Video resolution</span>
-            <div class="locked-field">${icon('lock')} <span class="mono">480p</span> <span class="tiny faint">locked</span></div>
-            <span class="hint">All clips render at 480p for faster, lower-cost output.</span>
+            <select class="select" data-pref="resolution">
+              ${['480p', '720p', '1080p', '4K'].map((r) => `<option value="${r}" ${(prefs.resolution || '480p') === r ? 'selected' : ''}>${r}${r === '480p' ? ' (default)' : ''}</option>`).join('')}
+            </select>
+            <span class="hint">480p is the default for faster, lower-cost output. Higher resolutions render slower and cost more.</span>
           </label>
           <label class="field full">
             <span class="label">Narration tone</span>
@@ -131,7 +133,7 @@ export default async function render(root) {
     sceneCount: Number(root.querySelector('[data-pref="sceneCount"]').value) || 6,
     duration: Number(root.querySelector('[data-pref="duration"]').value) || 8,
     tone: root.querySelector('[data-pref="tone"]').value.trim() || 'warm, confident, conversational host',
-    resolution: '480p',
+    resolution: root.querySelector('[data-pref="resolution"]')?.value || '480p',
     aspectRatio: root.querySelector('[data-pref="aspectRatio"]').value,
     concurrency: Number(root.querySelector('[data-pref="concurrency"]').value) || 1,
   });

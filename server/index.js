@@ -383,12 +383,9 @@ app.get('/api/config', wrap(async (req, res) => {
       script: {
         model: models.script.model,
         temperature: models.script.temperature,
-        styles: Object.entries(scriptEngine.STYLE_GUIDES).map(([value, guide]) => ({
-          value,
-          label: guide.label,
-          hint: guide.hint,
-          direction: guide.direction,
-        })),
+        // Default video styles are disabled: no built-in presets are exposed.
+        // The only style is the user's configured custom style (client-side).
+        styles: [],
         continuity: scriptEngine.CONTINUITY_DIRECTIVE,
         negativePrompt: scriptEngine.DEFAULT_NEGATIVE_PROMPT,
       },
@@ -577,7 +574,7 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
         }
       }
       if (m.video.resolution !== undefined) {
-        if (!['480p', '720p', '1080p'].includes(m.video.resolution)) throw httpError(400, 'Resolution must be 480p, 720p or 1080p');
+        if (!['480p', '720p', '1080p', '4K'].includes(m.video.resolution)) throw httpError(400, 'Resolution must be 480p, 720p, 1080p or 4K');
         next.video.resolution = m.video.resolution;
       }
       if (m.video.bitrateMode !== undefined) {
@@ -1021,8 +1018,9 @@ app.post('/api/video', wrap(async (req, res) => {
   let duration = Math.min(30, Math.max(4, Number(body.duration) || Number(models.duration) || 5));
   const leadSeconds = Math.min(5, Math.max(0, Number(body.lead) || 0));
   const tailSeconds = Math.min(5, Math.max(0, Number(body.tail) || 0));
-  // Rendering is locked to 480p across the product for faster, cheaper output.
-  const resolution = '480p';
+  // Rendering resolution: the user's menu choice wins (480p is the default);
+  // anything outside the offered values falls back to 480p.
+  const resolution = ['480p', '720p', '1080p', '4K'].includes(body.resolution) ? body.resolution : '480p';
   const aspectRatio = ['16:9', '4:3', '1:1', '3:4', '9:16', '21:9'].includes(body.aspectRatio) ? body.aspectRatio : models.aspectRatio;
   const endpoint =
     typeof body.endpoint === 'string' && body.endpoint.trim()

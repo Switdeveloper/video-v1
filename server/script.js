@@ -5,38 +5,10 @@ const openrouter = require('./openrouter');
 
 const DEFAULT_ROOMS = ['Front Exterior', 'Living Room', 'Kitchen', 'Primary Bedroom', 'Bathroom', 'Backyard'];
 
-// Preset video styles exposed in the Script Studio. Selecting a style
-// automatically shows and applies its designated instruction prompt.
-const STYLE_GUIDES = {
-  walkthrough: {
-    label: 'Walkthrough',
-    hint: 'Immersive guided tour — exterior to interior to closing summary.',
-    direction:
-      'You are an expert real estate videography director. Guide the viewer seamlessly through the property, establishing spatial continuity. You must sequentially reference every assigned category to describe fluid, continuous camera movements, avoiding any mention of human operators.',
-  },
-  'sales-pitch': {
-    label: 'Sales pitch',
-    hint: 'Benefit-led, persuasive and urgent, with a strong call to action.',
-    direction:
-      'You are a high-converting real estate sales copywriter. Utilize persuasive, benefit-led language that highlights lifestyle upgrades, connects property features to personal value, and creates immediate urgency.',
-  },
-  rental: {
-    label: 'Rental',
-    hint: 'Practical move-in and investment focus with location convenience.',
-    direction:
-      'You are a property management specialist. Focus your narrative on practicality, durability, and long-term value, clearly explaining how the space accommodates functional, everyday living.',
-  },
-  timestamped: {
-    label: 'Timestamped sequence',
-    hint: '30-second director cut — four timed segments synced to camera, action and voiceover.',
-    direction:
-      'Act as a video director and generate a timestamped sequence where the camera path, visual action, and voiceover sync dynamically to the specified category order within a thirty-second window. ' +
-      'For segment one, timestamp zero to eight seconds, specify an anchor frame and introduce the category for the arrival. ' +
-      'For segment two, eight to eighteen seconds, direct a slow pan into the next category, highlighting its features. ' +
-      'For segment three, eighteen to twenty-five seconds, detail the flow into an adjoining category. ' +
-      'For the final segment, twenty-five to thirty seconds, specify a clean exit through the hallway.',
-  },
-};
+// Default video styles are disabled: there are no built-in presets. Script
+// generation executes exclusively using the user-configured custom style,
+// whose designated prompt arrives as options.styleGuide. When no custom
+// style is supplied, no style direction is injected at all.
 
 // Fixed 30-second director cut used by the timestamped style. The four beats
 // add up to exactly 30 seconds; every generated scene maps to one beat and the
@@ -391,11 +363,6 @@ function clean(value, max = 4000) {
     .slice(0, max);
 }
 
-function cleanStyle(value) {
-  const key = String(value || '').trim().toLowerCase();
-  return STYLE_GUIDES[key] ? key : 'walkthrough';
-}
-
 function countWords(value) {
   return String(value == null ? '' : value).trim().split(/\s+/).filter(Boolean).length;
 }
@@ -574,8 +541,9 @@ function buildMessages({ property, agent, options = {} }) {
         direction: clean(options.styleGuide.direction, 4000),
       }
     : null;
-  const styleKey = customGuide?.direction ? 'custom' : cleanStyle(options.style);
-  const timestamped = styleKey === 'timestamped';
+  // Default styles are disabled: the only style is the user's custom style.
+  const styleKey = 'custom';
+  const timestamped = false;
   // Timestamped mode always uses the fixed four-beat 30-second plan, either
   // supplied by generateScript or rebuilt here for direct prompt tests.
   const scenePlan = timestamped && !focus
@@ -584,7 +552,7 @@ function buildMessages({ property, agent, options = {} }) {
         : buildTimestampedPlan(approvedScenePlan, imagePlan))
     : approvedScenePlan;
   const sceneCount = focus ? 1 : (scenePlan.length || Math.min(12, Math.max(1, Number(options.sceneCount) || 6)));
-  const styleGuide = customGuide?.direction ? customGuide : STYLE_GUIDES[styleKey];
+  const styleGuide = customGuide?.direction ? customGuide : { label: 'Custom style', direction: '' };
   const customInstruction = clean(options.instructionCustom, 2000);
   const stageNotes = options.stageNotes && typeof options.stageNotes === 'object' ? options.stageNotes : {};
   const stageLabels = {
@@ -846,7 +814,7 @@ function normalizeScenes(payload, { sceneCount = 6, duration = 8, imagePlan = []
   );
 }
 
-function mockScenes(property = {}, { sceneCount = 6, duration = 8, imagePlan = [], style = 'walkthrough' } = {}) {
+function mockScenes(property = {}, { sceneCount = 6, duration = 8, imagePlan = [], style = 'custom' } = {}) {
   const providedRooms = Array.isArray(property.rooms) && property.rooms.length
     ? property.rooms
     : DEFAULT_ROOMS;
@@ -857,7 +825,9 @@ function mockScenes(property = {}, { sceneCount = 6, duration = 8, imagePlan = [
     ? imagePlan.map((photo) => clean(photo.label || photo.room || photo.category, 80)).filter(Boolean)
     : providedRooms;
   const feature = features[0] || 'the thoughtful layout';
-  const styleKey = cleanStyle(style);
+  // Default styles are disabled, so the local fallback always uses the
+  // generic closing line regardless of any legacy style value.
+  void style;
 
   const lines = [
     `This is the heart of the home. Notice how the light moves through the space — can you picture yourself here?`,
@@ -868,11 +838,7 @@ function mockScenes(property = {}, { sceneCount = 6, duration = 8, imagePlan = [
     `And out here, the property really opens up and the lifestyle comes together.`,
   ];
 
-  const closing = styleKey === 'sales-pitch'
-    ? `That's the tour of ${title}. This is the kind of home that does not wait around — call today and let's get you in front of it before someone else does.`
-    : styleKey === 'rental'
-      ? `That's the tour of ${title}. If you're looking for a home that's ready to move into, this is the one to see — reach out today and we'll set up your viewing.`
-      : `That's the tour of ${title}. Picture yourself arriving here every day — reach out today and I'll arrange your private viewing.`;
+  const closing = `That's the tour of ${title}. Picture yourself arriving here every day — reach out today and I'll arrange your private viewing.`;
 
   return Array.from({ length: count }, (_, index) => {
     const room = clean(labels[index % Math.max(1, labels.length)], 120) || DEFAULT_ROOMS[index % DEFAULT_ROOMS.length];
@@ -1026,9 +992,10 @@ async function generateScript({ property, agent, options = {} }) {
   const focus = options.focus || null;
   const approvedScenePlan = Array.isArray(options.scenePlan) ? options.scenePlan.slice(0, 12) : [];
   const duration = Math.min(30, Math.max(4, Number(options.duration) || 8));
-  const hasCustomGuide = Boolean(clean(options.styleGuide?.direction, 4000));
-  const styleKey = hasCustomGuide ? 'custom' : cleanStyle(options.style);
-  const timestamped = styleKey === 'timestamped';
+  // Default styles are disabled: generation always runs as the user's
+  // custom style (options.styleGuide), never a built-in preset.
+  const styleKey = 'custom';
+  const timestamped = false;
   // The timestamped style always generates the fixed four-beat 30-second cut.
   // Regenerating one scene keeps that scene's approved timestamp from the focus.
   const timestampedPlan = timestamped && !focus ? buildTimestampedPlan(approvedScenePlan, imagePlan) : null;
@@ -1163,7 +1130,6 @@ module.exports = {
   countWords,
   buildTimestampedPlan,
   TIMESTAMPED_SEGMENTS,
-  STYLE_GUIDES,
   CONTINUITY_DIRECTIVE,
   DEFAULT_NEGATIVE_PROMPT,
   DEFAULT_ROOMS,

@@ -218,7 +218,9 @@ export const DEFAULT_PREFS = {
   resolution: '480p',
   aspectRatio: '16:9',
   concurrency: 1,
-  videoStyle: 'walkthrough',
+  // Default video styles are disabled: no style is active until the user
+  // configures and selects a custom style (see customStyles below).
+  videoStyle: '',
   // User-created video styles: [{ value, label, direction }]. Shared across
   // every project so a custom instruction prompt only has to be written once.
   customStyles: [],

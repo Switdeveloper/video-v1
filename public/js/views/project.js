@@ -58,25 +58,10 @@ const ANALYSIS_FALLBACK_LABELS = [
   'Bathroom', 'Backyard', 'Hallway', 'Office', 'Balcony', 'Garage', 'Pool', 'Staircase', 'Toilet', 'Interior',
 ];
 
-// Script Studio presets. Keys match server/script.js STYLE_GUIDES.
-const STYLE_PRESETS = {
-  walkthrough: {
-    label: 'Walkthrough',
-    hint: 'Immersive guided tour — exterior to interior to closing summary.',
-  },
-  'sales-pitch': {
-    label: 'Sales pitch',
-    hint: 'Benefit-led, persuasive and urgent, with a strong call to action.',
-  },
-  rental: {
-    label: 'Rental',
-    hint: 'Practical move-in and investment focus with location convenience.',
-  },
-  timestamped: {
-    label: 'Timestamped sequence',
-    hint: '30-second director cut — four timed segments synced to camera, action and voiceover.',
-  },
-};
+// Default video styles are disabled. Script generation executes exclusively
+// using the user-configured custom style and its designated prompt (see
+// customStyleList / activeCustomGuide); no built-in preset is ever offered
+// or applied.
 
 // Fixed 30-second director cut: 0:00–0:08 arrival anchor, 0:08 slow pan into the
 // next category, 0:18 flow into the adjoining category, 0:25 hallway exit.
@@ -115,38 +100,13 @@ function beatLabel(seconds) {
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
 }
 
-// Render resolution is locked across the product.
-const LOCKED_RESOLUTION = '480p';
+// Render resolutions offered in the menu. 480p is the default; alternatives
+// are selectable per project and sent with every clip request.
+const RESOLUTION_OPTIONS = ['480p', '720p', '1080p', '4K'];
+const DEFAULT_RESOLUTION = '480p';
 
-// Fallback prompt text, mirroring server/script.js. The server sends the
-// authoritative style prompts through /api/config, but this keeps the UI
-// usable offline.
-const STYLE_PROMPT_FALLBACK = {
-  walkthrough: {
-    label: 'Walkthrough',
-    hint: 'Immersive guided tour — exterior to interior to closing summary.',
-    direction:
-      'You are an expert real estate videography director. Guide the viewer seamlessly through the property, establishing spatial continuity. You must sequentially reference every assigned category to describe fluid, continuous camera movements, avoiding any mention of human operators.',
-  },
-  'sales-pitch': {
-    label: 'Sales pitch',
-    hint: 'Benefit-led, persuasive and urgent, with a strong call to action.',
-    direction:
-      'You are a high-converting real estate sales copywriter. Utilize persuasive, benefit-led language that highlights lifestyle upgrades, connects property features to personal value, and creates immediate urgency.',
-  },
-  rental: {
-    label: 'Rental',
-    hint: 'Practical move-in and investment focus with location convenience.',
-    direction:
-      'You are a property management specialist. Focus your narrative on practicality, durability, and long-term value, clearly explaining how the space accommodates functional, everyday living.',
-  },
-  timestamped: {
-    label: 'Timestamped sequence',
-    hint: '30-second director cut — four timed segments synced to camera, action and voiceover.',
-    direction:
-      'Act as a video director and generate a timestamped sequence where the camera path, visual action, and voiceover sync dynamically to the specified category order within a thirty-second window. For segment one, timestamp zero to eight seconds, specify an anchor frame and introduce the category for the arrival. For segment two, eight to eighteen seconds, direct a slow pan into the next category, highlighting its features. For segment three, eighteen to twenty-five seconds, detail the flow into an adjoining category. For the final segment, twenty-five to thirty seconds, specify a clean exit through the hallway.',
-  },
-};
+// No built-in style prompt fallback: without a user-configured custom style
+// there is no designated style prompt to display or send.
 const CONTINUITY_FALLBACK =
   'Maintain strict narrative continuity across all scenes. Synthesize every assigned category — from exterior to interior spaces — into a cohesive tour. Each segment must logically transition from the last, explicitly referencing the previous space while describing fluid, continuous camera movements that showcase the entire property.';
 const NEGATIVE_PROMPT_FALLBACK =
@@ -234,8 +194,18 @@ export default async function render(root, params) {
   const prefs = await getAppSettings();
   project.script.settings = { ...prefs, ...(project.script.settings || {}) };
   if (!project.script.settings.concurrency) project.script.settings.concurrency = 1;
-  // Rendering resolution is locked to 480p for every tour.
-  project.script.settings.resolution = LOCKED_RESOLUTION;
+  // Rendering resolution defaults to 480p; a user-chosen alternative in the
+  // menu wins (kept only if it is one of the offered values).
+  if (!RESOLUTION_OPTIONS.includes(project.script.settings.resolution)) {
+    project.script.settings.resolution = DEFAULT_RESOLUTION;
+  }
+  // Default video styles are disabled: the active style must be a
+  // user-configured custom style. Any legacy preset value migrates to the
+  // first configured custom style (or to no style until one is created).
+  if (!customStyleByValue(project.script.settings.videoStyle)) {
+    const firstCustom = customStyleList()[0];
+    project.script.settings.videoStyle = firstCustom ? firstCustom.value : '';
+  }
   project.script.settings.instructionCustom = project.script.settings.instructionCustom || '';
   // Presenter clips carry silent walk-in/walk-out timing around the narration.
   project.script.settings.walkLead = clamp(project.script.settings.walkLead ?? 1, 0, 5);
@@ -540,8 +510,8 @@ export default async function render(root, params) {
     return customStyleList().find((item) => item.value === value) || null;
   }
 
-  // The designated prompt to send with the script request, when the active
-  // style is a user-created one. Null for the built-in presets.
+  // The designated prompt to send with the script request. This is the ONLY
+  // style prompt the system executes; null when no custom style is selected.
   function activeCustomGuide() {
     const custom = customStyleByValue(project.script.settings.videoStyle);
     return custom ? { label: custom.label, direction: custom.direction } : null;
@@ -552,18 +522,18 @@ export default async function render(root, params) {
     await saveAppSettings({ customStyles: next });
   }
 
+  // Default styles are disabled: the only style metadata the UI can show is
+  // the user-configured custom style (or a prompt to create one).
   function stylePreset(value = project.script.settings.videoStyle) {
     const custom = customStyleByValue(value);
-    if (custom) return { label: custom.label, hint: 'Your custom style — its instruction prompt below is sent with every generation.' };
-    return STYLE_PRESETS[value] || STYLE_PRESETS.walkthrough;
+    if (custom) return { label: custom.label, hint: 'Your custom style — its designated instruction prompt below is sent with every generation. No default style is applied.' };
+    return { label: 'No custom style', hint: 'Create a custom style below — the system executes exclusively using your configured custom style and its designated prompt.' };
   }
 
   function styleGuide(value = project.script.settings.videoStyle) {
     const custom = customStyleByValue(value);
     if (custom) return { label: custom.label, hint: stylePreset(value).hint, direction: custom.direction };
-    const fromServer = Array.isArray(config?.models?.script?.styles) ? config.models.script.styles : [];
-    const guide = fromServer.find((item) => item?.value === value);
-    return guide || STYLE_PROMPT_FALLBACK[value] || STYLE_PROMPT_FALLBACK.walkthrough;
+    return { label: 'Custom style', hint: stylePreset(value).hint, direction: '' };
   }
 
   function continuityDirective() {
@@ -697,7 +667,7 @@ export default async function render(root, params) {
     // Timestamped sequences keep the same category order, camera path and
     // narration window in every generated scene. The timestamp is carried on
     // the scene itself, so regenerated clips stay on their original beat.
-    const activeStyle = project.script.settings.videoStyle || 'walkthrough';
+    const activeStyle = project.script.settings.videoStyle || '';
     const beat = timestampedBeat(scene, index, activeStyle);
     const timestampedLine = activeStyle === 'timestamped' && beat
       ? `Timestamped director sequence: this clip is the ${beat.timestamp} segment (${beat.start}s–${beat.end}s) of the 30-second cut. Camera path, visual action and voiceover stay in sync for this window — ${beat.direction || 'follow the approved category order and hand off to the next segment'} — then hold until the next segment begins.`
@@ -1334,6 +1304,7 @@ export default async function render(root, params) {
     const scene = findScene(sceneId);
     const property = currentProperty();
     if (!scene || !property) return;
+    if (!activeCustomGuide()) return toast('Create or select a custom video style first — generation runs exclusively on your configured custom style.', 'err');
     const agent = currentAgent();
     const settings = project.script.settings;
     const btn = root.querySelector(`[data-regenerate-scene="${sceneId}"]`);
@@ -1380,7 +1351,7 @@ export default async function render(root, params) {
           duration: scene.duration || settings.duration,
           language: settings.language,
           tone: settings.tone,
-          style: settings.videoStyle || 'walkthrough',
+          style: settings.videoStyle || '',
           styleGuide: activeCustomGuide() || undefined,
           presenterVisible: presenterVisibilityOn(),
           instructionCustom: settings.instructionCustom || '',
@@ -1452,6 +1423,9 @@ export default async function render(root, params) {
   async function generateScript() {
     const property = currentProperty();
     if (!property) return toast('Choose a property first', 'err');
+    // Default styles are disabled: generation executes exclusively using the
+    // user-configured custom style, so one must be selected first.
+    if (!activeCustomGuide()) return toast('Create or select a custom video style first — generation runs exclusively on your configured custom style.', 'err');
     const agent = currentAgent();
     const settings = project.script.settings;
     const genButtons = [...root.querySelectorAll('[data-gen-script], [data-gen-all-script]')];
@@ -1494,7 +1468,7 @@ export default async function render(root, params) {
           duration: settings.duration,
           language: settings.language,
           tone: settings.tone,
-          style: settings.videoStyle || 'walkthrough',
+          style: settings.videoStyle || '',
           styleGuide: activeCustomGuide() || undefined,
           presenterVisible: presenterVisibilityOn(),
           instructionCustom: settings.instructionCustom || '',
@@ -1535,13 +1509,13 @@ export default async function render(root, params) {
           photoIndex,
           photoIndexes,
           photoLabel: photoIndex != null ? (plan[photoIndex]?.label || propertyPhotoLabel(photoIndex)) : '',
-          duration: timestampedBeat(s, index, settings.videoStyle || 'walkthrough')?.end != null && timestampedBeat(s, index, settings.videoStyle || 'walkthrough')?.start != null
-            ? timestampedBeat(s, index, settings.videoStyle || 'walkthrough').end - timestampedBeat(s, index, settings.videoStyle || 'walkthrough').start
+          duration: timestampedBeat(s, index, settings.videoStyle || '')?.end != null && timestampedBeat(s, index, settings.videoStyle || '')?.start != null
+            ? timestampedBeat(s, index, settings.videoStyle || '').end - timestampedBeat(s, index, settings.videoStyle || '').start
             : (planned.duration || s.duration),
-          start: s.start ?? planned.start ?? (timestampedBeat(null, index, settings.videoStyle || 'walkthrough')?.start ?? null),
-          end: s.end ?? planned.end ?? (timestampedBeat(null, index, settings.videoStyle || 'walkthrough')?.end ?? null),
-          timestamp: s.timestamp || planned.timestamp || timestampedBeat(null, index, settings.videoStyle || 'walkthrough')?.timestamp || '',
-          role: s.role || planned.role || timestampedBeat(null, index, settings.videoStyle || 'walkthrough')?.role || '',
+          start: s.start ?? planned.start ?? (timestampedBeat(null, index, settings.videoStyle || '')?.start ?? null),
+          end: s.end ?? planned.end ?? (timestampedBeat(null, index, settings.videoStyle || '')?.end ?? null),
+          timestamp: s.timestamp || planned.timestamp || timestampedBeat(null, index, settings.videoStyle || '')?.timestamp || '',
+          role: s.role || planned.role || timestampedBeat(null, index, settings.videoStyle || '')?.role || '',
           direction: s.direction || planned.direction || '',
           model: s.model || planned.model || settings.scriptModel || config?.models?.script?.model || '',
         };
@@ -1816,7 +1790,7 @@ export default async function render(root, params) {
 
     // The timestamped 30-second cut always uses its four fixed beats: arrival,
     // slow pan, adjoining flow and hallway exit.
-    if ((project.script.settings.videoStyle || 'walkthrough') === 'timestamped') {
+    if ((project.script.settings.videoStyle || '') === 'timestamped') {
       const groupsByBeat = TIMESTAMPED_BEATS.map(() => []);
       let aisle = 0;
       while (photos.length && groupsByBeat.some((group) => !group.length)) {
@@ -1867,39 +1841,61 @@ export default async function render(root, params) {
       return next;
     }
 
-    // Prefer one distinct category per scene, ordered as a logical walkthrough
-    // (exterior → living spaces → private rooms → outdoor living).
-    const firstOfLabel = [];
+    // Balanced category allocation: divide the distinct categories evenly
+    // across the scenes (per-scene categories = available_categories /
+    // total_scenes, differing by at most one) and assign each scene exactly
+    // that subset, so every clip gets equal visual coverage and the first
+    // scene is never front-loaded. Categories keep walkthrough order
+    // (exterior → living spaces → private rooms → outdoor living), so the
+    // chunks still flow as one continuous tour.
+    const distinctLabels = [];
     const seenLabels = new Set();
-    labelsFor.forEach((label, index) => {
-      if (!seenLabels.has(label)) { seenLabels.add(label); firstOfLabel.push(index); }
+    labelsFor.forEach((label) => {
+      const key = String(label || '').toLowerCase();
+      if (!seenLabels.has(key)) { seenLabels.add(key); distinctLabels.push(label); }
     });
-    const walkthroughRank = (index) => WALKTHROUGH_RANK.get(String(labelsFor[index]).toLowerCase()) ?? WALKTHROUGH_ORDER.length;
-    const orderedLabels = [...firstOfLabel].sort((a, b) => walkthroughRank(a) - walkthroughRank(b) || a - b);
-    const orderedPrimary = [...orderedLabels, ...photos.map((_, i) => i).filter((i) => !orderedLabels.includes(i))];
+    const rankOf = (label) => WALKTHROUGH_RANK.get(String(label || '').toLowerCase()) ?? WALKTHROUGH_ORDER.length;
+    distinctLabels.sort((a, b) => rankOf(a) - rankOf(b));
 
-    const groups = [];
+    const categoryTotal = distinctLabels.length;
+    const baseCount = Math.floor(categoryTotal / total);
+    const remainder = categoryTotal % total;
+    // Remainder categories go to the LAST scenes, never front-loading scene 1.
+    const counts = Array.from({ length: total }, (_, i) => baseCount + (i >= total - remainder ? 1 : 0));
+    const sceneCategorySets = [];
+    let cursor = 0;
     for (let i = 0; i < total; i++) {
+      sceneCategorySets.push(new Set(distinctLabels.slice(cursor, cursor + counts[i]).map((label) => String(label).toLowerCase())));
+      cursor += counts[i];
+    }
+
+    // Each photo joins the single scene whose subset owns its category.
+    const groups = Array.from({ length: total }, () => []);
+    photos.forEach((_, index) => {
+      const key = String(labelsFor[index] || '').toLowerCase();
+      const owner = sceneCategorySets.findIndex((set) => set.has(key));
+      if (owner >= 0) groups[owner].push(index);
+    });
+    // Safety net: a photo matching no subset (label drift) joins the
+    // least-loaded scene rather than being dropped.
+    const placed = new Set(groups.flat());
+    photos.forEach((_, index) => {
+      if (placed.has(index)) return;
+      const target = groups.reduce((best, group, i) => (group.length < groups[best].length ? i : best), 0);
+      groups[target].push(index);
+      placed.add(index);
+    });
+    // Keep a manually chosen primary photo first when it still fits the
+    // scene's balanced subset.
+    groups.forEach((group, i) => {
       const prev = existing[i] || {};
       const prevPrimary = Number.isInteger(Number(prev.photoIndex)) && photos[Number(prev.photoIndex)]
         ? Number(prev.photoIndex)
         : null;
-      const primary = prevPrimary != null ? prevPrimary : (orderedPrimary[i] != null ? orderedPrimary[i] : null);
-      groups.push(primary != null ? [primary] : []);
-    }
-
-    // Spread the remaining photos into scenes that share their category, then by load.
-    const assigned = new Set(groups.flat());
-    photos.forEach((_, index) => {
-      if (assigned.has(index)) return;
-      const label = labelsFor[index];
-      let target = groups.findIndex((group, sceneIndex) => {
-        const primary = groups[sceneIndex][0];
-        return primary != null && labelsFor[primary] === label && group.length < 6;
-      });
-      if (target < 0) target = groups.reduce((best, group, i) => (group.length < groups[best].length ? i : best), 0);
-      groups[target].push(index);
-      assigned.add(index);
+      if (prevPrimary != null && group.includes(prevPrimary) && group[0] !== prevPrimary) {
+        group.splice(group.indexOf(prevPrimary), 1);
+        group.unshift(prevPrimary);
+      }
     });
 
     const next = groups.map((group, i) => {
@@ -1934,7 +1930,7 @@ export default async function render(root, params) {
   function ensureScenePlan({ force = false, preserveText = true } = {}) {
     const property = currentProperty();
     const photos = property?.photos || [];
-    const timestamped = (project.script.settings.videoStyle || 'walkthrough') === 'timestamped';
+    const timestamped = (project.script.settings.videoStyle || '') === 'timestamped';
     const desired = timestamped ? 4 : clamp(Number(project.script.settings.sceneCount) || 6, 1, 12);
     const list = scenes();
     const needs = force
@@ -2200,8 +2196,9 @@ export default async function render(root, params) {
           <label class="field">
             <span class="label">Video style</span>
             <select class="select" data-setting="videoStyle">
-              ${Object.entries(STYLE_PRESETS).map(([value, preset]) => `<option value="${esc(value)}" ${(settings.videoStyle || 'walkthrough') === value ? 'selected' : ''}>${esc(preset.label)}</option>`).join('')}
-              ${customStyleList().map((item) => `<option value="${esc(item.value)}" ${(settings.videoStyle || '') === item.value ? 'selected' : ''}>${esc(item.label)} (custom)</option>`).join('')}
+              ${customStyleList().length
+                ? customStyleList().map((item) => `<option value="${esc(item.value)}" ${(settings.videoStyle || '') === item.value ? 'selected' : ''}>${esc(item.label)} (custom)</option>`).join('')
+                : `<option value="" disabled selected>No custom style yet — create one to generate</option>`}
               <option value="__new__">+ New custom style…</option>
             </select>
             <span class="hint">${esc(style.hint)}</span>
@@ -2227,11 +2224,10 @@ export default async function render(root, params) {
             : ''}
           <label class="field">
             <span class="label">Rendering resolution</span>
-            <div class="locked-field" title="Rendering resolution is locked across VITOUR">
-              ${icon('lock')} <span class="mono">${esc(LOCKED_RESOLUTION)}</span>
-              <span class="tiny faint">locked</span>
-            </div>
-            <span class="hint">Every clip renders at 480p for faster, lower-cost output.</span>
+            <select class="select" data-setting="resolution" title="Render resolution for every clip">
+              ${RESOLUTION_OPTIONS.map((value) => `<option value="${esc(value)}" ${(settings.resolution || DEFAULT_RESOLUTION) === value ? 'selected' : ''}>${esc(value)}</option>`).join('')}
+            </select>
+            <span class="hint">${(settings.resolution || DEFAULT_RESOLUTION) === '480p' ? '480p is the default for faster, lower-cost output. Higher resolutions render slower and cost more.' : 'Higher resolution renders slower and costs more. 480p stays the default for faster output.'}</span>
           </label>
           <div class="field">
             <span class="label">Presenter visibility</span>
@@ -2254,8 +2250,8 @@ export default async function render(root, params) {
                   ${activeCustomGuide()
                     ? `<textarea class="textarea mono" rows="5" data-custom-style-direction placeholder="Write the instruction prompt for this style…">${esc(promptGuide.direction)}</textarea>
                        <span class="hint">This custom prompt is saved with your style and sent with every script generation. Strict cross-scene narrative continuity is added on top.</span>`
-                    : `<textarea class="textarea mono" rows="5" readonly data-instruction-prompt>${esc(instructionPrompt)}</textarea>
-                       <span class="hint">Updates automatically when you change the video style. It includes strict cross-scene narrative continuity.</span>`}
+                    : `<textarea class="textarea mono" rows="5" readonly data-instruction-prompt placeholder="Create a custom style above to set its designated prompt…">${esc(instructionPrompt.trim())}</textarea>
+                       <span class="hint">Default styles are disabled: create or select a custom style and its designated prompt will appear here and run exclusively with every generation. Only strict cross-scene continuity is added on top.</span>`}
                 </label>
                 ${activeCustomGuide()
                   ? `<div class="flex wrap" style="gap:8px">
@@ -2273,7 +2269,7 @@ export default async function render(root, params) {
           <label class="field">
             <span class="label">Number of scenes</span>
             ${
-              (settings.videoStyle || 'walkthrough') === 'timestamped'
+              (settings.videoStyle || '') === 'timestamped'
                 ? `<div class="locked-field" title="The timestamped sequence always uses the fixed four-segment 30-second cut">
                      ${icon('lock')} <span class="mono">4 scenes</span>
                      <span class="tiny faint">fixed</span>
@@ -2286,7 +2282,7 @@ export default async function render(root, params) {
           <label class="field">
             <span class="label">Seconds / scene</span>
             ${
-              (settings.videoStyle || 'walkthrough') === 'timestamped'
+              (settings.videoStyle || '') === 'timestamped'
                 ? `<div class="locked-field" title="Timestamped beats set the length of each narration">
                      ${icon('lock')} <span class="mono">8s · 10s · 7s · 5s</span>
                      <span class="tiny faint">fixed</span>
@@ -3214,13 +3210,15 @@ export default async function render(root, params) {
       if (!active) return;
       const confirmed = await confirmDialog({
         title: 'Delete custom style',
-        message: `Delete “${active.label}”? Projects using it will fall back to the Walkthrough style.`,
+        message: `Delete “${active.label}”? Projects using it will fall back to your next custom style (or none, until you create one).`,
         confirmLabel: 'Delete style',
         danger: true,
       });
       if (!confirmed) return;
       await persistCustomStyles(customStyleList().filter((item) => item.value !== active.value));
-      project.script.settings.videoStyle = 'walkthrough';
+      // Default styles are disabled: fall back to the next configured custom
+      // style, or to no style until the user creates one.
+      project.script.settings.videoStyle = customStyleList()[0]?.value || '';
       state.scriptReview = false;
       await save();
       paintStepBodyOnly();
@@ -3619,7 +3617,7 @@ export default async function render(root, params) {
     if (durationChange) {
       const value = clamp(Number(durationChange.value) || 8, 4, 30);
       project.script.settings.duration = value;
-      if ((project.script.settings.videoStyle || 'walkthrough') !== 'timestamped') {
+      if ((project.script.settings.videoStyle || '') !== 'timestamped') {
         scenes().forEach((scene) => { scene.duration = value; });
       }
       state.scriptReview = false;
@@ -3654,7 +3652,7 @@ export default async function render(root, params) {
         state.showNewStyle = true;
         state.newStyleName = '';
         state.newStyleDirection = '';
-        selectSetting.value = project.script.settings.videoStyle || 'walkthrough';
+        selectSetting.value = project.script.settings.videoStyle || '';
         paintStepBodyOnly();
         root.querySelector('[data-new-style-name]')?.focus();
         return;

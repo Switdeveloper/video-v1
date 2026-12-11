@@ -295,9 +295,13 @@ function deepMerge(base, patch) {
 const MODELS_FILE = path.join(DATA_DIR, 'models.json');
 let modelsCache = null;
 
+// Resolutions the user may pick in the rendering menu. 480p is the default;
+// the other values stay available so the user can trade cost for quality.
+const ALLOWED_RESOLUTIONS = ['480p', '720p', '1080p', '4K'];
+
 // Apply product-level defaults that must stay consistent even for installs with
-// an existing models.json: upgrade the old free script model and lock renders
-// to 480p.
+// an existing models.json: upgrade the old free script model and keep the
+// default render resolution at 480p (user-selectable alternatives are kept).
 function normaliseModels(models) {
   const next = models && typeof models === 'object' ? models : {};
   next.script = { ...(next.script || {}) };
@@ -305,7 +309,9 @@ function normaliseModels(models) {
     next.script.model = DEFAULT_MODELS.script.model;
   }
   next.video = { ...(next.video || {}) };
-  next.video.resolution = '480p';
+  if (!ALLOWED_RESOLUTIONS.includes(next.video.resolution)) {
+    next.video.resolution = '480p';
+  }
   return next;
 }
 

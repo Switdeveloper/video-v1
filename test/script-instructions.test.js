@@ -43,23 +43,34 @@ const TIMESTAMPED_PLAN = [
   { room: 'Hallway', categories: ['Hallway'], labels: ['Hallway'], photoIndexes: [3], photoIndex: 3, duration: 5 },
 ];
 
-test('defines the designated prompt for each video style', () => {
-  const styles = script.STYLE_GUIDES;
-  assert.equal(styles.walkthrough.label, 'Walkthrough');
-  assert.match(styles.walkthrough.direction, /expert real estate videography director/);
-  assert.match(styles.walkthrough.direction, /avoiding any mention of human operators/);
-  assert.match(styles['sales-pitch'].direction, /high-converting real estate sales copywriter/);
-  assert.match(styles.rental.direction, /property management specialist/);
+test('default video styles are disabled; no built-in style prompts remain', () => {
+  assert.equal(script.STYLE_GUIDES, undefined, 'built-in preset styles must not be exposed');
   assert.match(script.CONTINUITY_DIRECTIVE, /strict narrative continuity across all scenes/);
   assert.match(script.CONTINUITY_DIRECTIVE, /synthesize every assigned category/i);
+  // Without a user-configured custom style, generation injects no preset
+  // direction at all — the custom style is the only source of style.
+  const messages = script.buildMessages({
+    property: PROPERTY,
+    options: { imagePlan: IMAGE_PLAN, sceneCount: 2, duration: 8 },
+  });
+  const all = messages.map((m) => m.content).join('\n');
+  assert.doesNotMatch(all, /expert real estate videography director/);
+  assert.doesNotMatch(all, /high-converting real estate sales copywriter/);
+  assert.doesNotMatch(all, /property management specialist/);
+  assert.doesNotMatch(all, /Act as a video director and generate a timestamped sequence/);
+  assert.match(all, /VIDEO STYLE — CUSTOM STYLE/);
 });
 
-test('injects the selected style prompt, continuity directive and custom rules', () => {
+test('injects the configured custom style prompt, continuity directive and custom rules', () => {
   const messages = script.buildMessages({
     property: PROPERTY,
     agent: { name: 'Ava' },
     options: {
-      style: 'sales-pitch',
+      style: 'custom-coastal',
+      styleGuide: {
+        label: 'Coastal luxury',
+        direction: 'You are a seaside sommelier of homes. Speak of salt air, golden light and slow mornings by the water.',
+      },
       instructionCustom: 'Always mention the north-facing light.',
       imagePlan: IMAGE_PLAN,
       sceneCount: 3,
@@ -67,8 +78,8 @@ test('injects the selected style prompt, continuity directive and custom rules',
     },
   });
   const user = messages.find((m) => m.role === 'user').content;
-  assert.match(user, /VIDEO STYLE — SALES PITCH/);
-  assert.match(user, /high-converting real estate sales copywriter/);
+  assert.match(user, /VIDEO STYLE — COASTAL LUXURY/);
+  assert.match(user, /seaside sommelier of homes/);
   assert.match(user, /CONTINUITY DIRECTIVE/);
   assert.match(user, /strict narrative continuity across all scenes/);
   assert.match(user, /Always mention the north-facing light\./);
@@ -142,14 +153,20 @@ test('focused regeneration prompt carries the previous and next scene results', 
   assert.match(user, /Beyond the kitchen, the private wing/);
 });
 
-test('unknown styles fall back to the walkthrough prompt', () => {
-  const messages = script.buildMessages({
-    property: PROPERTY,
-    agent: {},
-    options: { style: 'not-real', imagePlan: IMAGE_PLAN, sceneCount: 2, duration: 8 },
-  });
-  const user = messages.find((m) => m.role === 'user').content;
-  assert.match(user, /VIDEO STYLE — WALKTHROUGH/);
+test('legacy or unknown style values inject no preset prompt (defaults disabled)', () => {
+  for (const style of ['walkthrough', 'sales-pitch', 'rental', 'timestamped', 'not-real']) {
+    const messages = script.buildMessages({
+      property: PROPERTY,
+      agent: {},
+      options: { style, imagePlan: IMAGE_PLAN, sceneCount: 2, duration: 8 },
+    });
+    const all = messages.map((m) => m.content).join('\n');
+    assert.doesNotMatch(all, /expert real estate videography director/, style);
+    assert.doesNotMatch(all, /high-converting real estate sales copywriter/, style);
+    assert.doesNotMatch(all, /property management specialist/, style);
+    assert.doesNotMatch(all, /TIMESTAMPED DIRECTOR SEQUENCE/, style);
+    assert.match(all, /VIDEO STYLE — CUSTOM STYLE/, style);
+  }
 });
 
 test('reference lock names every approved image individually and forbids invention', () => {
@@ -189,11 +206,17 @@ test('local fallback scenes stay anchored to their room and avoid staging', () =
   }
 });
 
-test('defaults use a premium script model and lock rendering to 480p', () => {
+test('defaults use a premium script model and default rendering to 480p (selectable)', () => {
   const models = store.getModels();
   assert.equal(models.video.resolution, '480p');
   assert.notEqual(models.script.model, 'openrouter/free');
   assert.match(models.script.model, /\//);
+  // A user-selected alternative resolution is kept on save...
+  store.saveModels({ video: { resolution: '720p' } });
+  assert.equal(store.getModels().video.resolution, '720p');
+  // ...and an unknown value falls back to the 480p default.
+  store.saveModels({ video: { resolution: '8k' } });
+  assert.equal(store.getModels().video.resolution, '480p');
 });
 
 test('closing scene always keeps a call to action inside the word budget', () => {
@@ -251,58 +274,7 @@ test('focused regeneration continues the previous scene and keeps approved image
   assert.match(scene.negatives, /No people/);
 });
 
-test('timestamped style defines the fixed 30-second director sequence', () => {
-  const guide = script.STYLE_GUIDES.timestamped;
-  assert.match(guide.direction, /Act as a video director and generate a timestamped sequence/);
-  assert.match(guide.direction, /camera path, visual action, and voiceover sync dynamically/);
-  assert.match(guide.direction, /timestamp zero to eight seconds/);
-  assert.match(guide.direction, /slow pan into the next category/);
-  assert.match(guide.direction, /flow into an adjoining category/);
-  assert.match(guide.direction, /clean exit through the hallway/);
-
-  const plan = script.buildTimestampedPlan(TIMESTAMPED_PLAN, IMAGE_PLAN);
-  assert.equal(plan.length, 4);
-  assert.deepEqual(plan.map((s) => [s.start, s.end]), [[0, 8], [8, 18], [18, 25], [25, 30]]);
-  assert.deepEqual(plan.map((s) => s.timestamp), ['0:00–0:08', '0:08–0:18', '0:18–0:25', '0:25–0:30']);
-  assert.deepEqual(plan.map((s) => s.role), ['arrival', 'features', 'adjoining', 'exit']);
-  assert.match(plan[0].direction, /Anchor frame/);
-  assert.match(plan[1].direction, /Slow pan/);
-  assert.match(plan[2].direction, /adjoining/);
-  assert.match(plan[3].direction, /Clean exit through the hallway/);
-  assert.equal(plan.reduce((sum, s) => sum + s.duration, 0), 30);
-});
-
-test('timestamped generation returns four synced scenes fitted to each beat', async () => {
-  const result = await script.generateScript({
-    property: PROPERTY,
-    options: {
-      style: 'timestamped',
-      imagePlan: IMAGE_PLAN,
-      scenePlan: TIMESTAMPED_PLAN,
-      sceneCount: 6,
-      duration: 8,
-    },
-  });
-  assert.equal(result.style, 'timestamped');
-  assert.equal(result.scenes.length, 4);
-  const budget = (seconds) => ({ min: Math.max(8, Math.round(Math.max(10, Math.round(seconds * 2.4)) * 0.88)), max: Math.max(12, Math.round(Math.max(10, Math.round(seconds * 2.4)) * 1.12)) });
-  result.scenes.forEach((scene, index) => {
-    const plan = script.buildTimestampedPlan(TIMESTAMPED_PLAN, IMAGE_PLAN)[index];
-    assert.equal(scene.timestamp, plan.timestamp);
-    assert.equal(scene.start, plan.start);
-    assert.equal(scene.end, plan.end);
-    assert.equal(scene.duration, plan.duration);
-    assert.deepEqual(scene.photoIndexes, plan.photoIndexes);
-    const words = scene.narration.trim().split(/\s+/).filter(Boolean).length;
-    const limits = budget(plan.duration);
-    assert.ok(words >= limits.min - 2 && words <= limits.max + 2, `scene ${index + 1}: ${words} words outside ${limits.min}–${limits.max}`);
-    assert.doesNotMatch(scene.narration, /0:0\d/);
-    assert.match(scene.visualPrompt, /Timestamp/);
-  });
-  assert.match(result.scenes[3].narration, /reach out today|book your viewing today/i);
-});
-
-test('timestamped prompts sync camera path, visual action and voiceover', () => {
+test('timestamped default style is disabled: no forced beats or timestamps', async () => {
   const messages = script.buildMessages({
     property: PROPERTY,
     options: {
@@ -314,17 +286,28 @@ test('timestamped prompts sync camera path, visual action and voiceover', () => 
     },
   });
   const all = messages.map((m) => m.content).join('\n');
-  assert.match(all, /30-second timestamped director sequence/);
-  assert.match(all, /TIMESTAMPED DIRECTOR SEQUENCE/);
-  assert.match(all, /0:00–0:08/);
-  assert.match(all, /0:25–0:30/);
-  assert.match(all, /Clean exit through the hallway/);
-  assert.match(all, /anchor frame/i);
-  assert.match(all, /camera path/i);
-  assert.match(all, /Return exactly these four scenes/);
+  assert.doesNotMatch(all, /TIMESTAMPED DIRECTOR SEQUENCE/);
+  assert.doesNotMatch(all, /30-second timestamped director sequence/);
+  assert.doesNotMatch(all, /Return exactly these four scenes/);
+  assert.doesNotMatch(all, /0:00–0:08/);
+
+  const result = await script.generateScript({
+    property: PROPERTY,
+    options: {
+      style: 'timestamped',
+      imagePlan: IMAGE_PLAN,
+      scenePlan: TIMESTAMPED_PLAN,
+      sceneCount: 6,
+      duration: 8,
+    },
+  });
+  assert.equal(result.style, 'custom');
+  assert.equal(result.scenes.length, 4, 'the approved scene plan rows are generated 1:1');
+  assert.ok(result.scenes.every((s) => !s.timestamp), 'no forced beat timestamps');
+  assert.ok(result.scenes.every((s) => s.start == null && s.end == null), 'no forced beat windows');
 });
 
-test('user-created custom style prompt overrides the built-in presets', () => {
+test('user-created custom style prompt is the only style prompt injected', () => {
   const messages = script.buildMessages({
     property: PROPERTY,
     options: {
@@ -426,19 +409,12 @@ test('hidden presenter is scrubbed from generated negative prompts', async () =>
   }
 });
 
-test('timestamped fallback fills a short model response with the fixed beats', () => {
-  const plan = script.buildTimestampedPlan(TIMESTAMPED_PLAN, IMAGE_PLAN);
-  const scenes = script.normalizeScenes(
-    { scenes: [{ room: 'Living room', narration: 'A short partial script.', duration: 8 }] },
-    { sceneCount: 4, duration: 8, imagePlan: IMAGE_PLAN },
-  );
-  // The normalizer alone keeps sparse scenes lean; generateScript is what
-  // forces the timestamped plan. Exercise that path with the mock model.
-  return script.generateScript({
+test('legacy timestamped requests no longer fill in the fixed beats', async () => {
+  const result = await script.generateScript({
     property: PROPERTY,
     options: { style: 'timestamped', imagePlan: IMAGE_PLAN, scenePlan: TIMESTAMPED_PLAN },
-  }).then((result) => {
-    assert.equal(result.scenes.length, 4);
-    assert.equal(result.scenes[3].timestamp, plan[3].timestamp);
   });
+  assert.equal(result.style, 'custom');
+  assert.equal(result.scenes.length, 4);
+  assert.ok(result.scenes.every((s) => !s.timestamp), 'beats are not forced for the disabled default style');
 });
