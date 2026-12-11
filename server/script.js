@@ -584,14 +584,16 @@ function pastSummaryLines(list = [], imagePlan = []) {
     const room = clean(entry.room, 80) || `Scene ${index + 1}`;
     const categories = entryCategories(entry, imagePlan);
     const refs = entryReferences(entry, imagePlan);
-    const happened = clean(entry.summary || entry.narration, 500);
+    const happened = clean(entry.summary || entry.narration, 600);
     const important = cleanDetails(entry.important, 400);
     const camera = clean(entry.camera, 160);
+    const visual = clean(entry.visualPrompt, 400);
     return [
       `Scene ${index + 1} — ${room}`,
       categories.length ? `categories: ${categories.join(', ')}` : '',
       refs.length ? `references: ${refs.join('; ')}` : '',
-      happened ? `already shown: """${happened}"""` : '',
+      happened ? `already shown (the exact line spoken): """${happened}"""` : '',
+      visual ? `visual direction used: """${visual}"""` : '',
       important ? `must-show details: ${important}` : '',
       camera ? `camera: ${camera}` : '',
     ].filter(Boolean).join(' — ');
@@ -725,6 +727,9 @@ function buildMessages({ property, agent, options = {} }) {
       ? `SUMMARY OF THE PAST — these scenes are already shown; continue this exact accumulated story, reference it naturally, and never restart, repeat or contradict it:\n${pastSummary}`
       : 'SUMMARY OF THE PAST — no earlier scene has been shown yet; this clip opens the tour.',
     'The first clip is the START CLIP and the last clip is the END CLIP: open the tour on the START clip and land the summary + call to action on the END clip, then stop the walkthrough there.',
+    focus
+      ? `SEQUENTIAL GENERATION: clips are written ONE AFTER THE OTHER. Write ONLY this one clip now, knowing it to the line from the summary of the past above — pick up exactly where the last clip's narration and camera movement ended, do not repeat a single line already spoken, and end this clip on a clean hand-off line into the next space. The next clip will be generated afterwards from YOUR narration for this clip, so make the hand-off explicit.`
+      : '',
   ].filter(Boolean).join('\n\n');
 
   const system = [
@@ -732,6 +737,7 @@ function buildMessages({ property, agent, options = {} }) {
     'You write spoken walkthrough narration that guides the viewer seamlessly through the property with fluid, continuous camera movement.',
     'Every script is one continuous, progressive walkthrough — exterior first, then logically through the interior, ending with a strong summary and call to action.',
     'HIGHEST PRIORITY: the user instruction and every clip reference + category in the HIGH-PRIORITY CONTEXT block override all defaults. Use every reference of each clip (named individually) and every category, and continue the summary of the past scenes without restarting or repeating them. The last clip is the END clip and must land the summary and call to action.',
+    'Clips are generated sequentially, one after the other: each clip is written knowing the exact narration line and camera movement of the clip before it (the summary of the past), and must hand off cleanly to the clip after it.',
     'Scenes must flow into one another with natural transitions, one consistent tone, and no fragmented or repetitive descriptions.',
     ...(timestamped
       ? ['This request is a 30-second timestamped director sequence: the camera path, visual action and voiceover must sync to the exact segment order and timestamps.']
@@ -875,7 +881,9 @@ THIS CLIP'S REFERENCES + CATEGORIES (highest priority — use every one, identif
 ${clean(focus.important, 800) ? `PRESERVE these important visible details: ${clean(focus.important, 800)}.` : ''}
 ${clean(focus.negatives, 800) ? `PRESERVE these negative constraints: ${clean(focus.negatives, 800)}.` : ''}
 ${previous ? `PREVIOUS SCENE — already generated and must be preserved exactly: ${clean(previous.room, 80) || 'previous space'}. Its narration was: """${clean(previous.narration, 800)}""".${clean(previous.visualPrompt, 600) ? ` Its visual direction was: """${clean(previous.visualPrompt, 600)}""".` : ''}${clean(previous.camera, 200) ? ` Its camera move was: ${clean(previous.camera, 200)}.` : ''} Your rewritten scene must open by explicitly referencing the ${clean(previous.room, 80).toLowerCase() || 'previous space'} and continue the exact camera movement from it. Do not contradict, repeat or restate the previous scene's wording.` : 'This is the opening scene. Establish the exterior and set up the tour without referencing a previous space.'}
-${next ? `NEXT SCENE — already generated and must be preserved: ${clean(next.room, 80) || 'next space'}. Its narration was: """${clean(next.narration, 500)}""". Do not pre-empt, contradict or rewrite its content; hand off to it naturally.` : 'This is the final scene; land the summary and call to action.'}` : ''}
+${next ? (clean(next.narration, 500)
+  ? `NEXT SCENE — already generated and must be preserved: ${clean(next.room, 80) || 'next space'}. Its narration was: """${clean(next.narration, 500)}""". Do not pre-empt, contradict or rewrite its content; hand off to it naturally.`
+  : `NEXT SCENE — upcoming and not yet written (sequential generation writes it after this clip): ${clean(next.room, 80) || 'next space'}${entryCategories(next, imagePlan).length ? ` [${entryCategories(next, imagePlan).join(', ')}]` : ''}. End this clip with a clean hand-off toward it; it will be written next from your summary of this clip, so do not write its content yourself.`) : 'This is the final scene; land the summary and call to action.'}` : ''}
 
 OUTPUT JSON SHAPE
 {
@@ -1167,67 +1175,15 @@ async function generateScript({ property, agent, options = {} }) {
   const sceneCount = scenePlan.length || Math.min(12, Math.max(1, Number(options.sceneCount) || 6));
   const focusDuration = focus ? Math.min(30, Math.max(4, Number(focus.duration) || duration)) : duration;
 
-  const localScenes = () => {
-    const scenes = mockScenes(property, { sceneCount, duration, imagePlan, style: styleKey }).slice(0, focus ? 1 : undefined);
-    if (!focus) {
-      // Mirror the approved plan so the local fallback respects the exact
-      // rooms, durations and image groups the user confirmed.
-      scenes.forEach((scene, index) => {
-        const planned = scenePlan[index];
-        if (!planned) return;
-        scene.room = clean(planned.room, 120) || scene.room;
-        const indexes = (Array.isArray(planned.photoIndexes) && planned.photoIndexes.length
-          ? planned.photoIndexes
-          : planned.photoIndex != null
-            ? [planned.photoIndex]
-            : []
-        ).map(Number).filter((n) => Number.isInteger(n) && n >= 0 && imagePlan[n]);
-        if (indexes.length) {
-          scene.photoIndexes = indexes;
-          scene.photoIndex = indexes[0];
-          scene.photoLabel = clean(imagePlan[indexes[0]]?.label || imagePlan[indexes[0]]?.category, 80) || scene.room;
-        }
-        const plannedDuration = Number(planned.duration);
-        scene.duration = Math.min(30, Math.max(4, (Number.isFinite(plannedDuration) && plannedDuration > 0 ? plannedDuration : 0) || scene.duration || duration));
-        if (planned.start != null) scene.start = planned.start;
-        if (planned.end != null) scene.end = planned.end;
-        if (planned.timestamp) scene.timestamp = planned.timestamp;
-        if (planned.role) scene.role = planned.role;
-        if (planned.direction) scene.direction = planned.direction;
-        if (planned.camera) scene.camera = planned.camera;
-        if (planned.direction) {
-          scene.visualPrompt = `Timestamp ${planned.timestamp || ''} — ${planned.direction} ${clean(scene.visualPrompt, 1500)}`.trim();
-        }
-      });
-    }
-    if (focus && scenes[0]) {
-      const room = clean(focus.room, 80) || 'this space';
-      scenes[0].narration = `Now, take another look at the ${room.toLowerCase()}. Notice how the light and finishes come together here — picture how this space would feel every day.`;
-      scenes[0].duration = focusDuration;
-    }
-    const fitted = applyFocus(scenes, focus, imagePlan);
-    const locked = enforceReferenceLock(fitted, {
-      scenePlan: focus ? [] : scenePlan,
-      imagePlan,
-      presenterVisible: options.presenterVisible !== false,
-    });
-    return enforceNarrationLengths(locked, {
-      property,
-      style: styleKey,
-      scenePlan: focus ? [] : scenePlan,
-      duration: focus ? focusDuration : duration,
-      closing: !focus,
-    });
-  };
-
-  if (process.env.MOCK_MODE === 'true' || !openrouter.isConfigured()) {
-    return {
-      scenes: localScenes(),
-      model: 'mock',
-      mock: true,
-      style: styleKey,
-      usage: null,
-    };
+  // NO MOCK MODE for script generation: there is no local/fake fallback.
+  // Every clip is written by the live script model, one clip at a time, and
+  // any failure (no key, mock forced, model error, empty output) surfaces as
+  // a real error instead of silently substituting invented scenes.
+  if (String(process.env.MOCK_MODE || '').toLowerCase() === 'true') {
+    throw new openrouter.LlmError('Script generation requires a live model — mock mode is disabled. Unset MOCK_MODE to generate real narration.', 503);
+  }
+  if (!openrouter.isConfigured()) {
+    throw new openrouter.LlmError('Script generation requires a live OpenRouter model — mock mode is disabled. Add your OpenRouter API key in the admin console first.', 503);
   }
 
   try {
@@ -1243,6 +1199,11 @@ async function generateScript({ property, agent, options = {} }) {
       jsonMode: true,
     });
     const parsed = openrouter.parseJsonLoose(result.content);
+    const usableScenes = (Array.isArray(parsed?.scenes) ? parsed.scenes : [])
+      .filter((s) => clean(s?.narration ?? s?.script ?? s?.voiceover, 2000));
+    if (!usableScenes.length) {
+      throw new openrouter.LlmError('The script model returned no usable narration — no mock fallback is substituted. Please try generating again.', 502);
+    }
     let normalized = normalizeScenes(parsed, { sceneCount, duration, imagePlan });
     if (timestampedPlan) {
       normalized = applyTimestampedPlan(normalized, timestampedPlan, { property, imagePlan });
@@ -1253,12 +1214,17 @@ async function generateScript({ property, agent, options = {} }) {
       imagePlan,
       presenterVisible: options.presenterVisible !== false,
     });
+    // Sequential generation sends one focused clip at a time; the final clip
+    // (position == total) still lands the summary + call to action.
+    const isFinalClip = Boolean(focus)
+      && Number(focus.total) > 0
+      && Number(focus.position) === Number(focus.total);
     const scenes = enforceNarrationLengths(locked, {
       property,
       style: styleKey,
       scenePlan: focus ? [] : scenePlan,
       duration: focus ? focusDuration : duration,
-      closing: !focus,
+      closing: !focus || isFinalClip,
     });
     return {
       title: clean(parsed?.title, 200) || '',
@@ -1266,18 +1232,15 @@ async function generateScript({ property, agent, options = {} }) {
       model: result.model,
       mock: false,
       style: styleKey,
+      sequential: Boolean(focus),
       usage: result.usage,
     };
   } catch (err) {
-    // Fall back to a usable local script instead of blocking the wizard.
-    return {
-      scenes: localScenes(),
-      model: 'mock',
-      mock: true,
-      style: styleKey,
-      warning: `Script model failed (${err.message}); generated a local fallback script.`,
-      usage: null,
-    };
+    // No mock fallback: surface the real failure so the user can retry.
+    // In sequential generation the client keeps every clip already written
+    // and reports exactly which clip stopped the run.
+    if (err && typeof err === 'object' && 'status' in err) throw err;
+    throw new openrouter.LlmError(`Script model failed: ${err?.message || 'unknown error'}`, 502);
   }
 }
 
@@ -1292,6 +1255,7 @@ module.exports = {
   enforceReferenceLock,
   wordBudget,
   countWords,
+  pastSummaryLines,
   buildTimestampedPlan,
   TIMESTAMPED_SEGMENTS,
   CONTINUITY_DIRECTIVE,

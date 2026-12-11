@@ -1529,14 +1529,20 @@ export default async function render(root, params) {
     // Default styles are disabled: generation executes exclusively using the
     // user-configured custom style, so one must be selected first.
     if (!activeCustomGuide()) return toast('Create or select a custom video style first — generation runs exclusively on your configured custom style.', 'err');
+    if (state.generatingScript) return;
     const agent = currentAgent();
     const settings = project.script.settings;
     const genButtons = [...root.querySelectorAll('[data-gen-script], [data-gen-all-script]')];
     const originalLabels = new Map(genButtons.map((btn) => [btn, btn.innerHTML]));
-    genButtons.forEach((btn) => {
-      btn.disabled = true;
-      btn.innerHTML = '<span class="spinner light"></span> Writing…';
-    });
+    const setProgress = (label) => {
+      root.querySelectorAll('[data-gen-script], [data-gen-all-script]').forEach((btn) => {
+        btn.disabled = true;
+        btn.innerHTML = `<span class="spinner light"></span> ${label}`;
+      });
+    };
+    let written = 0;
+    let total = 0;
+    state.generatingScript = true;
     try {
       let analysis = project.imageAnalysis;
       if (!analysis?.analyzedAt || !Array.isArray(analysis?.images) || analysis.images.length !== Math.min((property.photos || []).length, IMAGE_ANALYSIS_LIMIT) || analysis.propertyId !== property.id) {
@@ -1550,16 +1556,10 @@ export default async function render(root, params) {
       }));
 
       // Every clip's references + categories + must-show details, labelled
-      // START/END, plus a summary of the past (the narration already written
-      // for earlier clips) — all sent at highest priority to the writer.
-      const pastScenes = scenes()
-        .filter((s) => String(s.narration || '').trim())
-        .map((item) => scriptSceneContext(item))
-        .filter(Boolean);
-      const pastSummary = pastScenes
-        .map((item, i) => `Scene ${i + 1} — ${item.room || 'previous space'}: ${item.summary || item.narration || ''}`.trim())
-        .join('\n');
+      // START/END — sent with every sequential call at highest priority.
       const scenePlan = fullScenePlanForScript();
+      total = scenes().length;
+      if (!total) throw new Error('Create the scene plan first, then generate the script.');
       // Auto-delete the old script before regenerating everything: clear
       // every narration/visual direction (approved photo groups, categories,
       // details and negatives stay) so stale wording cannot be reused.
@@ -1570,92 +1570,144 @@ export default async function render(root, params) {
       });
       await save();
 
-      const result = await api.script({
-        property: propertyForApi(property),
-        agent: agent || undefined,
-        options: {
-          sceneCount: settings.sceneCount,
-          duration: settings.duration,
-          language: settings.language,
-          tone: settings.tone,
-          style: settings.videoStyle || '',
-          styleGuide: activeCustomGuide() || undefined,
-          presenterVisible: presenterVisibilityOn(),
-          instructionCustom: settings.instructionCustom || '',
-          stageNotes: scriptStageNotes(),
-          model: settings.scriptModel || config?.models?.script?.model || undefined,
-          imagePlan: plan,
-          scenePlan,
-          pastScenes,
-          pastSummary,
-          transcript: Object.values(project.audio)
-            .map((a) => a.transcript || '')
-            .filter(Boolean)
-            .join(' '),
-        },
-      });
-
-      const previous = scenes();
-      const oldAudio = previous.map((s) => project.audio[s.id] || null);
-      const aiScenes = result.scenes || [];
-      const total = Math.max(previous.length, aiScenes.length);
-      const nextScenes = Array.from({ length: total }, (_, index) => {
-        const s = aiScenes[index] || {};
-        const planned = previous[index] || {};
-        const plannedIndexes = scenePhotoList(planned).filter((i) => plan[i]);
-        const aiPhotoIndex = Number.isInteger(Number(s.photoIndex))
-          ? clamp(Number(s.photoIndex), 0, Math.max(0, plan.length - 1))
-          : (plan.length ? index % plan.length : null);
-        const photoIndexes = plannedIndexes.length ? plannedIndexes.slice() : (aiPhotoIndex != null ? [aiPhotoIndex] : []);
-        const photoIndex = photoIndexes[0] != null ? photoIndexes[0] : aiPhotoIndex;
-        const scene = {
-          ...planned,
-          ...s,
-          id: s.id || planned.id || uid(),
-          room: planned.room || s.room || `Scene ${index + 1}`,
-          narration: s.narration || planned.narration || '',
-          visualPrompt: s.visualPrompt || planned.visualPrompt || '',
-          important: s.important || planned.important || '',
-          negatives: s.negatives || planned.negatives || defaultNegatives(),
-          camera: s.camera || planned.camera || 'slow push-in',
-          photoIndex,
-          photoIndexes,
-          photoLabel: photoIndex != null ? (plan[photoIndex]?.label || propertyPhotoLabel(photoIndex)) : '',
-          duration: timestampedBeat(s, index, settings.videoStyle || '')?.end != null && timestampedBeat(s, index, settings.videoStyle || '')?.start != null
-            ? timestampedBeat(s, index, settings.videoStyle || '').end - timestampedBeat(s, index, settings.videoStyle || '').start
-            : (planned.duration || s.duration),
-          start: s.start ?? planned.start ?? (timestampedBeat(null, index, settings.videoStyle || '')?.start ?? null),
-          end: s.end ?? planned.end ?? (timestampedBeat(null, index, settings.videoStyle || '')?.end ?? null),
-          timestamp: s.timestamp || planned.timestamp || timestampedBeat(null, index, settings.videoStyle || '')?.timestamp || '',
-          role: s.role || planned.role || timestampedBeat(null, index, settings.videoStyle || '')?.role || '',
-          direction: s.direction || planned.direction || '',
-          model: s.model || planned.model || settings.scriptModel || config?.models?.script?.model || '',
-        };
-        if (oldAudio[index] && (previous[index]?.id === scene.id || previous[index]?.room === scene.room)) {
-          project.audio[scene.id] = oldAudio[index];
+      // SEQUENTIAL GENERATION (no mock): write clip 1, then clip 2, then
+      // clip 3 — one after the other. Each call receives, at highest
+      // priority, every clip's references + categories, the user's
+      // instruction, and the SUMMARY OF THE PAST built from the clips just
+      // written in this run — so the next clip knows, to the exact line and
+      // camera move, where the last clip ended and continues from there.
+      let tourTitle = '';
+      for (let index = 0; index < total; index += 1) {
+        const scene = scenes()[index];
+        const plannedRow = scenePlan[index] || {};
+        setProgress(`Writing clip ${index + 1}/${total}…`);
+        const pastScenes = scenes()
+          .slice(0, index)
+          .filter((s) => String(s.narration || '').trim())
+          .map((item) => scriptSceneContext(item))
+          .filter(Boolean);
+        const pastSummary = pastScenes
+          .map((item, i) => `Scene ${i + 1} — ${item.room || 'previous space'}: ${item.summary || item.narration || ''}`.trim())
+          .join('\n');
+        const previous = pastScenes.length ? pastScenes[pastScenes.length - 1] : null;
+        const nextScene = scenes()[index + 1] || null;
+        const next = nextScene
+          ? { ...scriptSceneContext(nextScene), narration: '', summary: '' }
+          : null;
+        const result = await api.script({
+          property: propertyForApi(property),
+          agent: agent || undefined,
+          options: {
+            sceneCount: 1,
+            duration: plannedRow.duration || scene.duration || settings.duration,
+            language: settings.language,
+            tone: settings.tone,
+            style: settings.videoStyle || '',
+            styleGuide: activeCustomGuide() || undefined,
+            presenterVisible: presenterVisibilityOn(),
+            instructionCustom: settings.instructionCustom || '',
+            stageNotes: scriptStageNotes(),
+            model: settings.scriptModel || config?.models?.script?.model || undefined,
+            imagePlan: plan,
+            scenePlan,
+            pastScenes,
+            pastSummary,
+            sequential: true,
+            focus: {
+              id: scene.id,
+              room: scene.room,
+              // The old script was auto-deleted above — never send it back.
+              narration: '',
+              oldScriptDeleted: true,
+              visualPrompt: '',
+              important: scene.important,
+              negatives: sceneNegatives(scene),
+              camera: scene.camera,
+              photoIndex: scene.photoIndex,
+              photoIndexes: scenePhotoList(scene),
+              labels: plannedRow.labels || [],
+              categories: plannedRow.categories || sceneCategories(scenePhotoList(scene)),
+              references: plannedRow.references || scenePhotoList(scene).map((i) => propertyPhotoTitle(i)),
+              presenter: sceneIsPresenter(scene),
+              presenterVisible: presenterVisibilityOn(),
+              duration: plannedRow.duration || scene.duration || settings.duration,
+              start: scene.start,
+              end: scene.end,
+              timestamp: scene.timestamp,
+              role: scene.role,
+              direction: scene.direction,
+              position: index + 1,
+              total,
+              clipLabel: plannedRow.clipLabel || clipPositionLabel(index, total),
+              isStart: index === 0,
+              isEnd: index === total - 1,
+              pastScenes,
+              pastSummary,
+              previous,
+              next,
+            },
+          },
+        });
+        const nextClip = (result.scenes || [])[0];
+        if (!nextClip || !String(nextClip.narration || '').trim()) {
+          throw new Error(`The script model returned no narration for clip ${index + 1}.`);
         }
+        if (result.title && !tourTitle) tourTitle = result.title;
+        scene.room = nextClip.room || scene.room;
+        scene.narration = nextClip.narration || '';
+        scene.visualPrompt = nextClip.visualPrompt || '';
+        scene.important = nextClip.important || scene.important || '';
+        scene.negatives = nextClip.negatives || sceneNegatives(scene);
+        scene.camera = nextClip.camera || scene.camera;
+        if (nextClip.timestamp || scene.timestamp) {
+          scene.timestamp = nextClip.timestamp || scene.timestamp;
+          scene.start = Number.isFinite(Number(nextClip.start)) ? Number(nextClip.start) : scene.start;
+          scene.end = Number.isFinite(Number(nextClip.end)) ? Number(nextClip.end) : scene.end;
+          scene.role = nextClip.role || scene.role || '';
+          scene.direction = nextClip.direction || scene.direction || '';
+          const windowSeconds = scene.end != null && scene.start != null ? scene.end - scene.start : 0;
+          scene.duration = clamp(windowSeconds > 0 ? windowSeconds : (nextClip.duration || scene.duration), 4, 30);
+        } else {
+          scene.duration = clamp(nextClip.duration || scene.duration || plannedRow.duration || settings.duration, 4, 30);
+        }
+        const approved = scenePhotoList(scene).filter((i) => plan[i]);
+        if (approved.length) {
+          scene.photoIndexes = approved;
+          scene.photoIndex = approved[0];
+          scene.photoLabel = plan[approved[0]]?.label || propertyPhotoLabel(approved[0]);
+        }
+        scene.model = nextClip.model || result.model || settings.scriptModel || config?.models?.script?.model || '';
         if (project.audio[scene.id]) {
           scene.duration = clamp(Math.ceil(project.audio[scene.id].duration || scene.duration), 4, 30);
         }
-        return scene;
-      });
+        written += 1;
+        // Persist after every clip so progress survives a later failure,
+        // and reveal each finished clip in the UI as it lands.
+        await save();
+        paintStepBodyOnly();
+        setProgress(index + 1 < total ? `Writing clip ${index + 2}/${total}…` : 'Finishing…');
+      }
 
-      project.script.scenes = nextScenes;
-      if (result.title && isDefaultTitle(project.title)) project.title = result.title;
+      if (tourTitle && isDefaultTitle(project.title)) project.title = tourTitle;
       project.status = 'ready';
       state.scriptReview = false;
-      await save();
       state.step = 4;
       project.step = 4;
+      await save();
       paint();
-      if (result.mock) {
-        toast('Script generated locally (mock mode). Add an OpenRouter key in the admin console for AI-written narration.', 'info', 7000);
-      } else {
-        toast('Script ready — review labels, wording and images per scene.', 'ok');
-      }
+      toast(`Script ready — ${total} clips written one after another, each continuing the last. Review per scene.`, 'ok');
     } catch (err) {
-      toast(`Script generation failed: ${err.message}`, 'err', 7000);
+      await save().catch(() => {});
+      paint();
+      toast(
+        written
+          ? `Script generation stopped at clip ${written + 1} of ${total}: ${err.message} The ${written} clip(s) already written were kept — press Generate all script to write the rest.`
+          : `Script generation failed at clip 1 of ${total || '?'}: ${err.message}`,
+        'err',
+        9000,
+      );
     } finally {
+      state.generatingScript = false;
       genButtons.forEach((btn) => {
         btn.disabled = false;
         btn.innerHTML = originalLabels.get(btn) || `${icon('sparkles')} Generate script`;
@@ -2171,7 +2223,8 @@ export default async function render(root, params) {
   function stepScript() {
     const settings = project.script.settings;
     const list = scenes();
-    const mock = Boolean(config?.mockMode) || !config?.features?.openrouter;
+    // No mock mode for scripts: generation always uses the live model.
+    const scriptLive = Boolean(config?.features?.openrouter);
     const property = currentProperty();
     const photos = property?.photos || [];
     const modelOptions = [...new Set([settings.scriptModel || config?.models?.script?.model || '', ...state.scriptModels.map((m) => m.id)])].filter(Boolean);
@@ -2277,7 +2330,7 @@ export default async function render(root, params) {
               </div>`;
             }).join('')}
           </div>
-          <div class="callout info mt-3">${icon('info')} Generating auto-deletes the old script first, then writes fresh narration for every clip (START CLIP first, END CLIP last) using its approved references and categories plus the summary of the past. The approved image groups stay attached to their scenes.</div>
+          <div class="callout info mt-3">${icon('info')} Generating auto-deletes the old script first, then writes the clips <strong>one after another</strong> with the live model (no mock): clip 1 first, then each next clip receives the summary of the clip before it — its exact last line and camera move — and continues from there, ending on the END CLIP. The approved image groups stay attached to their scenes.</div>
         </div>`
       : '';
 
@@ -2423,7 +2476,7 @@ export default async function render(root, params) {
         </div>
       </div>
 
-      ${mock ? `<div class="callout mock mt-2">${icon('info')} Script generation is running in mock mode. Add an OpenRouter API key in the admin console to write narration with a real model. You can still edit everything manually.</div>` : ''}
+      ${scriptLive ? '' : `<div class="callout warn mt-2">${icon('alert')} Script generation needs a live OpenRouter model — mock mode is disabled, so no fake narration will be substituted. Add an OpenRouter API key in the admin console first. You can still edit everything manually.</div>`}
 
       ${state.scriptReview
         ? review
@@ -2448,7 +2501,7 @@ export default async function render(root, params) {
 
       ${!state.scriptReview && list.length
         ? `<div class="between wrap mt-3" style="gap:10px;align-items:center">
-            <span class="tiny faint">Generating auto-deletes the old script first, then writes fresh narration for every clip using its approved references, categories and the summary of the past. The approved image groups stay attached to their scenes.</span>
+            <span class="tiny faint">Generating auto-deletes the old script first, then writes every clip one after another with the live model — each next clip gets the summary (last line + camera) of the clip before it. The approved image groups stay attached to their scenes.</span>
             <button class="btn btn-accent" data-gen-all-script ${state.analyzingImages ? 'disabled' : ''}>${icon('sparkles')} Generate all script</button>
           </div>`
         : ''}

@@ -12,10 +12,41 @@ process.env.APP_SECRET = 'vitour-test-app-secret-0123456789abcdef';
 
 let script;
 let store;
+let openrouter;
+// Captured model calls so sequential-generation tests can inspect exactly
+// what prompt each clip was written from. Script generation has NO mock
+// fallback anymore, so tests stub the live model explicitly.
+const stubCalls = [];
 
 before(() => {
   store = require('../server/store');
+  openrouter = require('../server/openrouter');
   script = require('../server/script');
+  openrouter.isConfigured = () => true;
+  openrouter.chat = async ({ messages }) => {
+    stubCalls.push(messages);
+    const user = (messages || []).filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+    const match = user.match(/Create a (\d+)-scene/);
+    const count = match ? Math.max(1, Number(match[1]) || 1) : 1;
+    const rooms = ['Exterior', 'Living room', 'Kitchen', 'Hallway'];
+    return {
+      content: JSON.stringify({
+        title: 'Stub tour',
+        scenes: Array.from({ length: count }, (_, i) => ({
+          room: rooms[i % rooms.length],
+          photoIndex: i % rooms.length,
+          narration: `Welcome to the ${rooms[i % rooms.length]} space today and notice the light.`,
+          visualPrompt: 'Slow cinematic push in through the space.',
+          important: 'visible finishes',
+          negatives: 'no people or animals unless the presenter is on camera; no text',
+          camera: 'slow push-in',
+          duration: 8,
+        })),
+      }),
+      model: 'stub-model',
+      usage: null,
+    };
+  };
 });
 
 after(() => {
@@ -497,4 +528,67 @@ test('legacy timestamped requests no longer fill in the fixed beats', async () =
   assert.equal(result.style, 'custom');
   assert.equal(result.scenes.length, 4);
   assert.ok(result.scenes.every((s) => !s.timestamp), 'beats are not forced for the disabled default style');
+});
+
+test('no mock mode: script generation fails loudly without a live model instead of substituting fake scenes', async () => {
+  const realConfigured = openrouter.isConfigured;
+  try {
+    openrouter.isConfigured = () => false;
+    await assert.rejects(
+      script.generateScript({ property: PROPERTY, options: { imagePlan: IMAGE_PLAN, sceneCount: 1, duration: 8 } }),
+      /mock mode is disabled.*OpenRouter API key/i,
+    );
+  } finally {
+    openrouter.isConfigured = realConfigured;
+  }
+  process.env.MOCK_MODE = 'true';
+  try {
+    await assert.rejects(
+      script.generateScript({ property: PROPERTY, options: { imagePlan: IMAGE_PLAN, sceneCount: 1, duration: 8 } }),
+      /mock mode is disabled/i,
+    );
+  } finally {
+    delete process.env.MOCK_MODE;
+  }
+});
+
+test('sequential generation: the next clip prompt carries the summary of the last generated clip to the line', async () => {
+  stubCalls.length = 0;
+  const first = await script.generateScript({
+    property: PROPERTY,
+    options: {
+      imagePlan: IMAGE_PLAN,
+      sceneCount: 1,
+      duration: 8,
+      focus: { id: 'clip-1', room: 'Exterior', narration: '', photoIndexes: [0], position: 1, total: 2 },
+    },
+  });
+  const firstScene = first.scenes[0];
+  assert.ok(firstScene.narration, 'first clip is written by the model');
+  const past = [{ ...firstScene, summary: firstScene.narration }];
+  const second = await script.generateScript({
+    property: PROPERTY,
+    options: {
+      imagePlan: IMAGE_PLAN,
+      sceneCount: 1,
+      duration: 8,
+      focus: {
+        id: 'clip-2', room: 'Kitchen', narration: '', photoIndexes: [2], position: 2, total: 2,
+        pastScenes: past, previous: firstScene,
+      },
+    },
+  });
+  assert.equal(stubCalls.length, 2, 'each clip is generated in its own sequential model call');
+  const secondUser = stubCalls[1].filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+  assert.match(secondUser, /SEQUENTIAL GENERATION: clips are written ONE AFTER THE OTHER/);
+  assert.match(secondUser, /SUMMARY OF THE PAST/);
+  assert.ok(
+    secondUser.includes(firstScene.narration.slice(0, 40)),
+    'second clip knows the exact line spoken by the first clip',
+  );
+  assert.match(secondUser, /visual direction used:/);
+  assert.match(secondUser, /TARGET CLIP — Clip 2 of 2 — END CLIP/);
+  // The final sequential clip lands the summary + call to action.
+  assert.match(second.scenes[0].narration, /reach out|book your viewing/i);
+  assert.equal(second.mock, false);
 });
