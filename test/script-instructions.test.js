@@ -409,6 +409,86 @@ test('hidden presenter is scrubbed from generated negative prompts', async () =>
   }
 });
 
+test('high-priority context carries every clip reference, category and user instruction, labelling START and END clips', () => {
+  const messages = script.buildMessages({
+    property: PROPERTY,
+    options: {
+      styleGuide: { label: 'Coastal luxury', direction: 'Speak of salt air.' },
+      instructionCustom: 'Always mention the north-facing light.',
+      stageNotes: { property: 'Emphasise the quiet street.' },
+      imagePlan: IMAGE_PLAN,
+      scenePlan: [
+        { room: 'Exterior', categories: ['Exterior'], labels: ['Exterior'], photoIndexes: [0], photoIndex: 0, duration: 8, important: 'stone facade', clipLabel: 'START CLIP' },
+        { room: 'Kitchen', categories: ['Kitchen'], labels: ['Kitchen'], photoIndexes: [2], photoIndex: 2, duration: 8, important: 'stone island', clipLabel: 'END CLIP' },
+      ],
+      sceneCount: 2,
+      duration: 8,
+    },
+  });
+  const user = messages.find((m) => m.role === 'user').content;
+  assert.match(user, /HIGH-PRIORITY CONTEXT — HIGHEST PRIORITY/);
+  assert.match(user, /USER INSTRUCTION \(highest priority/);
+  assert.match(user, /Always mention the north-facing light\./);
+  assert.match(user, /Emphasise the quiet street\./);
+  assert.match(user, /Clip 1 of 2 — START CLIP — Exterior/);
+  assert.match(user, /Clip 2 of 2 — END CLIP \(final scene\) — Kitchen/);
+  assert.match(user, /categories: Kitchen/);
+  assert.match(user, /Image 3 — Kitchen/);
+  assert.match(user, /must-show details: stone island/);
+  assert.match(user, /continues from: Exterior/);
+  // The high-priority block sits before every competing instruction.
+  assert.ok(user.indexOf('HIGH-PRIORITY CONTEXT') < user.indexOf('NARRATIVE DIRECTIVE'));
+});
+
+test('regeneration prompt deletes the old script and carries the summary of the past', () => {
+  const messages = script.buildMessages({
+    property: PROPERTY,
+    options: {
+      instructionCustom: 'Keep it warm.',
+      imagePlan: IMAGE_PLAN,
+      sceneCount: 1,
+      duration: 8,
+      focus: {
+        room: 'Kitchen',
+        narration: 'OLD TARGET WORDING that must never be reused.',
+        photoIndexes: [2],
+        categories: ['Kitchen'],
+        position: 3,
+        total: 4,
+        previous: { room: 'Living room', narration: 'We step out of the living room.' },
+        pastScenes: [
+          { room: 'Exterior', narration: 'The tour opened at the stone facade.', photoIndexes: [0], categories: ['Exterior'], camera: 'establishing glide' },
+          { room: 'Living room', narration: 'We step out of the living room.', photoIndexes: [1], categories: ['Interior'], camera: 'continuous glide' },
+        ],
+      },
+    },
+  });
+  const user = messages.find((m) => m.role === 'user').content;
+  assert.doesNotMatch(user, /OLD TARGET WORDING/);
+  assert.match(user, /OLD SCRIPT AUTO-DELETED/);
+  assert.match(user, /TARGET CLIP — Clip 3 of 4/);
+  assert.match(user, /references: Image 3 — Kitchen/);
+  assert.match(user, /categories: Kitchen/);
+  assert.match(user, /SUMMARY OF THE PAST/);
+  assert.match(user, /Scene 1 — Exterior/);
+  assert.match(user, /The tour opened at the stone facade\./);
+  assert.match(user, /Image 1 — Exterior/);
+  assert.match(user, /Scene 2 — Living room/);
+  assert.match(user, /Keep it warm\./);
+  // The END clip is labelled as such when the last scene is regenerated.
+  const endMessages = script.buildMessages({
+    property: PROPERTY,
+    options: {
+      imagePlan: IMAGE_PLAN,
+      sceneCount: 1,
+      duration: 8,
+      focus: { room: 'Hallway', narration: '', photoIndexes: [3], position: 4, total: 4 },
+    },
+  });
+  const endUser = endMessages.find((m) => m.role === 'user').content;
+  assert.match(endUser, /TARGET CLIP — Clip 4 of 4 — END CLIP/);
+});
+
 test('legacy timestamped requests no longer fill in the fixed beats', async () => {
   const result = await script.generateScript({
     property: PROPERTY,

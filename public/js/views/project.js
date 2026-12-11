@@ -493,6 +493,86 @@ export default async function render(root, params) {
     return labels.sort((a, b) => rank(a) - rank(b));
   }
 
+  // START/END clip labelling shared by the image-group plan, the final
+  // review, the script cards and clip cards, and the payload sent to the
+  // script writer — so everyone (user, UI and AI) knows which clip opens
+  // the tour and which clip closes it.
+  function clipPositionLabel(index, total) {
+    const n = Number(total) || 0;
+    const i = Number(index);
+    if (!n || !Number.isFinite(i)) return '';
+    if (n === 1) return 'START + END CLIP';
+    if (i === 0) return 'START CLIP';
+    if (i === n - 1) return 'END CLIP';
+    return '';
+  }
+
+  function clipBadgeHtml(index, total) {
+    const label = clipPositionLabel(index, total);
+    if (!label) return '';
+    const iconName = index === 0 ? 'play' : 'check';
+    return `<span class="chip clip-position-chip" data-clip-position="${esc(label)}" title="${esc(label)} — clip ${Number(index) + 1} of ${Number(total)}">${icon(iconName)} ${esc(label)}</span>`;
+  }
+
+  // Full context for one scene as sent to the script writer: every approved
+  // reference identified individually, every category, must-show details,
+  // negatives, camera and a plain summary of what the scene already shows.
+  function scriptSceneContext(item) {
+    if (!item) return null;
+    const indexes = scenePhotoList(item);
+    const narration = String(item.narration || '');
+    return {
+      id: item.id,
+      room: item.room,
+      narration: item.narration,
+      summary: narration ? narration.trim().slice(0, 500) : '',
+      visualPrompt: item.visualPrompt,
+      important: item.important,
+      negatives: sceneNegatives(item),
+      camera: item.camera,
+      duration: item.duration,
+      start: item.start,
+      end: item.end,
+      timestamp: item.timestamp,
+      role: item.role,
+      direction: item.direction,
+      photoIndex: item.photoIndex,
+      photoIndexes: indexes,
+      labels: indexes.map((i) => propertyPhotoLabel(i)),
+      categories: sceneCategories(indexes),
+      references: indexes.map((i) => propertyPhotoTitle(i)),
+      presenter: sceneIsPresenter(item),
+      model: item.model,
+    };
+  }
+
+  // Approved plan for EVERY clip (references + categories + details), each
+  // labelled START/END, exactly as the script writer must receive it.
+  function fullScenePlanForScript() {
+    const list = scenes();
+    return list.map((scene, index) => {
+      const indexes = scenePhotoList(scene).filter((i) => (currentProperty()?.photos || [])[i]);
+      return {
+        room: scene.room,
+        photoIndex: indexes[0] != null ? indexes[0] : (scene.photoIndex ?? null),
+        photoIndexes: indexes,
+        labels: indexes.map((i) => propertyPhotoLabel(i)),
+        categories: sceneCategories(indexes),
+        references: indexes.map((i) => propertyPhotoTitle(i)),
+        important: scene.important || '',
+        negatives: sceneNegatives(scene),
+        camera: scene.camera || '',
+        presenter: sceneIsPresenter(scene),
+        duration: clamp(scene.duration || project.script.settings.duration, 4, 30),
+        position: index + 1,
+        total: list.length,
+        clipLabel: clipPositionLabel(index, list.length),
+        isStart: index === 0,
+        isEnd: index === list.length - 1,
+      };
+    });
+  }
+
   // User-created video styles live in the shared app settings, so they are
   // available in every project. Each carries its own designated prompt.
   function customStyleList() {
@@ -1321,28 +1401,38 @@ export default async function render(root, params) {
       // narration and camera path instead of restarting the walkthrough.
       const tourScenes = scenes();
       const position = tourScenes.findIndex((s) => s.id === sceneId) + 1;
-      const sceneContext = (item) => item
-        ? {
-            id: item.id,
-            room: item.room,
-            narration: item.narration,
-            visualPrompt: item.visualPrompt,
-            important: item.important,
-            negatives: item.negatives,
-            camera: item.camera,
-            duration: item.duration,
-            start: item.start,
-            end: item.end,
-            timestamp: item.timestamp,
-            role: item.role,
-            direction: item.direction,
-            photoIndex: item.photoIndex,
-            photoIndexes: scenePhotoList(item),
-            model: item.model,
-          }
-        : null;
+      const sceneContext = scriptSceneContext;
       const previous = position > 1 ? sceneContext(tourScenes[position - 2]) : null;
       const following = position > 0 && position < tourScenes.length ? sceneContext(tourScenes[position]) : null;
+      // Summary of the past: EVERY earlier scene (room, narration summary,
+      // categories, individual references, must-show details, camera) so the
+      // writer continues the accumulated story instead of restarting it.
+      const pastScenes = position > 1
+        ? tourScenes.slice(0, position - 1).map((item) => sceneContext(item)).filter(Boolean)
+        : [];
+      const pastSummary = pastScenes
+        .map((item, i) => `Scene ${i + 1} — ${item.room || 'previous space'}: ${item.summary || item.narration || ''}`.trim())
+        .filter((line) => line && !line.endsWith(':'))
+        .join('\n');
+      // Every clip's references + categories, labelled START/END.
+      const scenePlanAll = fullScenePlanForScript();
+      const targetPlan = scenePlanAll[position - 1] || {};
+      // AUTO-DELETE the old script the moment Regenerate is clicked: clear
+      // this clip's narration + visual direction in the UI and in storage
+      // (and mark any rendered clip stale) BEFORE asking the writer for a
+      // fresh one, so the old words can never leak into the new prompt.
+      // Approved photo groups, categories, must-show details and negatives
+      // are settings, not script — they are preserved.
+      scene.narration = '';
+      scene.visualPrompt = '';
+      if (project.clips[scene.id]) project.clips[scene.id].stale = true;
+      await save();
+      const narrationField = root.querySelector(`textarea[data-scene-field="narration"][data-scene-id="${sceneId}"]`);
+      if (narrationField) narrationField.value = '';
+      const visualField = root.querySelector(`textarea[data-scene-field="visualPrompt"][data-scene-id="${sceneId}"]`);
+      if (visualField) visualField.value = '';
+      const liveBtn = root.querySelector(`[data-regenerate-scene="${sceneId}"]`);
+      if (liveBtn) { liveBtn.disabled = true; liveBtn.innerHTML = '<span class="spinner"></span> Regenerating…'; }
       const result = await api.script({
         property: propertyForApi(property),
         agent: agent || undefined,
@@ -1358,16 +1448,29 @@ export default async function render(root, params) {
           stageNotes: scriptStageNotes(),
           model: scene.model || settings.scriptModel || config?.models?.script?.model || undefined,
           imagePlan: plan,
+          scenePlan: scenePlanAll,
+          pastScenes,
+          pastSummary,
           focus: {
             id: scene.id,
             room: scene.room,
-            narration: scene.narration,
-            visualPrompt: scene.visualPrompt,
+            // The old script was auto-deleted on click — never send it back.
+            narration: '',
+            oldScriptDeleted: true,
+            visualPrompt: '',
             important: scene.important,
             negatives: sceneNegatives(scene),
             camera: scene.camera,
             photoIndex: scene.photoIndex,
             photoIndexes: scenePhotoList(scene),
+            labels: targetPlan.labels || [],
+            categories: targetPlan.categories || sceneCategories(scenePhotoList(scene)),
+            references: targetPlan.references || scenePhotoList(scene).map((i) => propertyPhotoTitle(i)),
+            clipLabel: targetPlan.clipLabel || clipPositionLabel(position - 1, tourScenes.length),
+            isStart: position === 1,
+            isEnd: position === tourScenes.length && tourScenes.length > 0,
+            pastScenes,
+            pastSummary,
             presenter: sceneIsPresenter(scene),
             presenterVisible: presenterVisibilityOn(),
             duration: scene.duration || settings.duration,
@@ -1446,19 +1549,26 @@ export default async function render(root, params) {
         label: analysis?.images?.[index]?.label || propertyPhotoLabel(index),
       }));
 
-      const scenePlan = scenes().map((scene) => {
-        const indexes = scenePhotoList(scene).filter((i) => plan[i]);
-        return {
-          room: scene.room,
-          photoIndex: indexes[0] != null ? indexes[0] : (scene.photoIndex ?? null),
-          photoIndexes: indexes,
-          labels: indexes.map((i) => plan[i]?.label || propertyPhotoLabel(i)),
-          categories: sceneCategories(indexes),
-          // The user's layout: lip-sync presenter scene or empty b-roll.
-          presenter: sceneIsPresenter(scene),
-          duration: clamp(scene.duration || settings.duration, 4, 30),
-        };
+      // Every clip's references + categories + must-show details, labelled
+      // START/END, plus a summary of the past (the narration already written
+      // for earlier clips) — all sent at highest priority to the writer.
+      const pastScenes = scenes()
+        .filter((s) => String(s.narration || '').trim())
+        .map((item) => scriptSceneContext(item))
+        .filter(Boolean);
+      const pastSummary = pastScenes
+        .map((item, i) => `Scene ${i + 1} — ${item.room || 'previous space'}: ${item.summary || item.narration || ''}`.trim())
+        .join('\n');
+      const scenePlan = fullScenePlanForScript();
+      // Auto-delete the old script before regenerating everything: clear
+      // every narration/visual direction (approved photo groups, categories,
+      // details and negatives stay) so stale wording cannot be reused.
+      scenes().forEach((scene) => {
+        scene.narration = '';
+        scene.visualPrompt = '';
+        if (project.clips[scene.id]) project.clips[scene.id].stale = true;
       });
+      await save();
 
       const result = await api.script({
         property: propertyForApi(property),
@@ -1476,6 +1586,8 @@ export default async function render(root, params) {
           model: settings.scriptModel || config?.models?.script?.model || undefined,
           imagePlan: plan,
           scenePlan,
+          pastScenes,
+          pastSummary,
           transcript: Object.values(project.audio)
             .map((a) => a.transcript || '')
             .filter(Boolean)
@@ -2080,6 +2192,7 @@ export default async function render(root, params) {
             return `<article class="plan-scene" data-plan-scene="${scene.id}">
               <div class="plan-scene-head">
                 <span class="scene-index">${index + 1}</span>
+                ${clipBadgeHtml(index, list.length)}
                 ${scene.timestamp ? `<span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}
                 <input class="input input-sm" style="max-width:200px" data-scene-field="room" data-scene-id="${scene.id}" value="${esc(scene.room)}" aria-label="Scene ${index + 1} name" />
                 <span style="flex:1"></span>
@@ -2146,6 +2259,7 @@ export default async function render(root, params) {
               return `<div class="plan-review-row">
                 <div class="flex" style="gap:8px;align-items:center">
                   <span class="scene-index">${index + 1}</span>
+                  ${clipBadgeHtml(index, list.length)}
                   ${scene.timestamp ? `<span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}
                   <strong style="font-size:12.5px">${esc(scene.room)}</strong>
                   <span class="tiny faint">${assigned.length} image${assigned.length === 1 ? '' : 's'}</span>
@@ -2163,7 +2277,7 @@ export default async function render(root, params) {
               </div>`;
             }).join('')}
           </div>
-          <div class="callout info mt-3">${icon('info')} Generating replaces the current narration. The approved image groups stay attached to their scenes.</div>
+          <div class="callout info mt-3">${icon('info')} Generating auto-deletes the old script first, then writes fresh narration for every clip (START CLIP first, END CLIP last) using its approved references and categories plus the summary of the past. The approved image groups stay attached to their scenes.</div>
         </div>`
       : '';
 
@@ -2317,7 +2431,7 @@ export default async function render(root, params) {
             <div class="between wrap" style="gap:10px;align-items:flex-start">
               <div>
                 <h3 style="margin:0;font-size:15px">Scene image groups</h3>
-                <p class="small muted" style="margin:4px 0 0">Pre-assign exact reference categories per scene so the AI never groups unrelated rooms. Toggling a category moves all its photos into that scene and out of the others; you can still drag thumbnails or use the menus to fine-tune.</p>
+                <p class="small muted" style="margin:4px 0 0">Pre-assign exact reference categories per scene so the AI never groups unrelated rooms. Toggling a category moves all its photos into that scene and out of the others; you can still drag thumbnails or use the menus to fine-tune. The first group is labelled <strong>START CLIP</strong> and the last <strong>END CLIP</strong>, so the script writer always knows which clip opens the tour and which one must land the closing summary.</p>
               </div>
               <div class="flex wrap" style="gap:8px">
                 <button class="btn btn-sm" data-add-scene>${icon('plus')} Add scene</button>
@@ -2334,7 +2448,7 @@ export default async function render(root, params) {
 
       ${!state.scriptReview && list.length
         ? `<div class="between wrap mt-3" style="gap:10px;align-items:center">
-            <span class="tiny faint">Generating replaces the current narration. The approved image groups stay attached to their scenes.</span>
+            <span class="tiny faint">Generating auto-deletes the old script first, then writes fresh narration for every clip using its approved references, categories and the summary of the past. The approved image groups stay attached to their scenes.</span>
             <button class="btn btn-accent" data-gen-all-script ${state.analyzingImages ? 'disabled' : ''}>${icon('sparkles')} Generate all script</button>
           </div>`
         : ''}
@@ -2380,6 +2494,7 @@ export default async function render(root, params) {
     return `<article class="scene-card" data-scene-card="${scene.id}">
       <div class="scene-head">
         <span class="scene-index">${index + 1}</span>
+        ${clipBadgeHtml(index, scenes().length)}
         ${scene.timestamp ? `<span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}${scene.role ? ` · ${esc(scene.role)}` : ''}</span>` : ''}
         <input class="input" style="max-width:180px;padding:5px 9px;font-weight:650;font-size:12.5px" value="${esc(scene.room)}" data-scene-field="room" data-scene-id="${scene.id}" aria-label="Room name" />
         <span class="spacer"></span>
@@ -2429,7 +2544,7 @@ export default async function render(root, params) {
             <span class="label">Script actions</span>
             <div class="flex wrap" style="gap:6px">
               <button class="btn btn-sm" data-copy-scene="${scene.id}">${icon('copy')} Copy</button>
-              <button class="btn btn-sm" data-regenerate-scene="${scene.id}">${icon('refresh')} Regenerate script</button>
+              <button class="btn btn-sm" data-regenerate-scene="${scene.id}" title="Deletes the old script for this clip first, then writes a fresh one from its approved references, categories, your instructions and the summary of the past">${icon('refresh')} Regenerate script</button>
             </div>
           </div>
         </div>
@@ -2701,7 +2816,7 @@ export default async function render(root, params) {
       <div class="clip-body">
         <div class="between" style="align-items:flex-start;gap:8px">
           <div class="grow">
-            <div class="clip-room truncate">${index + 1}. ${esc(scene.room)}${scene.timestamp ? ` <span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}</div>
+            <div class="clip-room truncate">${index + 1}. ${esc(scene.room)} ${clipBadgeHtml(index, scenes().length)}${scene.timestamp ? ` <span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}</div>
             ${scene.direction ? `<div class="tiny muted truncate" title="${esc(scene.direction)}">${esc(scene.direction)}</div>` : ''}
             <div class="clip-narr">${esc(scene.narration || '')}</div>
           </div>
