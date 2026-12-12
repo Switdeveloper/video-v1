@@ -246,6 +246,9 @@ export default async function render(root, params) {
     dragPhoto: null,
     editingClip: null,
     scriptModels: [],
+    // Position of the clip the backend is writing right now (sequential
+    // script pipeline); the matching scene card shows a live writing state.
+    writingClip: null,
   };
 
   project.imageAnalysis = project.imageAnalysis && typeof project.imageAnalysis === 'object' ? project.imageAnalysis : null;
@@ -361,34 +364,25 @@ export default async function render(root, params) {
     return media.url;
   }
 
+  // STRICT REFERENCE SCOPING: only images explicitly assigned to a scene may
+  // ever show or render for that clip. There is deliberately NO positional
+  // fallback — an unreferenced photo is never substituted, previewed or sent
+  // to the renderer.
   function propertyPhotoFor(scene, indexOverride = null) {
     const property = currentProperty();
     const photos = property?.photos || [];
     if (!photos.length) return null;
-    const selected = Array.isArray(scene?.photoIndexes) && scene.photoIndexes.length
-      ? Number(scene.photoIndexes[0])
-      : Number.isInteger(scene?.photoIndex)
-        ? scene.photoIndex
-        : null;
-    const index = selected != null && photos[selected]
-      ? selected
-      : indexOverride != null
-        ? indexOverride
-        : Math.max(0, scenes().indexOf(scene));
-    return photos[index % photos.length];
+    const approved = scenePhotoList(scene).filter((i) => photos[i]);
+    if (indexOverride != null && approved.includes(Number(indexOverride))) return photos[Number(indexOverride)];
+    return approved.length ? photos[approved[0]] : null;
   }
 
   function propertyPhotoIndex(scene, indexOverride = null) {
-    const property = currentProperty();
-    const photos = property?.photos || [];
+    const photos = currentProperty()?.photos || [];
     if (!photos.length) return null;
-    const selected = Array.isArray(scene?.photoIndexes) && scene.photoIndexes.length
-      ? Number(scene.photoIndexes[0])
-      : Number.isInteger(scene?.photoIndex)
-        ? scene.photoIndex
-        : null;
-    if (selected != null && photos[selected]) return selected;
-    return (indexOverride != null ? indexOverride : Math.max(0, scenes().indexOf(scene))) % photos.length;
+    const approved = scenePhotoList(scene).filter((i) => photos[i]);
+    if (indexOverride != null && approved.includes(Number(indexOverride))) return Number(indexOverride);
+    return approved.length ? approved[0] : null;
   }
 
   async function imageForScene(scene) {
@@ -402,20 +396,18 @@ export default async function render(root, params) {
       const photoKey = propertyPhotoIndex(scene);
       return ensureUpload(`property:${project.propertyId}:photo-${photoKey}`, photo, `scene-${scene.id.slice(0, 6)}.jpg`);
     }
-    if (agent?.image) return ensureUpload(`agent:${agent.id}`, agent.image, `presenter-${safeFileName(agent.name)}.jpg`);
-    throw new Error('No reference image for this scene. Add property photos or a presenter portrait.');
+    // No positional fallback: a photo that is not assigned to this clip is
+    // never sent to the renderer.
+    throw new Error('This clip has no approved reference image. Assign at least one image to it in the scene plan first.');
   }
 
   // Every approved room image that belongs to this scene. Used by both the
   // prompt and the reference upload so the labels the renderer reads match the
   // photos it receives.
   function sceneRoomIndexes(scene) {
-    const property = currentProperty();
-    const photos = property?.photos || [];
-    const approved = scenePhotoList(scene).filter((i) => photos[i]);
-    if (approved.length) return approved;
-    const fallback = propertyPhotoIndex(scene);
-    return fallback != null && photos[fallback] ? [fallback] : [];
+    const photos = currentProperty()?.photos || [];
+    // Approved references only — an unassigned photo is never added.
+    return scenePhotoList(scene).filter((i) => photos[i]);
   }
 
   // Presenter clips use up to four references: the portrait for identity plus
@@ -441,8 +433,10 @@ export default async function render(root, params) {
         refs.push(await ensureUpload(`property:${project.propertyId}:photo-${photoKey}`, photo, `scene-${scene.id.slice(0, 6)}.jpg`));
       }
     }
-    if (!refs.length && agent?.image) {
-      refs.push(await ensureUpload(`agent:${agent.id}`, agent.image, `presenter-${safeFileName(agent.name)}.jpg`));
+    // References are exactly the clip's approved images (plus the presenter
+    // portrait on lip-sync scenes). Nothing unreferenced may be shown or sent.
+    if (!refs.length) {
+      throw new Error('This clip has no approved reference image. Assign at least one image to it in the scene plan first.');
     }
     return refs;
   }
@@ -1604,8 +1598,8 @@ export default async function render(root, params) {
         const position = Number.isInteger(Number(generated.__position))
           ? Number(generated.__position)
           : (Number.isInteger(Number(positionHint)) ? Number(positionHint) : 0);
-        const scene = (position > 0 ? scenes()[position - 1] : null)
-          || scenes().find((item) => item.id === generated.id)
+        const scene = scenes().find((item) => item.id === generated.id)
+          || (position > 0 ? scenes()[position - 1] : null)
           || null;
         if (!scene) return;
         scene.room = generated.room || scene.room;
@@ -1664,7 +1658,11 @@ export default async function render(root, params) {
         },
       }, async (event) => {
         if (event.type === 'clip-start') {
+          // Reveal which clip is being written before it lands: repaint the
+          // step so that scene's card shows a live "writing" state, then keep
+          // the progress label on the freshly rendered buttons.
           state.writingClip = event.position;
+          paintStepBodyOnly();
           setProgress(event.message || `Writing clip ${event.position}/${event.total || total}…`);
           return;
         }
@@ -1725,10 +1723,15 @@ export default async function render(root, params) {
       );
     } finally {
       state.generatingScript = false;
+      state.writingClip = null;
       genButtons.forEach((btn) => {
         btn.disabled = false;
         btn.innerHTML = originalLabels.get(btn) || `${icon('sparkles')} Generate script`;
       });
+      // Repaint the Script step one last time so the header returns to
+      // "Generated script", the queue chips clear and the live buttons are
+      // re-enabled even when the run ended with an error.
+      if (state.step === 4) paintStepBodyOnly();
     }
   }
 
@@ -2245,7 +2248,10 @@ export default async function render(root, params) {
     const property = currentProperty();
     const photos = property?.photos || [];
     const modelOptions = [...new Set([settings.scriptModel || config?.models?.script?.model || '', ...state.scriptModels.map((m) => m.id)])].filter(Boolean);
-    const hasScript = list.some((s) => String(s.narration || '').trim());
+    // Show the scene list for the whole sequential run, even before the first
+    // clip lands, so every clip's writing/generated state is visible as it
+    // happens instead of the cards appearing only after clip 1 completes.
+    const hasScript = Boolean(state.generatingScript) || list.some((s) => String(s.narration || '').trim());
     const categoryList = availableCategories();
     const style = stylePreset();
     const voice = voiceProviderInfo();
@@ -2526,10 +2532,10 @@ export default async function render(root, params) {
       ${hasScript
         ? `<div class="between wrap mt-4" style="align-items:flex-end;gap:10px">
             <div>
-              <h3 style="margin:0;font-size:16px">Generated script</h3>
-              <p class="small muted" style="margin:4px 0 0">Narration and the approved reference images for each scene.</p>
+              <h3 style="margin:0;font-size:16px">${state.generatingScript ? 'Writing the script…' : 'Generated script'}</h3>
+              <p class="small muted" style="margin:4px 0 0">${state.generatingScript ? 'Clips are written one after another by the backend — each appears here the moment it is complete.' : 'Narration and the approved reference images for each scene.'}</p>
             </div>
-            <span class="tiny faint">Edits save automatically</span>
+            <span class="tiny faint">${state.generatingScript ? 'Sequential generation' : 'Edits save automatically'}</span>
           </div>
           <div class="scene-list mt-2">
             ${list.map((scene, index) => sceneCard(scene, index)).join('')}
@@ -2560,11 +2566,21 @@ export default async function render(root, params) {
     const presenterRef = presenter && agent?.image ? agent : null;
     const presenterRefLabel = presenterRef ? `Presenter ref — ${agent.name || 'Presenter'}` : '';
     const modelOptions = [...new Set([scene.model || project.script.settings.scriptModel || config?.models?.script?.model || '', ...state.scriptModels.map((m) => m.id)])].filter(Boolean);
+    // Sequential script pipeline state, displayed per card: the clip being
+    // written right now, and the clips still queued behind it. Each finished
+    // clip's narration appears in place the moment it lands.
+    const writingNow = state.writingClip === index + 1;
+    const queued = Boolean(state.generatingScript) && !writingNow && !String(scene.narration || '').trim();
 
-    return `<article class="scene-card" data-scene-card="${scene.id}">
+    return `<article class="scene-card${writingNow ? ' is-writing' : ''}" data-scene-card="${scene.id}">
       <div class="scene-head">
         <span class="scene-index">${index + 1}</span>
         ${clipBadgeHtml(index, scenes().length)}
+        ${writingNow
+          ? `<span class="chip clip-seq-chip" data-scene-writing="${index + 1}">${icon('sparkles')} Writing clip ${index + 1} of ${scenes().length}…</span>`
+          : queued
+            ? `<span class="chip clip-seq-chip" data-scene-queued="${index + 1}">${icon('clock')} Queued · clip ${index + 1}</span>`
+            : ''}
         ${scene.timestamp ? `<span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}${scene.role ? ` · ${esc(scene.role)}` : ''}</span>` : ''}
         <input class="input" style="max-width:180px;padding:5px 9px;font-weight:650;font-size:12.5px" value="${esc(scene.room)}" data-scene-field="room" data-scene-id="${scene.id}" aria-label="Room name" />
         <span class="spacer"></span>
@@ -2858,7 +2874,10 @@ export default async function render(root, params) {
     const approved = scenePhotoList(scene).filter((i) => photos[i]);
     const photoIndex = propertyPhotoIndex(scene, index);
     const scenePhoto = photoIndex != null ? photos[photoIndex] : null;
-    const preview = presenter ? agent?.image || scenePhoto : scenePhoto || agent?.image;
+    // Strict references: b-roll may only preview one of its approved room
+    // photos; a presenter clip may also show the presenter portrait (its
+    // identity reference). Nothing else is displayed.
+    const preview = presenter ? agent?.image || scenePhoto : scenePhoto;
     const categories = sceneCategories(approved);
     const voice = voiceProviderInfo();
     const timing = walkTiming(scene);
@@ -3042,7 +3061,7 @@ export default async function render(root, params) {
             const propertyPhotos = property?.photos || [];
             const photoIndex = propertyPhotoIndex(scene, index);
             const scenePhoto = photoIndex != null ? propertyPhotos[photoIndex] : null;
-            const thumb = clip?.posterUrl || (sceneIsPresenter(scene) ? currentAgent()?.image : scenePhoto);
+            const thumb = clip?.posterUrl || (sceneIsPresenter(scene) ? currentAgent()?.image || scenePhoto : scenePhoto);
             void preview;
             return `<div class="timeline-row" data-timeline="${scene.id}">
               <div class="timeline-reorder">
