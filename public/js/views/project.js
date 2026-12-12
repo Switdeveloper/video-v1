@@ -193,7 +193,8 @@ export default async function render(root, params) {
 
   const prefs = await getAppSettings();
   project.script.settings = { ...prefs, ...(project.script.settings || {}) };
-  if (!project.script.settings.concurrency) project.script.settings.concurrency = 1;
+  // Clips always generate strictly one after another — never in parallel.
+  project.script.settings.concurrency = 1;
   // Rendering resolution defaults to 480p; a user-chosen alternative in the
   // menu wins (kept only if it is one of the offered values).
   if (!RESOLUTION_OPTIONS.includes(project.script.settings.resolution)) {
@@ -553,6 +554,7 @@ export default async function render(root, params) {
     return list.map((scene, index) => {
       const indexes = scenePhotoList(scene).filter((i) => (currentProperty()?.photos || [])[i]);
       return {
+        id: scene.id,
         room: scene.room,
         photoIndex: indexes[0] != null ? indexes[0] : (scene.photoIndex ?? null),
         photoIndexes: indexes,
@@ -902,7 +904,7 @@ export default async function render(root, params) {
       this.timer = setInterval(() => {
         if (token !== this.token) return;
         this.tick();
-      }, 4000);
+      }, 2000);
     },
 
     async start() {
@@ -938,11 +940,14 @@ export default async function render(root, params) {
       this.busy = true;
       try {
         const active = this.activeClips();
+        let completedNow = false;
         await Promise.all(
           active.map(async (scene) => {
             const clip = project.clips[scene.id];
+            const wasStatus = clip.status;
             try {
               const { job } = await api.job(clip.jobId);
+              if (job.status === 'completed' && wasStatus !== 'completed') completedNow = true;
               Object.assign(clip, {
                 status: job.status,
                 videoUrl: job.videoUrl || clip.videoUrl || null,
@@ -959,10 +964,16 @@ export default async function render(root, params) {
         );
 
         if (active.length) await save();
+        // Display the clip the moment it is generated, before the next one
+        // starts rendering.
+        if (completedNow) refreshGenerationUI();
 
         // Fill free slots when the user has started / resumed the queue.
+        // SEQUENTIAL: exactly one clip renders at a time, one after the
+        // other — the next clip is submitted only once the previous one
+        // has finished (completed or failed).
         if (project.autoRun && !project.paused) {
-          const limit = Math.max(1, Number(project.script.settings.concurrency) || 1);
+          const limit = 1;
           let slots = limit - this.activeClips().length;
           const queue = scenes().filter((s) => this.needsJob(s));
           while (slots > 0 && queue.length) {
@@ -1059,6 +1070,12 @@ export default async function render(root, params) {
     async submitOne(sceneId) {
       const scene = scenes().find((s) => s.id === sceneId);
       if (!scene) return false;
+      // Sequential: a single-clip render waits its turn behind any clip
+      // currently generating instead of running in parallel with it.
+      while (!state.stopped && this.activeClips().length) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+      if (state.stopped) return false;
       delete project.clips[sceneId];
       project.paused = false;
       project.autoRun = false;
@@ -1570,105 +1587,43 @@ export default async function render(root, params) {
       });
       await save();
 
-      // SEQUENTIAL GENERATION (no mock): write clip 1, then clip 2, then
-      // clip 3 — one after the other. Each call receives, at highest
-      // priority, every clip's references + categories, the user's
-      // instruction, and the SUMMARY OF THE PAST built from the clips just
-      // written in this run — so the next clip knows, to the exact line and
-      // camera move, where the last clip ended and continues from there.
+      // SEQUENTIAL BACKEND PIPELINE (no mock): the server strictly controls
+      // the iteration — it writes clip 1, emits its completion event, then
+      // starts clip 2 from clip 1's trailing state (final camera vector +
+      // last narration line), and so on. Each payload the server sends the
+      // writer is dynamically filtered to ONLY that scene's images. This
+      // client consumes the streamed status events ("Writing clip n of N..."
+      // → "Clip n Complete"): every completed clip is applied, saved and
+      // painted immediately — the stream reader awaits this handler before
+      // processing the next event — so each clip displays the moment it is
+      // generated, one after the other.
       let tourTitle = '';
-      for (let index = 0; index < total; index += 1) {
-        const scene = scenes()[index];
-        const plannedRow = scenePlan[index] || {};
-        setProgress(`Writing clip ${index + 1}/${total}…`);
-        const pastScenes = scenes()
-          .slice(0, index)
-          .filter((s) => String(s.narration || '').trim())
-          .map((item) => scriptSceneContext(item))
-          .filter(Boolean);
-        const pastSummary = pastScenes
-          .map((item, i) => `Scene ${i + 1} — ${item.room || 'previous space'}: ${item.summary || item.narration || ''}`.trim())
-          .join('\n');
-        const previous = pastScenes.length ? pastScenes[pastScenes.length - 1] : null;
-        const nextScene = scenes()[index + 1] || null;
-        const next = nextScene
-          ? { ...scriptSceneContext(nextScene), narration: '', summary: '' }
-          : null;
-        const result = await api.script({
-          property: propertyForApi(property),
-          agent: agent || undefined,
-          options: {
-            sceneCount: 1,
-            duration: plannedRow.duration || scene.duration || settings.duration,
-            language: settings.language,
-            tone: settings.tone,
-            style: settings.videoStyle || '',
-            styleGuide: activeCustomGuide() || undefined,
-            presenterVisible: presenterVisibilityOn(),
-            instructionCustom: settings.instructionCustom || '',
-            stageNotes: scriptStageNotes(),
-            model: settings.scriptModel || config?.models?.script?.model || undefined,
-            imagePlan: plan,
-            scenePlan,
-            pastScenes,
-            pastSummary,
-            sequential: true,
-            focus: {
-              id: scene.id,
-              room: scene.room,
-              // The old script was auto-deleted above — never send it back.
-              narration: '',
-              oldScriptDeleted: true,
-              visualPrompt: '',
-              important: scene.important,
-              negatives: sceneNegatives(scene),
-              camera: scene.camera,
-              photoIndex: scene.photoIndex,
-              photoIndexes: scenePhotoList(scene),
-              labels: plannedRow.labels || [],
-              categories: plannedRow.categories || sceneCategories(scenePhotoList(scene)),
-              references: plannedRow.references || scenePhotoList(scene).map((i) => propertyPhotoTitle(i)),
-              presenter: sceneIsPresenter(scene),
-              presenterVisible: presenterVisibilityOn(),
-              duration: plannedRow.duration || scene.duration || settings.duration,
-              start: scene.start,
-              end: scene.end,
-              timestamp: scene.timestamp,
-              role: scene.role,
-              direction: scene.direction,
-              position: index + 1,
-              total,
-              clipLabel: plannedRow.clipLabel || clipPositionLabel(index, total),
-              isStart: index === 0,
-              isEnd: index === total - 1,
-              pastScenes,
-              pastSummary,
-              previous,
-              next,
-            },
-          },
-        });
-        const nextClip = (result.scenes || [])[0];
-        if (!nextClip || !String(nextClip.narration || '').trim()) {
-          throw new Error(`The script model returned no narration for clip ${index + 1}.`);
-        }
-        if (result.title && !tourTitle) tourTitle = result.title;
-        scene.room = nextClip.room || scene.room;
-        scene.narration = nextClip.narration || '';
-        scene.visualPrompt = nextClip.visualPrompt || '';
-        scene.important = nextClip.important || scene.important || '';
-        scene.negatives = nextClip.negatives || sceneNegatives(scene);
-        scene.camera = nextClip.camera || scene.camera;
-        if (nextClip.timestamp || scene.timestamp) {
-          scene.timestamp = nextClip.timestamp || scene.timestamp;
-          scene.start = Number.isFinite(Number(nextClip.start)) ? Number(nextClip.start) : scene.start;
-          scene.end = Number.isFinite(Number(nextClip.end)) ? Number(nextClip.end) : scene.end;
-          scene.role = nextClip.role || scene.role || '';
-          scene.direction = nextClip.direction || scene.direction || '';
+      let streamError = null;
+      const applyClip = async (generated, positionHint) => {
+        if (!generated || !String(generated.narration || '').trim()) return;
+        const position = Number.isInteger(Number(generated.__position))
+          ? Number(generated.__position)
+          : (Number.isInteger(Number(positionHint)) ? Number(positionHint) : 0);
+        const scene = (position > 0 ? scenes()[position - 1] : null)
+          || scenes().find((item) => item.id === generated.id)
+          || null;
+        if (!scene) return;
+        scene.room = generated.room || scene.room;
+        scene.narration = generated.narration || '';
+        scene.visualPrompt = generated.visualPrompt || '';
+        scene.important = generated.important || scene.important || '';
+        scene.negatives = generated.negatives || sceneNegatives(scene);
+        scene.camera = generated.camera || scene.camera;
+        if (generated.timestamp || scene.timestamp) {
+          scene.timestamp = generated.timestamp || scene.timestamp;
+          scene.start = Number.isFinite(Number(generated.start)) ? Number(generated.start) : scene.start;
+          scene.end = Number.isFinite(Number(generated.end)) ? Number(generated.end) : scene.end;
+          scene.role = generated.role || scene.role || '';
+          scene.direction = generated.direction || scene.direction || '';
           const windowSeconds = scene.end != null && scene.start != null ? scene.end - scene.start : 0;
-          scene.duration = clamp(windowSeconds > 0 ? windowSeconds : (nextClip.duration || scene.duration), 4, 30);
+          scene.duration = clamp(windowSeconds > 0 ? windowSeconds : (generated.duration || scene.duration), 4, 30);
         } else {
-          scene.duration = clamp(nextClip.duration || scene.duration || plannedRow.duration || settings.duration, 4, 30);
+          scene.duration = clamp(generated.duration || scene.duration || settings.duration, 4, 30);
         }
         const approved = scenePhotoList(scene).filter((i) => plan[i]);
         if (approved.length) {
@@ -1676,7 +1631,7 @@ export default async function render(root, params) {
           scene.photoIndex = approved[0];
           scene.photoLabel = plan[approved[0]]?.label || propertyPhotoLabel(approved[0]);
         }
-        scene.model = nextClip.model || result.model || settings.scriptModel || config?.models?.script?.model || '';
+        scene.model = generated.model || settings.scriptModel || config?.models?.script?.model || scene.model || '';
         if (project.audio[scene.id]) {
           scene.duration = clamp(Math.ceil(project.audio[scene.id].duration || scene.duration), 4, 30);
         }
@@ -1685,8 +1640,70 @@ export default async function render(root, params) {
         // and reveal each finished clip in the UI as it lands.
         await save();
         paintStepBodyOnly();
-        setProgress(index + 1 < total ? `Writing clip ${index + 2}/${total}…` : 'Finishing…');
+        setProgress(position && position < total ? `Writing clip ${position + 1}/${total}…` : 'Finishing…');
+      };
+      const finalPayload = await api.scriptSequence({
+        property: propertyForApi(property),
+        agent: agent || undefined,
+        options: {
+          sceneCount: total,
+          duration: settings.duration,
+          language: settings.language,
+          tone: settings.tone,
+          style: settings.videoStyle || '',
+          styleGuide: activeCustomGuide() || undefined,
+          presenterVisible: presenterVisibilityOn(),
+          instructionCustom: settings.instructionCustom || '',
+          stageNotes: scriptStageNotes(),
+          model: settings.scriptModel || config?.models?.script?.model || undefined,
+          // The full approved plan is sent ONCE; the backend filters the
+          // image array per clip to only that scene's assigned images.
+          imagePlan: plan,
+          scenePlan,
+          sequential: true,
+        },
+      }, async (event) => {
+        if (event.type === 'clip-start') {
+          state.writingClip = event.position;
+          setProgress(event.message || `Writing clip ${event.position}/${event.total || total}…`);
+          return;
+        }
+        if (event.type === 'clip-complete') {
+          state.writingClip = null;
+          await applyClip(event.scene ? { ...event.scene, __position: event.position } : null, event.position);
+          setProgress(
+            event.position < total
+              ? `Clip ${event.position} Complete — writing clip ${event.position + 1}/${total}…`
+              : `Clip ${event.position} Complete`,
+          );
+          return;
+        }
+        if (event.type === 'error') {
+          streamError = event;
+          // Clips the server already completed (e.g. missed in a non-stream
+          // transport) are still applied; written ones are kept.
+          if (Array.isArray(event.scenes)) {
+            for (const [sceneIndex, generatedScene] of event.scenes.entries()) {
+              if (!scenes()[sceneIndex]?.narration) {
+                await applyClip({ ...generatedScene, __position: sceneIndex + 1 }, sceneIndex + 1);
+              }
+            }
+          }
+        }
+      });
+      if (streamError) {
+        const err = new Error(streamError.error || streamError.message || 'Script generation failed');
+        err.status = streamError.status;
+        throw err;
       }
+      if (finalPayload?.title) tourTitle = finalPayload.title;
+      // Non-streaming transports: apply any scenes returned in one payload.
+      if (!written && Array.isArray(finalPayload?.scenes)) {
+        for (const [sceneIndex, generatedScene] of finalPayload.scenes.entries()) {
+          await applyClip({ ...generatedScene, __position: sceneIndex + 1 }, sceneIndex + 1);
+        }
+      }
+      if (written < total) throw new Error(`The script model returned ${written} of ${total} clips.`);
 
       if (tourTitle && isDefaultTitle(project.title)) project.title = tourTitle;
       project.status = 'ready';
@@ -2852,8 +2869,19 @@ export default async function render(root, params) {
     const canRetry = ['failed', 'nsfw', 'canceled'].includes(status);
     const isMockDone = clip?.mock && status === 'completed' && !clip.videoUrl;
     const generateLabel = clip?.videoUrl ? 'Regenerate clip' : 'Generate clip';
+    // Sequential generation state: clips render strictly one after another,
+    // so each card shows whether it is generating now, waiting its turn, or
+    // already generated — and finished clips appear the moment they land.
+    const totalClips = scenes().length;
+    const seqChip = active
+      ? '<span class="chip clip-seq-chip" data-clip-seq="generating">' + icon('sparkles') + ' Generating now · Clip ' + (index + 1) + ' of ' + totalClips + '</span>'
+      : status === 'completed'
+        ? '<span class="chip ok clip-seq-chip" data-clip-seq="generated">' + icon('check') + ' Generated · Clip ' + (index + 1) + ' of ' + totalClips + '</span>'
+        : !clip
+          ? '<span class="chip clip-seq-chip" data-clip-seq="waiting">' + icon('clock') + ' ' + (index === 0 ? 'First up' : 'Up next · after clip ' + index) + ' · Clip ' + (index + 1) + ' of ' + totalClips + '</span>'
+          : '';
 
-    return `<article class="clip-card" data-clip="${scene.id}">
+    return `<article class="clip-card${active ? ' is-generating' : ''}${status === 'completed' ? ' is-generated' : ''}" data-clip="${scene.id}" data-clip-status="${esc(status)}">
       <div class="clip-media" style="aspect-ratio:${project.script.settings.aspectRatio === '9:16' ? '9/16' : '16/9'}">
         ${
           clip?.videoUrl
@@ -2886,6 +2914,7 @@ export default async function render(root, params) {
             <span class="chip">${presenter ? icon('mic') + ' Presenter walkthrough' : icon('video') + ' B-roll'}</span>
             <span class="chip" title="${presenter ? `${timing.speech}s narration + ${timing.lead}s walk-in + ${timing.tail}s tail` : `${timing.speech}s narration`}">${esc(timing.clip)}s clip</span>
             <span class="chip" title="${esc(voice.label)}">${icon('mic')} ${esc(voice.modeLabel)} · ${esc(voice.provider)}</span>
+            ${seqChip}
             ${stale ? `<span class="chip warn">${icon('refresh')} Needs render</span>` : ''}
           </div>
           <div class="flex wrap" style="gap:4px">

@@ -540,6 +540,14 @@ function entryIndexes(entry = {}) {
 }
 
 function entryReferences(entry = {}, imagePlan = []) {
+  // Precomputed individual references win: in sequential generation each
+  // clip's payload is filtered to its own images, so earlier clips are
+  // carried as explicit "Image N — Label" strings rather than indexes into
+  // the current clip's filtered array.
+  const preset = (Array.isArray(entry.references) ? entry.references : [])
+    .map((value) => clean(value, 120))
+    .filter(Boolean);
+  if (preset.length) return preset;
   return entryIndexes(entry)
     .map((i) => imageDescriptor(imagePlan, i))
     .filter(Boolean);
@@ -553,10 +561,13 @@ function entryCategories(entry = {}, imagePlan = []) {
     const key = label.toLowerCase();
     if (label && !seen.has(key)) { seen.add(key); categories.push(label); }
   };
+  // Explicit per-scene categories win (filtered sequential payloads carry
+  // indexes belonging to the full plan, not to this clip's filtered array).
+  (Array.isArray(entry.categories) ? entry.categories : []).forEach(add);
+  if (categories.length) return categories;
   entryIndexes(entry).forEach((i) => {
     if (imagePlan[i]) add(imagePlan[i].category || imagePlan[i].label || imagePlan[i].room);
   });
-  (Array.isArray(entry.categories) ? entry.categories : []).forEach(add);
   if (!entryIndexes(entry).length) {
     (Array.isArray(entry.labels) ? entry.labels : []).forEach(add);
   }
@@ -670,11 +681,27 @@ function buildMessages({ property, agent, options = {} }) {
     ? pastLines.join('\n')
     : pastSummaryText;
 
+  // State continuity: the trailing state of the previous clip (its final
+  // camera vector and the exact last narration line spoken), passed as the
+  // initial state of the clip being written in sequential generation.
+  const rawContinuity = (focus && focus.stateContinuity && typeof focus.stateContinuity === 'object')
+    ? focus.stateContinuity
+    : (options.stateContinuity && typeof options.stateContinuity === 'object' ? options.stateContinuity : null);
+  const stateContinuity = rawContinuity ? {
+    fromPosition: Math.max(0, Number(rawContinuity.fromPosition) || 0),
+    room: clean(rawContinuity.room, 80),
+    lastLine: clean(rawContinuity.lastLine, 800),
+    finalCamera: clean(rawContinuity.finalCamera || rawContinuity.finalCameraVector, 400),
+  } : null;
+
   // HIGH-PRIORITY block: the user's own instructions plus EVERY reference and
   // category of EVERY clip, labelled START/END, with the summary of the past.
   // This is placed first in the user prompt so nothing below can override it.
   const focusIndexes = focus ? entryIndexes(focus) : [];
-  const focusRefs = focus ? focusIndexes.map((i) => imageDescriptor(imagePlan, i)).filter(Boolean) : [];
+  // Precomputed references win when present (sequential payloads are filtered
+  // per clip, so the writer always gets this clip's images identified by
+  // their stable global numbers); otherwise resolve through the image plan.
+  const focusRefs = focus ? entryReferences(focus, imagePlan) : [];
   const focusCategories = focus ? entryCategories(focus, imagePlan) : [];
   const highPriorityClips = (() => {
     if (focus) {
@@ -727,6 +754,9 @@ function buildMessages({ property, agent, options = {} }) {
       ? `SUMMARY OF THE PAST — these scenes are already shown; continue this exact accumulated story, reference it naturally, and never restart, repeat or contradict it:\n${pastSummary}`
       : 'SUMMARY OF THE PAST — no earlier scene has been shown yet; this clip opens the tour.',
     'The first clip is the START CLIP and the last clip is the END CLIP: open the tour on the START clip and land the summary + call to action on the END clip, then stop the walkthrough there.',
+    stateContinuity && (stateContinuity.lastLine || stateContinuity.finalCamera)
+      ? `STATE CONTINUITY — initial state for this clip, carried from clip ${stateContinuity.fromPosition || (focusPosition - 1) || ''}${stateContinuity.room ? ` (${stateContinuity.room})` : ''}: final camera vector: """${stateContinuity.finalCamera || 'the closing camera move of the previous clip'}""" — last narration line spoken: """${stateContinuity.lastLine || '(previous clip)'}""". Open this clip from exactly that camera position and continue AFTER that line; never repeat the line and never restart the walkthrough.`
+      : '',
     focus
       ? `SEQUENTIAL GENERATION: clips are written ONE AFTER THE OTHER. Write ONLY this one clip now, knowing it to the line from the summary of the past above — pick up exactly where the last clip's narration and camera movement ended, do not repeat a single line already spoken, and end this clip on a clean hand-off line into the next space. The next clip will be generated afterwards from YOUR narration for this clip, so make the hand-off explicit.`
       : '',
@@ -880,7 +910,7 @@ OLD SCRIPT AUTO-DELETED: when Regenerate was clicked the previous narration for 
 THIS CLIP'S REFERENCES + CATEGORIES (highest priority — use every one, identified individually): categories: ${focusCategories.join(', ') || 'none'} — references: ${focusRefs.join('; ') || 'none'}.${focusPosition === 1 || (Number(focus.total) && focusPosition === Number(focus.total)) ? ` This is the ${clipPositionLabel(focusPosition - 1, Number(focus.total) || focusPosition) || 'clip'} of the tour.` : ''}${pastSummary ? `\nSUMMARY OF THE PAST for this regeneration — continue it exactly:\n${pastSummary}` : ''}
 ${clean(focus.important, 800) ? `PRESERVE these important visible details: ${clean(focus.important, 800)}.` : ''}
 ${clean(focus.negatives, 800) ? `PRESERVE these negative constraints: ${clean(focus.negatives, 800)}.` : ''}
-${previous ? `PREVIOUS SCENE — already generated and must be preserved exactly: ${clean(previous.room, 80) || 'previous space'}. Its narration was: """${clean(previous.narration, 800)}""".${clean(previous.visualPrompt, 600) ? ` Its visual direction was: """${clean(previous.visualPrompt, 600)}""".` : ''}${clean(previous.camera, 200) ? ` Its camera move was: ${clean(previous.camera, 200)}.` : ''} Your rewritten scene must open by explicitly referencing the ${clean(previous.room, 80).toLowerCase() || 'previous space'} and continue the exact camera movement from it. Do not contradict, repeat or restate the previous scene's wording.` : 'This is the opening scene. Establish the exterior and set up the tour without referencing a previous space.'}
+${previous ? `PREVIOUS SCENE — already generated and must be preserved exactly: ${clean(previous.room, 80) || 'previous space'}. Its narration was: """${clean(previous.narration, 800)}""".${clean(previous.visualPrompt, 600) ? ` Its visual direction was: """${clean(previous.visualPrompt, 600)}""".` : ''}${clean(previous.camera, 200) ? ` Its camera move was: ${clean(previous.camera, 200)}.` : ''}${clean(previous.lastLine, 800) ? ` It ended on the exact line: """${clean(previous.lastLine, 800)}""" — continue after it, never repeat it.` : ''}${clean(previous.finalCamera || previous.finalCameraVector, 400) ? ` Its final camera vector was: ${clean(previous.finalCamera || previous.finalCameraVector, 400)} — begin this clip from that exact camera position.` : ''} Your rewritten scene must open by explicitly referencing the ${clean(previous.room, 80).toLowerCase() || 'previous space'} and continue the exact camera movement from it. Do not contradict, repeat or restate the previous scene's wording.` : 'This is the opening scene. Establish the exterior and set up the tour without referencing a previous space.'}
 ${next ? (clean(next.narration, 500)
   ? `NEXT SCENE — already generated and must be preserved: ${clean(next.room, 80) || 'next space'}. Its narration was: """${clean(next.narration, 500)}""". Do not pre-empt, contradict or rewrite its content; hand off to it naturally.`
   : `NEXT SCENE — upcoming and not yet written (sequential generation writes it after this clip): ${clean(next.room, 80) || 'next space'}${entryCategories(next, imagePlan).length ? ` [${entryCategories(next, imagePlan).join(', ')}]` : ''}. End this clip with a clean hand-off toward it; it will be written next from your summary of this clip, so do not write its content yourself.`) : 'This is the final scene; land the summary and call to action.'}` : ''}
@@ -1157,7 +1187,219 @@ function applyTimestampedPlan(scenes, plan, { property = {}, imagePlan = [] } = 
   });
 }
 
+// ── Backend pipeline: sequential iteration + dynamic image filtering ─────
+// The backend strictly controls the pipeline. Scenes are processed 1..N
+// one at a time (never concurrently: the next clip is only requested after
+// the current clip's generation has completed and its status event emitted).
+// Before any payload reaches the script writer, the image array is filtered
+// down to ONLY the asset IDs assigned to that specific scene — every other
+// scene's images (and their indexes) are stripped. State continuity is the
+// trailing summary of clip N-1: its final camera vector and its exact last
+// narration line become the initial state input of clip N.
+
+function lastSentence(text) {
+  const value = clean(text, 4000);
+  if (!value) return '';
+  const parts = value.match(/[^.!?…]+(?:[.!?…]+["')\]]*)?/g) || [];
+  const sentences = parts.map((part) => part.trim()).filter(Boolean);
+  return sentences.length ? sentences[sentences.length - 1] : value;
+}
+
+// The trailing state a finished clip hands to the next one.
+function trailingStateFor(scene = {}, { position = 0, total = 0, categories = [], references = [] } = {}) {
+  const narration = clean(scene.narration, 2000);
+  const finalCamera = clean(scene.camera, 200) || lastSentence(clean(scene.visualPrompt, 2000));
+  return {
+    position: Number(position) || 0,
+    total: Number(total) || 0,
+    id: clean(scene.id, 80),
+    room: clean(scene.room, 80),
+    categories: (Array.isArray(categories) ? categories : []).map((value) => clean(value, 60)).filter(Boolean),
+    references: (Array.isArray(references) ? references : []).map((value) => clean(value, 120)).filter(Boolean),
+    narration,
+    lastLine: lastSentence(narration),
+    finalCamera,
+    visualPrompt: clean(scene.visualPrompt, 600),
+    important: cleanDetails(scene.important, 800),
+    negatives: cleanDetails(scene.negatives, 800),
+    camera: clean(scene.camera, 200),
+  };
+}
+
+// A past clip as carried into the next clip's payload: text continuity only
+// (references named individually, categories, last line, final camera) —
+// its image indexes/assets are stripped, never re-sent to the writer.
+function stateToPastEntry(state = {}) {
+  return {
+    id: state.id || undefined,
+    room: state.room,
+    categories: state.categories || [],
+    references: state.references || [],
+    narration: state.narration,
+    summary: state.narration,
+    lastLine: state.lastLine,
+    finalCamera: state.finalCamera,
+    finalCameraVector: state.finalCamera,
+    visualPrompt: state.visualPrompt,
+    camera: state.camera || state.finalCamera,
+    important: state.important,
+    negatives: state.negatives,
+  };
+}
+
+function pastSummaryTextFromStates(states = []) {
+  return (Array.isArray(states) ? states : []).map((state, index) => [
+    `Scene ${index + 1} — ${state.room || `Clip ${state.position || index + 1}`}`,
+    state.categories?.length ? `categories: ${state.categories.join(', ')}` : '',
+    state.references?.length ? `references: ${state.references.join('; ')}` : '',
+    state.lastLine ? `last line spoken: """${state.lastLine}"""` : '',
+    state.finalCamera ? `final camera: ${state.finalCamera}` : '',
+  ].filter(Boolean).join(' — ')).join('\n');
+}
+
+// Approved scene rows for sequential generation. Falls back to grouping the
+// analysed images by category when the client sent no explicit plan.
+function sequentialPlanRows(options = {}, imagePlan = []) {
+  const rows = (Array.isArray(options.scenePlan) ? options.scenePlan : [])
+    .slice(0, 12)
+    .filter((row) => row && typeof row === 'object');
+  if (rows.length) return rows;
+  const groups = new Map();
+  (Array.isArray(imagePlan) ? imagePlan : []).forEach((photo, index) => {
+    const category = clean(photo.category || photo.label || photo.room, 60) || 'Interior';
+    const key = category.toLowerCase();
+    if (!groups.has(key)) {
+      groups.set(key, {
+        room: clean(photo.label || photo.room || category, 80) || category,
+        categories: [category],
+        labels: [],
+        photoIndexes: [],
+      });
+    }
+    const group = groups.get(key);
+    group.labels.push(clean(photo.label || category, 80));
+    group.photoIndexes.push(index);
+  });
+  const count = Math.min(12, Math.max(1, Number(options.sceneCount) || 6));
+  return [...groups.values()].slice(0, count).map((group) => ({
+    ...group,
+    photoIndex: group.photoIndexes[0] ?? null,
+    duration: options.duration,
+  }));
+}
+
+// Scope a focused (single-clip) request to ONLY that scene's images before
+// anything reaches the script writer: the image plan becomes just this
+// scene's photos, the focus indexes are remapped into that filtered array,
+// earlier clips are carried as text-only continuity entries (no image
+// indexes), and the next clip is named by room + categories only. The
+// returned scene's photo indexes are restored to full property numbering.
+function scopeFocusOptions(options = {}) {
+  const imagePlan = Array.isArray(options.imagePlan) ? options.imagePlan.slice(0, 32) : [];
+  const focus = options.focus && typeof options.focus === 'object' ? options.focus : null;
+  if (!focus || !imagePlan.length) return { options, restoreScene: (scene) => scene };
+  const globalIndexes = entryIndexes(focus).filter((i) => imagePlan[i]);
+  if (!globalIndexes.length) return { options, restoreScene: (scene) => scene };
+
+  const filtered = globalIndexes.map((i) => imagePlan[i]);
+  const positionOf = new Map(globalIndexes.map((globalIndex, position) => [globalIndex, position]));
+  const references = globalIndexes.map((i) => imageDescriptor(imagePlan, i)).filter(Boolean);
+  const categories = entryCategories(focus, imagePlan);
+  const labels = globalIndexes
+    .map((i) => clean(imagePlan[i].label || imagePlan[i].category || imagePlan[i].room, 80))
+    .filter(Boolean);
+
+  const toPastEntry = (entry) => {
+    if (!entry || typeof entry !== 'object') return null;
+    const carried = { ...entry };
+    delete carried.photoIndexes;
+    delete carried.photoIndex;
+    carried.references = entryReferences(entry, imagePlan);
+    carried.categories = entryCategories(entry, imagePlan);
+    return carried;
+  };
+  const mapPast = (list) => (Array.isArray(list) ? list : []).map(toPastEntry).filter(Boolean);
+
+  const scopedFocus = {
+    ...focus,
+    photoIndexes: globalIndexes.map((globalIndex) => positionOf.get(globalIndex)),
+    photoIndex: positionOf.get(globalIndexes[0]),
+    references,
+    categories,
+    labels,
+    previous: toPastEntry(focus.previous),
+    next: focus.next && typeof focus.next === 'object'
+      ? {
+          room: clean(focus.next.room, 80),
+          categories: entryCategories(focus.next, imagePlan),
+          narration: '',
+        }
+      : null,
+    pastScenes: mapPast(focus.pastScenes),
+  };
+  const scopedRow = {
+    id: clean(focus.id, 80) || undefined,
+    room: clean(focus.room, 120),
+    photoIndexes: scopedFocus.photoIndexes,
+    photoIndex: scopedFocus.photoIndex,
+    categories,
+    labels,
+    references,
+    important: cleanDetails(focus.important, 1200),
+    negatives: cleanDetails(focus.negatives, 1200),
+    camera: clean(focus.camera, 200),
+    presenter: focus.presenter,
+    duration: focus.duration,
+    start: focus.start,
+    end: focus.end,
+    timestamp: clean(focus.timestamp, 40),
+    role: clean(focus.role, 40),
+    direction: clean(focus.direction, 300),
+    position: focus.position,
+    total: focus.total,
+    clipLabel: clean(focus.clipLabel, 60),
+    isStart: focus.isStart,
+    isEnd: focus.isEnd,
+  };
+
+  return {
+    options: {
+      ...options,
+      imagePlan: filtered,
+      scenePlan: [scopedRow],
+      pastScenes: mapPast(options.pastScenes),
+      previousScenes: mapPast(options.previousScenes),
+      focus: scopedFocus,
+    },
+    restoreScene(scene) {
+      if (!scene || typeof scene !== 'object') return scene;
+      const restored = (Array.isArray(scene.photoIndexes) ? scene.photoIndexes : [])
+        .map((position) => globalIndexes[Number(position)])
+        .filter((value) => Number.isInteger(value));
+      if (restored.length) {
+        scene.photoIndexes = restored;
+        scene.photoIndex = restored[0];
+      } else if (Number.isInteger(Number(scene.photoIndex)) && globalIndexes[Number(scene.photoIndex)] != null) {
+        scene.photoIndex = globalIndexes[Number(scene.photoIndex)];
+        scene.photoIndexes = [scene.photoIndex];
+      }
+      if (scene.photoIndex != null && imagePlan[scene.photoIndex]) {
+        scene.photoLabel = clean(
+          imagePlan[scene.photoIndex].label || imagePlan[scene.photoIndex].category || imagePlan[scene.photoIndex].room,
+          80,
+        ) || scene.photoLabel;
+      }
+      return scene;
+    },
+  };
+}
+
 async function generateScript({ property, agent, options = {} }) {
+  // Dynamic image filtering: a focused clip is scoped to ONLY its own scene's
+  // images before the payload reaches the script writer (see
+  // scopeFocusOptions). Returned photo indexes are restored afterwards.
+  const scoped = scopeFocusOptions(options);
+  options = scoped.options;
   const models = store.getModels().script;
   const scriptModel = clean(options.model, 200) || models.model;
   const imagePlan = Array.isArray(options.imagePlan) ? options.imagePlan.slice(0, 32) : [];
@@ -1228,7 +1470,7 @@ async function generateScript({ property, agent, options = {} }) {
     });
     return {
       title: clean(parsed?.title, 200) || '',
-      scenes,
+      scenes: scenes.map((scene) => scoped.restoreScene(scene)),
       model: result.model,
       mock: false,
       style: styleKey,
@@ -1244,8 +1486,241 @@ async function generateScript({ property, agent, options = {} }) {
   }
 }
 
+// Sequential backend pipeline: iterate scenes 1..N, awaiting each clip's
+// generation (and its status event) before initiating the next. Each clip
+// is sent to the writer with ONLY its own scene's images, and with clip
+// N-1's trailing state (final camera vector + last narration line) as its
+// initial state input. Status events are emitted per clip so the UI can
+// display every clip the moment it is generated:
+//   { type: 'clip-start',    position, total, message: 'Writing clip n of N...' }
+//   { type: 'clip-complete', position, total, message: 'Clip n Complete', scene, state }
+//   { type: 'error',         position, total, completed, scenes }
+//   { type: 'done',          total, scenes }
+async function generateScriptSequential({ property, agent, options = {}, onEvent } = {}) {
+  const emit = (event) => {
+    if (typeof onEvent === 'function') onEvent(event);
+  };
+  const shouldStop = typeof options.shouldStop === 'function' ? options.shouldStop : null;
+  const imagePlanAll = Array.isArray(options.imagePlan) ? options.imagePlan.slice(0, 32) : [];
+  const rows = sequentialPlanRows(options, imagePlanAll);
+  if (!rows.length) {
+    throw new openrouter.LlmError('Sequential script generation needs the approved scene plan with its image groups first.', 400);
+  }
+  const total = rows.length;
+  const scenes = [];
+  const states = [];
+  let title = '';
+  let model = '';
+
+  for (let index = 0; index < total; index += 1) {
+    if (shouldStop && shouldStop()) {
+      throw new openrouter.LlmError('Sequential script generation was cancelled.', 499);
+    }
+    const row = rows[index];
+    const position = index + 1;
+    const isLast = position === total;
+
+    // Dynamic image filtering for THIS clip: only its assigned asset IDs.
+    const globalIndexes = entryIndexes(row).filter((i) => imagePlanAll[i]);
+    const filteredImagePlan = globalIndexes.map((i) => imagePlanAll[i]);
+    const categories = entryCategories(row, imagePlanAll);
+    const references = globalIndexes.map((i) => imageDescriptor(imagePlanAll, i)).filter(Boolean);
+    const labels = globalIndexes
+      .map((i) => clean(imagePlanAll[i].label || imagePlanAll[i].category || imagePlanAll[i].room, 80))
+      .filter(Boolean);
+    const clipLabel = clean(row.clipLabel, 60) || clipPositionLabel(index, total);
+
+    emit({
+      type: 'clip-start',
+      position,
+      total,
+      message: `Writing clip ${position} of ${total}...`,
+      clipLabel,
+      room: clean(row.room, 80),
+      sceneId: clean(row.id, 80) || null,
+    });
+
+    // State continuity: clip N-1's trailing state (final camera vector +
+    // last narration line) is clip N's initial state input.
+    const previousState = states.length ? states[states.length - 1] : null;
+    const pastScenes = states.map(stateToPastEntry);
+    const pastSummary = pastSummaryTextFromStates(states);
+    const nextRow = rows[index + 1] || null;
+
+    const focus = {
+      id: clean(row.id, 80) || undefined,
+      room: clean(row.room, 120),
+      narration: '',
+      oldScriptDeleted: true,
+      visualPrompt: '',
+      important: cleanDetails(row.important, 1200),
+      negatives: cleanDetails(row.negatives, 1200) || DEFAULT_NEGATIVE_PROMPT,
+      camera: clean(row.camera, 200),
+      // Indexes into THIS clip's filtered image array only.
+      photoIndex: globalIndexes.length ? 0 : null,
+      photoIndexes: globalIndexes.map((_, filteredPosition) => filteredPosition),
+      labels,
+      categories,
+      references,
+      presenter: row.presenter,
+      presenterVisible: options.presenterVisible !== false && row.presenterVisible !== false,
+      duration: Math.min(30, Math.max(4, Number(row.duration) || Number(options.duration) || 8)),
+      start: row.start,
+      end: row.end,
+      timestamp: clean(row.timestamp, 40),
+      role: clean(row.role, 40),
+      direction: clean(row.direction, 300),
+      position,
+      total,
+      clipLabel,
+      isStart: index === 0,
+      isEnd: isLast,
+      pastScenes,
+      pastSummary,
+      previous: previousState ? stateToPastEntry(previousState) : null,
+      stateContinuity: previousState ? {
+        fromPosition: previousState.position,
+        room: previousState.room,
+        lastLine: previousState.lastLine,
+        finalCamera: previousState.finalCamera,
+      } : null,
+      // The next clip is named by room + categories only — none of its
+      // images enter this clip's payload.
+      next: nextRow ? {
+        room: clean(nextRow.room, 80),
+        categories: entryCategories(nextRow, imagePlanAll),
+      } : null,
+    };
+    const scopedRow = {
+      ...row,
+      photoIndexes: focus.photoIndexes,
+      photoIndex: focus.photoIndex,
+      categories,
+      labels,
+      references,
+      clipLabel,
+      position,
+      total,
+      isStart: index === 0,
+      isEnd: isLast,
+    };
+
+    let result;
+    try {
+      result = await generateScript({
+        property,
+        agent,
+        options: {
+          ...options,
+          sceneCount: 1,
+          duration: focus.duration,
+          sequential: true,
+          imagePlan: filteredImagePlan,
+          scenePlan: [scopedRow],
+          pastScenes,
+          pastSummary,
+          stateContinuity: focus.stateContinuity,
+          focus,
+        },
+      });
+    } catch (err) {
+      emit({
+        type: 'error',
+        position,
+        total,
+        message: `Clip ${position} failed: ${err?.message || 'unknown error'}`,
+        error: err?.message || 'Script generation failed',
+        status: err?.status || 502,
+        completed: scenes.length,
+        scenes: scenes.slice(),
+      });
+      throw err;
+    }
+
+    const scene = (result.scenes || [])[0];
+    if (!scene || !clean(scene.narration, 2000)) {
+      const err = new openrouter.LlmError(`The script model returned no narration for clip ${position}.`, 502);
+      emit({
+        type: 'error',
+        position,
+        total,
+        message: err.message,
+        error: err.message,
+        status: 502,
+        completed: scenes.length,
+        scenes: scenes.slice(),
+      });
+      throw err;
+    }
+
+    // Restore this scene's photo indexes to the full property numbering.
+    if (globalIndexes.length) {
+      const restored = (Array.isArray(scene.photoIndexes) ? scene.photoIndexes : [])
+        .map((filteredPosition) => globalIndexes[Number(filteredPosition)])
+        .filter((value) => Number.isInteger(value));
+      if (restored.length) {
+        scene.photoIndexes = restored;
+        scene.photoIndex = restored[0];
+        scene.photoLabel = clean(
+          imagePlanAll[restored[0]]?.label || imagePlanAll[restored[0]]?.category || imagePlanAll[restored[0]]?.room,
+          80,
+        ) || scene.photoLabel;
+      }
+    }
+
+    if (result.title && !title) title = result.title;
+    if (result.model) model = result.model;
+    scenes.push(scene);
+
+    const state = trailingStateFor(scene, { position, total, categories, references });
+    states.push(state);
+
+    // The clip is fully generated and its status event is emitted BEFORE
+    // the next iteration starts — the UI displays it as it lands.
+    emit({
+      type: 'clip-complete',
+      position,
+      total,
+      message: `Clip ${position} Complete`,
+      clipLabel,
+      scene,
+      state: {
+        position: state.position,
+        room: state.room,
+        lastLine: state.lastLine,
+        finalCamera: state.finalCamera,
+        categories: state.categories,
+        references: state.references,
+      },
+    });
+  }
+
+  emit({
+    type: 'done',
+    total,
+    message: `All ${total} clips written one after another.`,
+    scenes: scenes.slice(),
+  });
+
+  return {
+    title,
+    scenes,
+    model,
+    mock: false,
+    style: 'custom',
+    sequential: true,
+    usage: null,
+  };
+}
+
 module.exports = {
   generateScript,
+  generateScriptSequential,
+  scopeFocusOptions,
+  sequentialPlanRows,
+  trailingStateFor,
+  stateToPastEntry,
+  lastSentence,
   mockScenes,
   normalizeScenes,
   buildMessages,

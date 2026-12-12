@@ -45,6 +45,87 @@ async function request(path, { method = 'GET', body, form } = {}) {
   return data;
 }
 
+// Streaming request for the sequential script pipeline. Reads the server's
+// per-clip status events ("Writing clip n of N..." → "Clip n Complete") and
+// awaits the handler for each event before processing the next — so the
+// studio saves and displays every clip the moment it is generated, strictly
+// one after another. Resolves with the final event payload (done/error).
+async function requestEventStream(path, body, onEvent) {
+  let res;
+  try {
+    res = await fetch(`/api${path}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    throw new ApiError(`Cannot reach the VITOUR server (${err.message})`, 0, 'NETWORK');
+  }
+
+  // Non-streaming fallback (e.g. simplified fetch doubles): a plain JSON
+  // response is treated as the final result.
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    let data = null;
+    try { data = await res.json(); } catch { /* non-JSON response */ }
+    if (!res.ok) {
+      throw new ApiError(
+        data?.error?.message || data?.message || `Request failed (${res.status})`,
+        res.status,
+        data?.error?.code || null,
+        data?.error?.detail || null,
+      );
+    }
+    const done = data && data.type ? data : { type: 'done', ...data };
+    if (onEvent) await onEvent(done);
+    return done;
+  }
+
+  if (!res.ok) {
+    let data = null;
+    try { data = await res.json(); } catch { /* non-JSON response */ }
+    throw new ApiError(
+      data?.error?.message || data?.message || `Request failed (${res.status})`,
+      res.status,
+      data?.error?.code || null,
+      data?.error?.detail || null,
+    );
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalEvent = null;
+  const handleChunk = async (chunk) => {
+    const blocks = chunk.split(/\n\n+/);
+    buffer = blocks.pop() || '';
+    for (const block of blocks) {
+      let eventName = 'message';
+      const dataLines = [];
+      for (const line of block.split(/\r?\n/)) {
+        if (line.startsWith('event:')) eventName = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+      }
+      if (!dataLines.length) continue;
+      let payload;
+      try { payload = JSON.parse(dataLines.join('\n')); } catch { continue; }
+      if (!payload.type) payload.type = eventName;
+      finalEvent = payload;
+      // Awaited: the UI update for this clip completes before the next
+      // event is processed — clips display strictly one after another.
+      if (onEvent) await onEvent(payload);
+    }
+  };
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    await handleChunk(buffer + decoder.decode(value, { stream: true }));
+  }
+  await handleChunk(buffer + decoder.decode());
+  return finalEvent || { type: 'done' };
+}
+
 export const api = {
   health: () => request('/health'),
   config: () => request('/config'),
@@ -78,6 +159,11 @@ export const api = {
     request(`/presenter-voice/${encodeURIComponent(mediaId)}/clone`, { method: 'POST', body: { name, notes } }),
   analyzeVoice: (body) => request('/voice/analyze', { method: 'POST', body }),
   script: (body) => request('/script', { method: 'POST', body }),
+  // Backend-controlled sequential pipeline: server writes clips 1..N one
+  // after another (each payload filtered to that scene's images, each next
+  // clip starting from the previous clip's final camera + last line) and
+  // streams per-clip status events for progressive UI updates.
+  scriptSequence: (body, onEvent) => requestEventStream('/script/sequence', body, onEvent),
   scriptModels: () => request('/script/models'),
   analyzeImages: (body) => request('/analyze-images', { method: 'POST', body }),
   tts: (body) => request('/tts', { method: 'POST', body }),

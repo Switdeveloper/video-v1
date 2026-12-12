@@ -592,3 +592,104 @@ test('sequential generation: the next clip prompt carries the summary of the las
   assert.match(second.scenes[0].narration, /reach out|book your viewing/i);
   assert.equal(second.mock, false);
 });
+
+test('backend pipeline: sequential iteration with per-clip status events and no concurrency', async () => {
+  const callsBefore = stubCalls.length;
+  const indexedPlan = IMAGE_PLAN.map((photo, index) => ({ ...photo, index }));
+  const events = [];
+  const result = await script.generateScriptSequential({
+    property: PROPERTY,
+    options: {
+      imagePlan: indexedPlan,
+      sceneCount: 3,
+      duration: 8,
+      styleGuide: { label: 'Coastal luxury', direction: 'Speak of sea light and slow mornings.' },
+      scenePlan: [
+        { id: 's1', room: 'Exterior', photoIndexes: [0], categories: ['Exterior'], duration: 8 },
+        { id: 's2', room: 'Kitchen', photoIndexes: [2], categories: ['Kitchen'], duration: 8 },
+        { id: 's3', room: 'Hallway', photoIndexes: [3], categories: ['Hallway'], duration: 8 },
+      ],
+    },
+    onEvent: (event) => events.push(event),
+  });
+
+  // Exactly one model call per clip, in order 1..N.
+  assert.equal(stubCalls.length - callsBefore, 3, 'one sequential model call per clip');
+  // Status events alternate start → complete, clip by clip, none concurrent.
+  assert.deepEqual(
+    events.filter((e) => e.type.startsWith('clip-')).map((e) => `${e.type}:${e.position}`),
+    ['clip-start:1', 'clip-complete:1', 'clip-start:2', 'clip-complete:2', 'clip-start:3', 'clip-complete:3'],
+  );
+  assert.equal(events[0].message, 'Writing clip 1 of 3...');
+  assert.equal(events.find((e) => e.type === 'clip-complete' && e.position === 2).message, 'Clip 2 Complete');
+  assert.equal(result.sequential, true);
+  assert.equal(result.mock, false);
+  // Photo indexes are restored to full property numbering after filtering.
+  assert.deepEqual(result.scenes.map((s) => s.photoIndexes), [[0], [2], [3]]);
+});
+
+test('backend pipeline: each clip payload is filtered to only its own scene images', async () => {
+  const callsBefore = stubCalls.length;
+  const indexedPlan = IMAGE_PLAN.map((photo, index) => ({ ...photo, index }));
+  await script.generateScriptSequential({
+    property: PROPERTY,
+    options: {
+      imagePlan: indexedPlan,
+      scenePlan: [
+        { id: 's1', room: 'Exterior', photoIndexes: [0], categories: ['Exterior'], duration: 8 },
+        { id: 's2', room: 'Kitchen', photoIndexes: [2], categories: ['Kitchen'], duration: 8 },
+      ],
+    },
+    onEvent: () => {},
+  });
+  const clip2 = stubCalls.slice(callsBefore)[1];
+  const user = clip2.filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+  const available = user.match(/AVAILABLE PROPERTY PHOTOS[\s\S]*?(?=\nAPPROVED SCENE PLAN)/)?.[0] || '';
+  assert.match(available, /Image 3 — Kitchen/, 'clip 2 payload contains its own image');
+  assert.doesNotMatch(available, /Image 1 — Exterior/, 'clip 1 image is stripped from clip 2 payload');
+  assert.doesNotMatch(available, /Image 2 — Living room/, 'unassigned image is stripped from clip 2 payload');
+  assert.doesNotMatch(available, /Image 4 — Hallway/, 'clip 3 image is stripped from clip 2 payload');
+});
+
+test('backend pipeline: state continuity carries previous final camera and last line into the next clip', async () => {
+  const callsBefore = stubCalls.length;
+  const indexedPlan = IMAGE_PLAN.map((photo, index) => ({ ...photo, index }));
+  const events = [];
+  await script.generateScriptSequential({
+    property: PROPERTY,
+    options: {
+      imagePlan: indexedPlan,
+      scenePlan: [
+        { id: 's1', room: 'Exterior', photoIndexes: [0], categories: ['Exterior'], duration: 8 },
+        { id: 's2', room: 'Kitchen', photoIndexes: [2], categories: ['Kitchen'], duration: 8 },
+      ],
+    },
+    onEvent: (event) => events.push(event),
+  });
+  const clip1Scene = events.find((e) => e.type === 'clip-complete' && e.position === 1).scene;
+  const clip2 = stubCalls.slice(callsBefore)[1];
+  const user = clip2.filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+  assert.match(user, /STATE CONTINUITY — initial state for this clip/);
+  assert.ok(
+    user.includes(clip1Scene.narration.trim()),
+    'clip 2 receives clip 1 exact last narration line as its initial state',
+  );
+  assert.ok(
+    user.includes(`final camera vector: """${clip1Scene.camera}`),
+    'clip 2 receives clip 1 final camera vector as its initial state',
+  );
+});
+
+test('scopeFocusOptions filters the image array and restores global indexes', () => {
+  const indexedPlan = IMAGE_PLAN.map((photo, index) => ({ ...photo, index }));
+  const scoped = script.scopeFocusOptions({
+    imagePlan: indexedPlan,
+    focus: { id: 'x', room: 'Kitchen', photoIndexes: [2, 3], position: 2, total: 2 },
+  });
+  assert.equal(scoped.options.imagePlan.length, 2, 'only the focused scene images remain');
+  assert.deepEqual(scoped.options.focus.photoIndexes, [0, 1], 'focus indexes remapped into the filtered array');
+  assert.deepEqual(scoped.options.scenePlan[0].photoIndexes, [0, 1]);
+  const restored = scoped.restoreScene({ photoIndexes: [1], photoIndex: 1, photoLabel: 'stale' });
+  assert.deepEqual(restored.photoIndexes, [3], 'returned indexes restored to full property numbering');
+  assert.equal(restored.photoIndex, 3);
+});

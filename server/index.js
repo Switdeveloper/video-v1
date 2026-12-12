@@ -1002,6 +1002,66 @@ app.post('/api/script', wrap(async (req, res) => {
   res.json(result);
 }));
 
+// Sequential script pipeline: the backend iterates clips 1..N one at a time,
+// filters each payload to only that scene's images, carries clip N-1's
+// trailing state (final camera vector + last narration line) into clip N,
+// and streams a status event per clip so the UI displays each clip as it is
+// generated (clip-start → "Writing clip n of N...", clip-complete → "Clip n
+// Complete") before the next clip is initiated.
+app.post('/api/script/sequence', wrap(async (req, res) => {
+  const { property, agent, options } = req.body || {};
+  if (!property || typeof property !== 'object') throw httpError(400, 'property is required');
+
+  res.statusCode = 200;
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+  let finished = false;
+  let clientClosed = false;
+  res.on('close', () => {
+    if (!finished) clientClosed = true;
+  });
+
+  const send = (event) => {
+    if (res.writableEnded || res.destroyed) return;
+    res.write(`event: ${event.type || 'message'}\n`);
+    res.write(`data: ${JSON.stringify(event)}\n\n`);
+    if (typeof res.flush === 'function') res.flush();
+  };
+
+  try {
+    const result = await scriptEngine.generateScriptSequential({
+      property,
+      agent,
+      options: { ...(options || {}), shouldStop: () => clientClosed },
+      onEvent: send,
+    });
+    send({
+      type: 'done',
+      title: result.title || '',
+      scenes: result.scenes,
+      model: result.model || '',
+      style: result.style || 'custom',
+      sequential: true,
+      total: result.scenes.length,
+      message: `All ${result.scenes.length} clips written one after another.`,
+    });
+  } catch (err) {
+    send({
+      type: 'error',
+      error: err?.message || 'Script generation failed',
+      message: err?.message || 'Script generation failed',
+      status: Number(err?.status) || 502,
+    });
+  } finally {
+    finished = true;
+    if (!res.writableEnded) res.end();
+  }
+}));
+
 app.post('/api/analyze-images', wrap(async (req, res) => {
   const { images, property, model, instruction } = req.body || {};
   const result = await imageAnalysis.analyzeImages({ images, property, model, instruction });
