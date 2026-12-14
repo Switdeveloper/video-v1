@@ -227,6 +227,93 @@ test('reference lock strips human-operator wording from visual directions', () =
   assert.match(scene.visualPrompt, /walks through the kitchen/i);
 });
 
+test('focused clip prompts only contain the images attached to that clip', () => {
+  const imagePlan = Array.from({ length: 22 }, (_, index) => ({
+    index,
+    label: `Room ${index + 1}`,
+    category: `Category ${index + 1}`,
+  }));
+  const messages = script.buildMessages({
+    property: PROPERTY,
+    options: {
+      imagePlan,
+      scenePlan: [{ id: 'focus', room: 'Pool', presenter: true, photoIndexes: [7, 8, 9, 10, 12, 20] }],
+      sceneCount: 1,
+      duration: 8,
+      focus: {
+        id: 'focus',
+        room: 'Pool',
+        presenter: true,
+        // Approved group has six images, but the renderer only attaches the
+        // first three room photos behind the presenter portrait.
+        photoIndexes: [7, 8, 9, 10, 12, 20],
+        references: ['Image 8 — Room 8', 'Image 9 — Room 9', 'Image 10 — Room 10'],
+        categories: ['Category 8', 'Category 9', 'Category 10'],
+        position: 1,
+        total: 2,
+      },
+    },
+  });
+  const user = messages.find((m) => m.role === 'user').content;
+  const available = user.match(/AVAILABLE PROPERTY PHOTOS[\s\S]*?(?=\nAPPROVED SCENE PLAN)/)?.[0] || '';
+  assert.match(available, /Image 8 — Room 8/);
+  assert.match(available, /Image 9 — Room 9/);
+  assert.match(available, /Image 10 — Room 10/);
+  assert.doesNotMatch(available, /Image 11 — Room 11/);
+  assert.doesNotMatch(available, /Image 13 — Room 13/);
+  assert.doesNotMatch(available, /Image 21 — Room 21/);
+  assert.match(user, /TARGET CLIP — Clip 1 of 2/);
+  assert.match(user, /references \(identify every one individually\): Image 8 — Room 8; Image 9 — Room 9; Image 10 — Room 10/);
+  assert.doesNotMatch(user, /Image 11 — Room 11/);
+  assert.doesNotMatch(user, /Image 13 — Room 13/);
+  assert.doesNotMatch(user, /Image 21 — Room 21/);
+});
+
+test('reference lock strips foreign images and the duplicate important-details block', () => {
+  const imagePlan = Array.from({ length: 22 }, (_, index) => ({
+    index,
+    label: `Room ${index + 1}`,
+    category: `Category ${index + 1}`,
+  }));
+  const [scene] = script.enforceReferenceLock(
+    [{
+      room: 'Pool',
+      presenter: true,
+      visualPrompt: 'Glide past Image 8 — Room 8. Important visible details: old duplicate appendix.',
+      important: 'Image 8 — Room 8; Image 11 — Room 11; terrace',
+    }],
+    {
+      imagePlan,
+      scenePlan: [{ room: 'Pool', presenter: true, photoIndexes: [7, 8, 9] }],
+    },
+  );
+  assert.match(scene.visualPrompt, /Image 8 — Room 8/);
+  assert.doesNotMatch(scene.visualPrompt, /Image 11 — Room 11/);
+  assert.doesNotMatch(scene.visualPrompt, /Important visible details/i);
+  assert.match(scene.important, /terrace/);
+  assert.doesNotMatch(scene.important, /Image 11 — Room 11/);
+});
+
+test('requested camera moves are preserved in full, never truncated mid-word', () => {
+  const camera = 'Begin at the threshold and glide forward past the stone island, panning right toward the interior lounge before settling on the north-facing garden view.';
+  assert.ok(camera.length > 120, 'the fixture must exceed the old 120-character cap');
+  const scenes = script.normalizeScenes(
+    [{ narration: 'Welcome to the kitchen and its wide stone island.', room: 'Kitchen', photoIndex: 2, camera }],
+    { imagePlan: IMAGE_PLAN },
+  );
+  assert.equal(scenes[0].camera, camera);
+  const scoped = script.scopeFocusOptions({
+    imagePlan: IMAGE_PLAN.map((photo, index) => ({ ...photo, index })),
+    focus: { room: 'Kitchen', photoIndexes: [2], camera, position: 1, total: 1 },
+  });
+  assert.equal(scoped.options.focus.camera, camera, 'focused-scope assembly keeps the full camera move');
+  const [locked] = script.enforceReferenceLock(
+    [{ ...scenes[0], visualPrompt: 'Slow pan across the kitchen.' }],
+    { imagePlan: IMAGE_PLAN },
+  );
+  assert.equal(locked.camera, camera);
+});
+
 test('local fallback scenes stay anchored to their room and avoid staging', () => {
   const scenes = script.mockScenes(PROPERTY, { sceneCount: 3, duration: 8, imagePlan: IMAGE_PLAN });
   for (const [index, scene] of scenes.entries()) {
@@ -467,6 +554,13 @@ test('high-priority context carries every clip reference, category and user inst
   assert.match(user, /Image 3 — Kitchen/);
   assert.match(user, /must-show details: stone island/);
   assert.match(user, /continues from: Exterior/);
+  // The available-photo brief contains only the union of the images attached
+  // to the planned clips, never an unassigned property photo.
+  const available = user.match(/AVAILABLE PROPERTY PHOTOS[\s\S]*?(?=\nAPPROVED SCENE PLAN)/)?.[0] || '';
+  assert.match(available, /Image 1 — Exterior/);
+  assert.match(available, /Image 3 — Kitchen/);
+  assert.doesNotMatch(available, /Image 2 — Living room/);
+  assert.doesNotMatch(available, /Image 4 — Hallway/);
   // The high-priority block sits before every competing instruction.
   assert.ok(user.indexOf('HIGH-PRIORITY CONTEXT') < user.indexOf('NARRATIVE DIRECTIVE'));
 });
@@ -503,7 +597,11 @@ test('regeneration prompt deletes the old script and carries the summary of the 
   assert.match(user, /SUMMARY OF THE PAST/);
   assert.match(user, /Scene 1 — Exterior/);
   assert.match(user, /The tour opened at the stone facade\./);
-  assert.match(user, /Image 1 — Exterior/);
+  // Earlier clips are summarized by room/category/narration only: their image
+  // numbers are NOT attached to this clip and must never leak into its
+  // visual direction.
+  assert.doesNotMatch(user, /Image 1 — Exterior/);
+  assert.doesNotMatch(user, /Image 2 — Living room/);
   assert.match(user, /Scene 2 — Living room/);
   assert.match(user, /Keep it warm\./);
   // The END clip is labelled as such when the last scene is regenerated.
@@ -692,4 +790,13 @@ test('scopeFocusOptions filters the image array and restores global indexes', ()
   const restored = scoped.restoreScene({ photoIndexes: [1], photoIndex: 1, photoLabel: 'stale' });
   assert.deepEqual(restored.photoIndexes, [3], 'returned indexes restored to full property numbering');
   assert.equal(restored.photoIndex, 3);
+
+  // Even a caller without explicit image indexes keeps the property-wide
+  // display numbers after the clip's image array is filtered.
+  const plain = script.scopeFocusOptions({
+    imagePlan: IMAGE_PLAN,
+    focus: { room: 'Kitchen', photoIndexes: [2], position: 1, total: 1 },
+  });
+  assert.equal(plain.options.imagePlan[0].index, 2, 'filtered plan preserves the original display number');
+  assert.match(plain.options.focus.references[0], /Image 3 — Kitchen/);
 });

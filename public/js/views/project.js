@@ -410,6 +410,67 @@ export default async function render(root, params) {
     return scenePhotoList(scene).filter((i) => photos[i]);
   }
 
+  // The exact room photos that are attached to this clip's renderer payload.
+  // Presenter clips reserve the first reference slot for the portrait, so only
+  // three room photos are sent; b-roll clips send one property photo. The
+  // script writer is scoped to this same set so it can never name an image the
+  // renderer does not receive.
+  const PRESENTER_ROOM_REFERENCE_LIMIT = 3;
+  const BROLL_ROOM_REFERENCE_LIMIT = 1;
+  function attachedRoomIndexes(scene) {
+    const approved = sceneRoomIndexes(scene);
+    const limit = sceneIsPresenter(scene) ? PRESENTER_ROOM_REFERENCE_LIMIT : BROLL_ROOM_REFERENCE_LIMIT;
+    return approved.slice(0, limit);
+  }
+
+  function imageNumbersInText(text) {
+    return [...String(text || '').matchAll(/\bImages?\s+(\d+)\b/gi)].map((match) => Number(match[1]));
+  }
+
+  // Remove comma/semicolon clauses that name an image outside the allowed
+  // set. This strips stale references from older scripts and prevents a
+  // previous scene's images from leaking into the current video prompt.
+  function stripForeignImageClauses(text, allowedNumbers = []) {
+    const source = String(text || '').trim();
+    if (!source) return '';
+    const allowed = new Set((Array.isArray(allowedNumbers) ? allowedNumbers : []).map(Number));
+    const parts = source.split(/([,;])/);
+    const kept = [];
+    for (let i = 0; i < parts.length; i += 2) {
+      const clause = parts[i] || '';
+      const separator = parts[i + 1] || '';
+      if (imageNumbersInText(clause).some((number) => !allowed.has(number))) continue;
+      const value = clause.trim();
+      if (!value) continue;
+      kept.push({ value, separator });
+    }
+    if (!kept.length) return '';
+    let result = kept
+      .map((part, index) => `${part.value}${index < kept.length - 1 ? (part.separator || ' ') : ''}`)
+      .join(' ')
+      .replace(/\s+([,.;:])/g, '$1')
+      .replace(/([,;])\s*(?=[,;.])/g, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    if (/[.!?]$/.test(source) && !/[.!?]$/.test(result)) result = `${result}.`;
+    return result;
+  }
+
+  function stripImportantVisibleDetails(text) {
+    return String(text || '')
+      .replace(/\s*Important visible details:\s*[^.]*\.?/gi, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  }
+
+  function stripReferenceAppendices(text) {
+    return String(text || '')
+      .replace(/\s*Approved reference images?:.*?(?=(?:\s+Approved reference categories:|\s+Important visible details:|\s+Do not\b|\s+Use fluid\b|$))/gi, ' ')
+      .replace(/\s*Approved reference categories:.*?(?=(?:\s+Approved reference images?:|\s+Important visible details:|\s+Do not\b|\s+Use fluid\b|$))/gi, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  }
+
   // Presenter clips use up to four references: the portrait for identity plus
   // the approved room photos for the actual space they walk through. B-roll
   // clips keep a single room photo.
@@ -422,18 +483,13 @@ export default async function render(root, params) {
     }
     const property = currentProperty();
     const photos = property?.photos || [];
-    const indexes = presenter ? sceneRoomIndexes(scene).slice(0, 3) : [];
+    // Exactly the attached room photos: three for a presenter clip (the
+    // portrait takes the fourth reference slot), one for b-roll.
+    const indexes = attachedRoomIndexes(scene);
     for (const index of indexes) {
       refs.push(await ensureUpload(`property:${project.propertyId}:photo-${index}`, photos[index], `scene-${scene.id.slice(0, 6)}-image-${index}.jpg`));
     }
-    if (!presenter) {
-      const photo = propertyPhotoFor(scene);
-      if (photo) {
-        const photoKey = propertyPhotoIndex(scene);
-        refs.push(await ensureUpload(`property:${project.propertyId}:photo-${photoKey}`, photo, `scene-${scene.id.slice(0, 6)}.jpg`));
-      }
-    }
-    // References are exactly the clip's approved images (plus the presenter
+    // References are exactly the clip's attached images (plus the presenter
     // portrait on lip-sync scenes). Nothing unreferenced may be shown or sent.
     if (!refs.length) {
       throw new Error('This clip has no approved reference image. Assign at least one image to it in the scene plan first.');
@@ -514,7 +570,7 @@ export default async function render(root, params) {
   // negatives, camera and a plain summary of what the scene already shows.
   function scriptSceneContext(item) {
     if (!item) return null;
-    const indexes = scenePhotoList(item);
+    const indexes = attachedRoomIndexes(item);
     const narration = String(item.narration || '');
     return {
       id: item.id,
@@ -546,7 +602,10 @@ export default async function render(root, params) {
   function fullScenePlanForScript() {
     const list = scenes();
     return list.map((scene, index) => {
-      const indexes = scenePhotoList(scene).filter((i) => (currentProperty()?.photos || [])[i]);
+      // Only the images actually attached to this clip's renderer payload may
+      // reach the script writer. The UI may show the full approved group, but
+      // the writer and the renderer share this exact subset.
+      const indexes = attachedRoomIndexes(scene);
       return {
         id: scene.id,
         room: scene.room,
@@ -710,22 +769,26 @@ export default async function render(root, params) {
     </section>`;
   }
 
-  // Build the full prompt handed to the video agent. It carries every approved
-  // image and category by name, the must-show details, the presenter reference,
-  // the walkthrough timing and the negative guardrails, so the renderer has the
-  // complete approved brief.
+  // Build the full prompt handed to the video agent. It carries only the exact
+  // images attached to this clip's renderer payload, the must-show details, the
+  // presenter reference, the walkthrough timing and the negative guardrails, so
+  // the renderer receives a complete and strictly scoped brief.
   function videoPromptFor(scene) {
     if (!scene) return '';
-    const property = currentProperty();
-    const photos = property?.photos || [];
-    const approved = scenePhotoList(scene).filter((i) => photos[i]);
     const presenter = sceneIsPresenter(scene);
     // Presenter mode accepts four references total; reserve the first for the
-    // portrait and name exactly the room photos that are sent with it.
-    const roomIndexes = presenter ? sceneRoomIndexes(scene).slice(0, 3) : approved;
+    // portrait and name exactly the room photos that are sent with it. B-roll
+    // sends one property photo. Never name an image that is not attached.
+    const roomIndexes = attachedRoomIndexes(scene);
+    const allowedNumbers = roomIndexes.map((i) => Number(i) + 1);
     const images = roomIndexes.map((i) => propertyPhotoTitle(i));
     const categories = sceneCategories(roomIndexes);
-    const important = String(scene.important || '').trim();
+    const important = stripForeignImageClauses(String(scene.important || '').trim(), allowedNumbers);
+    const visualDirection = stripForeignImageClauses(
+      stripImportantVisibleDetails(stripReferenceAppendices(scene.visualPrompt)),
+      allowedNumbers,
+    );
+    const camera = stripForeignImageClauses(String(scene.camera || '').trim(), allowedNumbers);
     const negatives = sceneNegatives(scene);
     const agent = presenter ? currentAgent() : null;
     const presenterName = String(agent?.name || 'the presenter').trim();
@@ -754,12 +817,12 @@ export default async function render(root, params) {
     const referenceLine = presenter
       ? `Reference photos in order: 1 — ${presenterName} presenter portrait (identity reference; preserve their face, hair, build and outfit exactly); ${images.length ? images.map((label, i) => `${i + 2} — ${label}`).join('; ') : 'no room photo supplied'}. Use the room photos only for the real architecture, furniture, finishes and view.`
       : images.length
-        ? `Approved reference images — use exactly these individually: ${images.join('; ')}.`
+        ? `Attached reference images — use exactly these individually: ${images.join('; ')}.`
         : '';
 
     const subject = presenter
       ? `Subject: ${presenterName} is on camera for the whole clip, walking naturally through the ${scene.room || 'space'} at an unhurried real-estate-host pace. They enter from the ${previous || 'entrance'}, stay centred in the frame as they move, and continue toward the ${next || 'final view'}. When narration audio is supplied, they speak directly to camera in precise lip-sync while walking, with natural gestures and expression.`
-      : `Subject: the ${scene.room || 'room'} itself, empty of people, with every approved detail visible.`;
+      : `Subject: the ${scene.room || 'room'} itself, empty of people, with every attached detail visible.`;
 
     const cameraDirection = presenter
       ? `Camera direction: one continuous eye-level gimbal follow shot. Start slightly wide as ${presenterName} enters the ${scene.room || 'space'}, ease into a medium three-quarter framing as they walk and speak, and keep the room's architecture, furniture and finishes visible around them. Match the camera pace to the narration; no cuts, no orbit, no whip pan, no second person and no visible crew.`
@@ -772,11 +835,11 @@ export default async function render(root, params) {
     return [
       `Cinematic real-estate clip${scene.room ? ` of the ${scene.room}` : ''}${list.length ? ` — scene ${index + 1} of ${list.length}` : ''}.`,
       referenceLine,
-      categories.length ? `Approved reference categories that must appear: ${categories.join(', ')}.` : '',
+      categories.length ? `Attached reference categories that must appear: ${categories.join(', ')}.` : '',
       important ? `Important details that must be visible: ${important}.` : '',
       subject,
-      scene.visualPrompt ? `Visual direction: ${scene.visualPrompt}` : '',
-      scene.camera ? `Requested camera move: ${scene.camera}.` : '',
+      visualDirection ? `Visual direction: ${visualDirection}` : '',
+      camera ? `Requested camera move: ${camera}.` : '',
       cameraDirection,
       timingLine,
       timestampedLine,
@@ -1472,11 +1535,11 @@ export default async function render(root, params) {
             important: scene.important,
             negatives: sceneNegatives(scene),
             camera: scene.camera,
-            photoIndex: scene.photoIndex,
-            photoIndexes: scenePhotoList(scene),
+            photoIndex: attachedRoomIndexes(scene)[0] ?? scene.photoIndex,
+            photoIndexes: attachedRoomIndexes(scene),
             labels: targetPlan.labels || [],
-            categories: targetPlan.categories || sceneCategories(scenePhotoList(scene)),
-            references: targetPlan.references || scenePhotoList(scene).map((i) => propertyPhotoTitle(i)),
+            categories: targetPlan.categories || sceneCategories(attachedRoomIndexes(scene)),
+            references: targetPlan.references || attachedRoomIndexes(scene).map((i) => propertyPhotoTitle(i)),
             clipLabel: targetPlan.clipLabel || clipPositionLabel(position - 1, tourScenes.length),
             isStart: position === 1,
             isEnd: position === tourScenes.length && tourScenes.length > 0,
