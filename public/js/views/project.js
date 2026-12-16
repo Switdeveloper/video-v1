@@ -298,6 +298,8 @@ export default async function render(root, params) {
     // Position of the clip the backend is writing right now (sequential
     // script pipeline); the matching scene card shows a live writing state.
     writingClip: null,
+    // Human-readable stage for the live progress banner on the Script step.
+    scriptStatus: '',
   };
 
   project.imageAnalysis = project.imageAnalysis && typeof project.imageAnalysis === 'object' ? project.imageAnalysis : null;
@@ -1735,6 +1737,13 @@ export default async function render(root, params) {
     let written = 0;
     let total = 0;
     state.generatingScript = true;
+    // Switch straight into the script section and show the live progress
+    // banner before any network call, so the click never looks idle.
+    state.scriptReview = false;
+    state.writingClip = null;
+    state.scriptStatus = 'Preparing the approved scene plan…';
+    paintStepBodyOnly();
+    setProgress(state.scriptStatus);
     try {
       let analysis = project.imageAnalysis;
       if (!analysis?.analyzedAt || !Array.isArray(analysis?.images) || analysis.images.length !== Math.min((property.photos || []).length, IMAGE_ANALYSIS_LIMIT) || analysis.propertyId !== property.id) {
@@ -1752,6 +1761,9 @@ export default async function render(root, params) {
       const scenePlan = fullScenePlanForScript();
       total = scenes().length;
       if (!total) throw new Error('Create the scene plan first, then generate the script.');
+      state.scriptStatus = 'Queuing every clip for regeneration…';
+      paintStepBodyOnly();
+      setProgress(state.scriptStatus);
       // Auto-delete the old script before regenerating everything: clear
       // every narration/visual direction (approved photo groups, categories,
       // details and negatives stay) so stale wording cannot be reused.
@@ -1761,6 +1773,9 @@ export default async function render(root, params) {
         if (project.clips[scene.id]) project.clips[scene.id].stale = true;
       });
       await save();
+      state.scriptStatus = `Starting clip 1 of ${total}…`;
+      paintStepBodyOnly();
+      setProgress(state.scriptStatus);
 
       // SEQUENTIAL BACKEND PIPELINE (no mock): the server strictly controls
       // the iteration — it writes clip 1, emits its completion event, then
@@ -1813,9 +1828,12 @@ export default async function render(root, params) {
         written += 1;
         // Persist after every clip so progress survives a later failure,
         // and reveal each finished clip in the UI as it lands.
+        state.scriptStatus = position && position < total
+          ? `Clip ${position} complete — writing clip ${position + 1} of ${total}…`
+          : 'Finishing the script…';
         await save();
         paintStepBodyOnly();
-        setProgress(position && position < total ? `Writing clip ${position + 1}/${total}…` : 'Finishing…');
+        setProgress(state.scriptStatus);
       };
       const finalPayload = await api.scriptSequence({
         property: propertyForApi(property),
@@ -1843,18 +1861,14 @@ export default async function render(root, params) {
           // step so that scene's card shows a live "writing" state, then keep
           // the progress label on the freshly rendered buttons.
           state.writingClip = event.position;
+          state.scriptStatus = event.message || `Writing clip ${event.position} of ${event.total || total}…`;
           paintStepBodyOnly();
-          setProgress(event.message || `Writing clip ${event.position}/${event.total || total}…`);
+          setProgress(state.scriptStatus);
           return;
         }
         if (event.type === 'clip-complete') {
           state.writingClip = null;
           await applyClip(event.scene ? { ...event.scene, __position: event.position } : null, event.position);
-          setProgress(
-            event.position < total
-              ? `Clip ${event.position} Complete — writing clip ${event.position + 1}/${total}…`
-              : `Clip ${event.position} Complete`,
-          );
           return;
         }
         if (event.type === 'error') {
@@ -1905,6 +1919,7 @@ export default async function render(root, params) {
     } finally {
       state.generatingScript = false;
       state.writingClip = null;
+      state.scriptStatus = '';
       genButtons.forEach((btn) => {
         btn.disabled = false;
         btn.innerHTML = originalLabels.get(btn) || `${icon('sparkles')} Generate script`;
@@ -2456,6 +2471,7 @@ export default async function render(root, params) {
     // clip lands, so every clip's writing/generated state is visible as it
     // happens instead of the cards appearing only after clip 1 completes.
     const hasScript = Boolean(state.generatingScript) || list.some((s) => String(s.narration || '').trim());
+    const scriptProgress = state.scriptStatus || 'Preparing the sequential run…';
     const categoryList = availableCategories();
     const style = stylePreset();
     const voice = voiceProviderInfo();
@@ -2528,8 +2544,8 @@ export default async function render(root, params) {
               <p class="small muted" style="margin:4px 0 0">${list.length} scene${list.length === 1 ? '' : 's'} · ${esc(settings.duration)}s each · ${esc(style.label)} style · ${esc(voice.label)} · ${photos.length} property image${photos.length === 1 ? '' : 's'} available. Confirm the scene groups, then generate the script.</p>
             </div>
             <div class="flex wrap" style="gap:8px">
-              <button class="btn" data-cancel-review>${icon('left')} Back to editing</button>
-              <button class="btn btn-accent" data-gen-script ${state.analyzingImages ? 'disabled' : ''}>${icon('sparkles')} Generate script</button>
+              <button class="btn" data-cancel-review ${state.generatingScript ? 'disabled' : ''}>${icon('left')} Back to editing</button>
+              <button class="btn btn-accent" data-gen-script ${state.analyzingImages || state.generatingScript ? 'disabled' : ''}>${state.generatingScript ? `<span class="spinner light"></span> ${esc(scriptProgress)}` : `${icon('sparkles')} Generate script`}</button>
             </div>
           </div>
           <div class="plan-review-grid mt-3">
@@ -2573,6 +2589,16 @@ export default async function render(root, params) {
             : `<button class="btn ${list.length ? '' : 'btn-accent'}" data-review-plan ${list.length ? '' : 'disabled'}>${icon('check')} Review plan</button>`}
         </div>
       </div>
+
+      ${state.generatingScript
+        ? `<div class="callout info script-progress mt-3" data-script-progress role="status" aria-live="polite" style="display:flex;align-items:center;gap:10px">
+            <span class="spinner"></span>
+            <div>
+              <strong>Writing every clip one after another</strong>
+              <div class="small" style="margin-top:2px">${esc(scriptProgress)}</div>
+            </div>
+          </div>`
+        : ''}
 
       <div class="card card-pad script-config mt-3">
         <div class="between wrap" style="gap:10px;align-items:flex-start">
@@ -2729,7 +2755,7 @@ export default async function render(root, params) {
       ${!state.scriptReview && list.length
         ? `<div class="between wrap mt-3" style="gap:10px;align-items:center">
             <span class="tiny faint">Generating auto-deletes the old script first, then writes every clip one after another with the live model — each next clip gets the summary (last line + camera) of the clip before it. The approved image groups stay attached to their scenes.</span>
-            <button class="btn btn-accent" data-gen-all-script ${state.analyzingImages ? 'disabled' : ''}>${icon('sparkles')} Generate all script</button>
+            <button class="btn btn-accent" data-gen-all-script ${state.analyzingImages || state.generatingScript ? 'disabled' : ''}>${state.generatingScript ? `<span class="spinner light"></span> ${esc(scriptProgress)}` : `${icon('sparkles')} Generate all script`}</button>
           </div>`
         : ''}
 
