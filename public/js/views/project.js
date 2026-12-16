@@ -43,6 +43,33 @@ const ROOM_LABELS = [
   'Exterior', 'Front', 'Backyard', 'Interior', 'Living room', 'Dining room', 'Kitchen',
   'Bedroom', 'Bathroom', 'Toilet', 'Staircase', 'Hallway', 'Balcony', 'Garage', 'Pool', 'Office',
 ];
+const MAX_CUSTOM_CATEGORIES = 40;
+const MAX_CATEGORY_NAME_LENGTH = 60;
+
+function cleanCategoryName(value) {
+  return String(value == null ? '' : value)
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_CATEGORY_NAME_LENGTH);
+}
+
+// Saved custom categories are shared workspace settings. Keep them clean,
+// unique (case-insensitive), and never duplicate a built-in room label.
+function normaliseCustomCategories(raw) {
+  const seen = new Set(ROOM_LABELS.map((label) => label.toLowerCase()));
+  const out = [];
+  for (const item of Array.isArray(raw) ? raw : []) {
+    const rawLabel = typeof item === 'string' ? item : item?.label || item?.name || item?.value || '';
+    const label = cleanCategoryName(rawLabel);
+    if (!label) continue;
+    const key = label.toLowerCase();
+    if (key === '__custom__' || seen.has(key)) continue;
+    seen.add(key);
+    out.push(label);
+    if (out.length >= MAX_CUSTOM_CATEGORIES) break;
+  }
+  return out;
+}
 // Canonical walkthrough order for fresh scene plans: establish outside, move
 // through the shared living spaces, then private rooms and finally outdoor living.
 const WALKTHROUGH_ORDER = [
@@ -130,7 +157,7 @@ const STAGE_INSTRUCTION_META = {
   images: {
     title: 'Your instructions for image analysis',
     applies: 'image analysis',
-    hint: 'Help the analyser interpret ambiguous photos. Labels still use the fixed room keywords, but this note gives extra context.',
+    hint: 'Help the analyser interpret ambiguous photos. Labels use the built-in room keywords plus your saved custom categories (such as Gym), and this note gives extra context.',
     placeholder: 'e.g. The second living area is a converted garage; the small room beside the stairs is a study.',
   },
   script: {
@@ -193,6 +220,10 @@ export default async function render(root, params) {
 
   const prefs = await getAppSettings();
   project.script.settings = { ...prefs, ...(project.script.settings || {}) };
+  // Saved image categories are shared workspace settings, so the server copy
+  // always wins over any older per-project snapshot.
+  let customCategories = normaliseCustomCategories(prefs.customCategories);
+  project.script.settings.customCategories = customCategories;
   // Clips always generate strictly one after another — never in parallel.
   project.script.settings.concurrency = 1;
   // Rendering resolution defaults to 480p; a user-chosen alternative in the
@@ -246,6 +277,7 @@ export default async function render(root, params) {
     dragPhoto: null,
     editingClip: null,
     scriptModels: [],
+    newCategoryName: '',
     // Position of the clip the backend is writing right now (sequential
     // script pipeline); the matching scene card shows a live writing state.
     writingClip: null,
@@ -911,11 +943,73 @@ export default async function render(root, params) {
     return project.imageAnalysis.images;
   }
 
+  function availableLabels() {
+    return [...ROOM_LABELS, ...customCategories];
+  }
+
+  function canonicalImageLabel(value) {
+    const cleaned = cleanCategoryName(value);
+    if (!cleaned) return 'Interior';
+    const match = availableLabels().find((label) => label.toLowerCase() === cleaned.toLowerCase());
+    return match || cleaned;
+  }
+
+  function isAvailableLabel(value) {
+    return availableLabels().some((label) => label.toLowerCase() === String(value || '').toLowerCase());
+  }
+
+  async function persistCustomCategories(next) {
+    customCategories = normaliseCustomCategories(next);
+    project.script.settings.customCategories = customCategories;
+    await saveAppSettings({ customCategories });
+  }
+
+  async function saveImageCategory(rawName, { applyToIndex = null } = {}) {
+    const requested = cleanCategoryName(rawName);
+    if (!requested || requested.toLowerCase() === '__custom__') {
+      toast('Type a category name first.', 'warn');
+      return null;
+    }
+    const builtIn = ROOM_LABELS.find((label) => label.toLowerCase() === requested.toLowerCase());
+    const existing = customCategories.find((label) => label.toLowerCase() === requested.toLowerCase());
+    const label = builtIn || existing || requested;
+    if (!builtIn && !existing) {
+      if (customCategories.length >= MAX_CUSTOM_CATEGORIES) {
+        toast(`You can save up to ${MAX_CUSTOM_CATEGORIES} custom categories.`, 'warn');
+        return null;
+      }
+      await persistCustomCategories([...customCategories, label]);
+    }
+    state.newCategoryName = '';
+    if (applyToIndex != null && Number.isInteger(Number(applyToIndex))) {
+      setImageLabel(Number(applyToIndex), label, 'manual');
+    }
+    await save();
+    paintStepBodyOnly();
+    const message = builtIn
+      ? `“${label}” is already a built-in category.`
+      : existing
+        ? `“${label}” is already saved.`
+        : `Category “${label}” saved — available in every image label menu and future analysis.`;
+    toast(message, builtIn || existing ? 'info' : 'ok');
+    return label;
+  }
+
+  async function removeImageCategory(rawName) {
+    const target = cleanCategoryName(rawName).toLowerCase();
+    const existing = customCategories.find((label) => label.toLowerCase() === target);
+    if (!existing) return;
+    await persistCustomCategories(customCategories.filter((label) => label !== existing));
+    await save();
+    paintStepBodyOnly();
+    toast(`Saved category “${existing}” removed. Photos already using it keep their label.`, 'ok');
+  }
+
   function setImageLabel(index, value, confidence = 'manual') {
     const rows = ensureImageAnalysisRows((currentProperty()?.photos) || []);
     const row = rows[index];
     if (!row) return;
-    const label = String(value || '').trim() || 'Interior';
+    const label = canonicalImageLabel(value);
     row.label = label;
     row.category = label;
     row.room = label;
@@ -1390,6 +1484,8 @@ export default async function render(root, params) {
             images: prepared.map(({ index, image, name }) => ({ index, image, name })),
             model: config?.models?.imageAnalysis?.model || undefined,
             instruction: stageInstruction('images') || undefined,
+            // Saved custom categories (e.g. Gym) are valid analysis labels.
+            customCategories: customCategories.slice(),
           });
           if (result?.model) usedModel = usedModel ? `${usedModel}, ${result.model}` : result.model;
           if (result?.mock) mocked = true;
@@ -2233,7 +2329,7 @@ export default async function render(root, params) {
         <div class="between wrap" style="gap:10px;align-items:flex-start">
           <div>
             <h3 style="margin:0;font-size:15px">Automated categorization</h3>
-            <p class="small muted" style="margin:4px 0 0">On this step VITOUR sorts photos into categories like Kitchen, Living Room, Dining Room, Interior, Exterior, and Garage. You can adjust any label or use a custom tag.</p>
+            <p class="small muted" style="margin:4px 0 0">On this step VITOUR sorts photos into categories like Kitchen, Living Room, Dining Room, Interior, Exterior, and Garage. You can adjust any label, save your own categories such as Gym, or type a one-off custom tag.</p>
           </div>
           <span class="badge ${analyzed ? 'completed' : 'draft'}">${analyzed ? `${labels.length} categorized` : 'Not analyzed yet'}</span>
         </div>
@@ -2252,7 +2348,25 @@ export default async function render(root, params) {
             <h3 style="margin:0;font-size:15px">Categorized images</h3>
             <p class="small muted" style="margin:4px 0 0">Images are organized into horizontal rows by category, ordered by scene priority — exterior first, then living spaces, private rooms and outdoor areas. Use the label menu on any thumbnail to fix or customize its category.</p>
           </div>
-          <span class="tiny muted">Click a label to change it. Custom tags are supported.</span>
+          <span class="tiny muted">Click a label to change it. Save custom categories to reuse them.</span>
+        </div>
+
+        <div class="category-saved mt-3" data-saved-categories>
+          <div class="between wrap" style="gap:8px;align-items:center">
+            <div>
+              <strong style="font-size:12px">Saved image categories</strong>
+              <div class="tiny muted">Save a category like Gym once — it appears in every image's label menu, in every project, and is offered to image analysis.</div>
+            </div>
+            <div class="flex" style="gap:6px;align-items:center">
+              <input class="input input-sm" style="min-width:170px" data-new-category-input placeholder="e.g. Gym" value="${esc(state.newCategoryName || '')}" aria-label="New image category name" />
+              <button type="button" class="btn btn-accent btn-sm" data-save-category>${icon('plus')} Save category</button>
+            </div>
+          </div>
+          ${customCategories.length
+            ? `<div class="category-saved-list mt-2">
+                ${customCategories.map((label) => `<span class="category-saved-chip" data-saved-category="${esc(label)}">${esc(label)}<button type="button" class="category-chip-remove" data-remove-category="${esc(label)}" aria-label="Remove saved category ${esc(label)}" title="Remove saved category ${esc(label)}">${icon('x')}</button></span>`).join('')}
+              </div>`
+            : `<div class="tiny faint mt-2">No custom categories saved yet. Try Gym, Laundry room, Rooftop or Study nook.</div>`}
         </div>
 
         ${groups.length ? `<div class="category-priority mt-3">
@@ -2278,15 +2392,20 @@ export default async function render(root, params) {
                 ${items.map(({ index, src }) => {
                   const row = labels[index] || {};
                   const value = row.label || row.category || propertyPhotoLabel(index);
-                  const isKnown = ROOM_LABELS.includes(value);
-                  const selectValue = isKnown ? value : '__custom__';
+                  const known = availableLabels().find((opt) => opt.toLowerCase() === String(value).toLowerCase());
+                  const selectValue = known || '__custom__';
+                  const isKnown = Boolean(known);
                   return `<div class="category-thumb" data-photo-plan-item="${index}">
                     <div class="category-thumb-media"><img src="${esc(src)}" alt="Property image ${index + 1}" loading="lazy" /><span class="category-thumb-num">${index + 1}</span></div>
                     <select class="select select-sm" data-image-label-select="${index}" aria-label="Category for image ${index + 1}">
                       ${ROOM_LABELS.map((opt) => `<option value="${esc(opt)}" ${opt === selectValue ? 'selected' : ''}>${esc(opt)}</option>`).join('')}
-                      <option value="__custom__" ${selectValue === '__custom__' ? 'selected' : ''}>Custom...</option>
+                      ${customCategories.length
+                        ? `<optgroup label="Saved categories">${customCategories.map((opt) => `<option value="${esc(opt)}" ${opt === selectValue ? 'selected' : ''}>${esc(opt)}</option>`).join('')}</optgroup>`
+                        : ''}
+                      <option value="__custom__" ${selectValue === '__custom__' ? 'selected' : ''}>Custom…</option>
                     </select>
                     <input class="input input-sm ${selectValue === '__custom__' ? '' : 'hidden'}" data-image-label-custom="${index}" value="${esc(isKnown ? '' : value)}" placeholder="Custom tag" />
+                    <button type="button" class="btn btn-sm ${selectValue === '__custom__' ? '' : 'hidden'}" data-save-image-label="${index}" title="Save this label as a reusable image category">${icon('check')} Save category</button>
                   </div>`;
                 }).join('')}
               </div>
@@ -3505,6 +3624,27 @@ export default async function render(root, params) {
       return;
     }
 
+    if (e.target.closest('[data-save-category]')) {
+      const input = root.querySelector('[data-new-category-input]');
+      await saveImageCategory(input?.value || state.newCategoryName || '');
+      return;
+    }
+
+    if (e.target.closest('[data-remove-category]')) {
+      const button = e.target.closest('[data-remove-category]');
+      await removeImageCategory(button.dataset.removeCategory);
+      return;
+    }
+
+    if (e.target.closest('[data-save-image-label]')) {
+      const button = e.target.closest('[data-save-image-label]');
+      const index = Number(button.dataset.saveImageLabel);
+      if (!Number.isInteger(index) || index < 0) return;
+      const input = root.querySelector(`[data-image-label-custom="${index}"]`);
+      await saveImageCategory(input?.value || propertyPhotoLabel(index), { applyToIndex: index });
+      return;
+    }
+
     const stepBtn = e.target.closest('[data-step]');
     if (stepBtn) return setStep(Number(stepBtn.dataset.step));
 
@@ -3817,6 +3957,12 @@ export default async function render(root, params) {
       return;
     }
 
+    const newCategoryInput = e.target.closest('[data-new-category-input]');
+    if (newCategoryInput) {
+      state.newCategoryName = newCategoryInput.value;
+      return;
+    }
+
     const imageLabelCustom = e.target.closest('[data-image-label-custom]');
     if (imageLabelCustom) {
       const index = Number(imageLabelCustom.dataset.imageLabelCustom);
@@ -3827,7 +3973,7 @@ export default async function render(root, params) {
       const value = imageLabelCustom.value.trim() || 'Interior';
       setImageLabel(index, value, 'manual');
       const meta = root.querySelector(`[data-image-label-meta="${index}"]`);
-      if (meta) meta.textContent = `${value} · manual`;
+      if (meta) meta.textContent = `${canonicalImageLabel(value)} · manual`;
       saveSoon();
       return;
     }
@@ -3970,19 +4116,22 @@ export default async function render(root, params) {
       const index = Number(imageSelect.dataset.imageLabelSelect);
       if (!Number.isInteger(index) || index < 0) return;
       const custom = root.querySelector(`[data-image-label-custom="${index}"]`);
+      const saveLabelBtn = root.querySelector(`[data-save-image-label="${index}"]`);
       const isCustom = imageSelect.value === '__custom__';
       if (custom) {
         custom.classList.toggle('hidden', !isCustom);
         if (isCustom) {
           const current = propertyPhotoLabel(index);
-          if (!custom.value || custom.value === 'Interior') custom.value = ROOM_LABELS.includes(current) ? '' : current;
+          if (!custom.value || custom.value === 'Interior') custom.value = isAvailableLabel(current) ? '' : current;
           custom.focus();
         }
       }
+      if (saveLabelBtn) saveLabelBtn.classList.toggle('hidden', !isCustom);
       if (!isCustom) {
-        setImageLabel(index, imageSelect.value, 'manual');
+        const label = canonicalImageLabel(imageSelect.value);
+        setImageLabel(index, label, 'manual');
         const meta = root.querySelector(`[data-image-label-meta="${index}"]`);
-        if (meta) meta.textContent = `${imageSelect.value} · manual`;
+        if (meta) meta.textContent = `${label} · manual`;
         paintStepBodyOnly();
         saveSoon();
       } else if (custom?.value.trim()) {
@@ -4031,6 +4180,14 @@ export default async function render(root, params) {
       } catch (err) {
         toast(err.message, 'err', 7000);
       }
+    }
+  });
+
+  root.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    if (e.target.closest('[data-new-category-input]')) {
+      e.preventDefault();
+      root.querySelector('[data-save-category]')?.click();
     }
   });
 

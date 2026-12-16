@@ -1063,8 +1063,14 @@ app.post('/api/script/sequence', wrap(async (req, res) => {
 }));
 
 app.post('/api/analyze-images', wrap(async (req, res) => {
-  const { images, property, model, instruction } = req.body || {};
-  const result = await imageAnalysis.analyzeImages({ images, property, model, instruction });
+  const { images, property, model, instruction, customCategories, categories } = req.body || {};
+  const result = await imageAnalysis.analyzeImages({
+    images,
+    property,
+    model,
+    instruction,
+    customCategories: customCategories != null ? customCategories : categories,
+  });
   res.json(result);
 }));
 

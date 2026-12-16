@@ -4,6 +4,8 @@ const openrouter = require('./openrouter');
 const store = require('./store');
 
 const MAX_IMAGES = 32;
+const MAX_CUSTOM_CATEGORIES = 40;
+const MAX_CATEGORY_NAME_LENGTH = 60;
 const CATEGORIES = [
   'Exterior',
   'Front',
@@ -30,10 +32,42 @@ function clean(value, max = 400) {
     .slice(0, max);
 }
 
-function normaliseCategory(value) {
-  const raw = clean(value, 60).toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+function nameKey(value) {
+  return clean(value, 120)
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// User-saved categories (e.g. Gym, Laundry room) are accepted by the
+// analyser alongside the built-in room keywords. They are cleaned, capped and
+// never duplicate a built-in label.
+function normaliseCustomCategories(raw) {
+  const seen = new Set(CATEGORIES.map((category) => category.toLowerCase()));
+  const out = [];
+  for (const item of Array.isArray(raw) ? raw : []) {
+    const rawName = typeof item === 'string' ? item : item && typeof item === 'object' ? item.label || item.name || item.value : '';
+    const label = clean(rawName, MAX_CATEGORY_NAME_LENGTH);
+    if (!label) continue;
+    const key = label.toLowerCase();
+    if (key === '__custom__' || seen.has(key)) continue;
+    seen.add(key);
+    out.push(label);
+    if (out.length >= MAX_CUSTOM_CATEGORIES) break;
+  }
+  return out;
+}
+
+function categoriesFor(customCategories = []) {
+  return [...CATEGORIES, ...normaliseCustomCategories(customCategories)];
+}
+
+function normaliseCategory(value, customCategories = []) {
+  const custom = normaliseCustomCategories(customCategories);
+  const raw = clean(value, MAX_CATEGORY_NAME_LENGTH).toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
   if (!raw) return 'Interior';
-  const exact = CATEGORIES.find((c) => c.toLowerCase() === raw);
+  const exact = categoriesFor(custom).find((c) => c.toLowerCase() === raw);
   if (exact) return exact;
 
   const rules = [
@@ -87,38 +121,54 @@ function normaliseCategory(value) {
   for (const [needle, category] of rules) {
     if (raw.includes(needle)) return category;
   }
+  // Saved custom categories catch descriptive variants such as "home gym".
+  for (const category of custom) {
+    const key = nameKey(category);
+    if (key && raw.includes(key)) return category;
+  }
   return 'Interior';
 }
 
-function fallbackAnalyse(images = []) {
+function fallbackAnalyse(images = [], customCategories = []) {
+  const custom = normaliseCustomCategories(customCategories);
   const defaults = ['Front', 'Exterior', 'Living room', 'Kitchen', 'Dining room', 'Bedroom', 'Bathroom', 'Backyard'];
   return images.map((image, index) => {
     const name = clean(image.name || image.filename || '', 120).toLowerCase();
-    let category = defaults[index % defaults.length];
-    for (const candidate of CATEGORIES) {
-      const key = candidate.toLowerCase();
-      if (name.includes(key)) {
-        category = candidate;
-        break;
+    const key = nameKey(name);
+    const customMatch = custom.find((candidate) => {
+      const candidateKey = nameKey(candidate);
+      return candidateKey && key.includes(candidateKey);
+    });
+    let category;
+    if (customMatch) {
+      category = customMatch;
+    } else {
+      category = defaults[index % defaults.length];
+      for (const candidate of CATEGORIES) {
+        const candidateKey = nameKey(candidate);
+        if (candidateKey && key.includes(candidateKey)) {
+          category = candidate;
+          break;
+        }
       }
+      // filename hints for common variants
+      if (name.includes('front')) category = 'Front';
+      else if (name.includes('back') || name.includes('yard') || name.includes('garden')) category = 'Backyard';
+      else if (name.includes('living') || name.includes('lounge')) category = 'Living room';
+      else if (name.includes('dining')) category = 'Dining room';
+      else if (name.includes('kitchen')) category = 'Kitchen';
+      else if (name.includes('bed')) category = 'Bedroom';
+      else if (name.includes('bath')) category = 'Bathroom';
+      else if (name.includes('toilet') || name.includes('wc') || name.includes('powder')) category = 'Toilet';
+      else if (name.includes('stair')) category = 'Staircase';
+      else if (name.includes('hall') || name.includes('entry') || name.includes('foyer')) category = 'Hallway';
+      else if (name.includes('balcony') || name.includes('terrace')) category = 'Balcony';
+      else if (name.includes('garage') || name.includes('parking')) category = 'Garage';
+      else if (name.includes('pool')) category = 'Pool';
+      else if (name.includes('office') || name.includes('study')) category = 'Office';
+      else if (name.includes('interior') || name.includes('inside')) category = 'Interior';
+      else if (name.includes('exterior') || name.includes('outside')) category = 'Exterior';
     }
-    // filename hints for common variants
-    if (name.includes('front')) category = 'Front';
-    else if (name.includes('back') || name.includes('yard') || name.includes('garden')) category = 'Backyard';
-    else if (name.includes('living') || name.includes('lounge')) category = 'Living room';
-    else if (name.includes('dining')) category = 'Dining room';
-    else if (name.includes('kitchen')) category = 'Kitchen';
-    else if (name.includes('bed')) category = 'Bedroom';
-    else if (name.includes('bath')) category = 'Bathroom';
-    else if (name.includes('toilet') || name.includes('wc') || name.includes('powder')) category = 'Toilet';
-    else if (name.includes('stair')) category = 'Staircase';
-    else if (name.includes('hall') || name.includes('entry') || name.includes('foyer')) category = 'Hallway';
-    else if (name.includes('balcony') || name.includes('terrace')) category = 'Balcony';
-    else if (name.includes('garage') || name.includes('parking')) category = 'Garage';
-    else if (name.includes('pool')) category = 'Pool';
-    else if (name.includes('office') || name.includes('study')) category = 'Office';
-    else if (name.includes('interior') || name.includes('inside')) category = 'Interior';
-    else if (name.includes('exterior') || name.includes('outside')) category = 'Exterior';
 
     return {
       index,
@@ -133,7 +183,7 @@ function fallbackAnalyse(images = []) {
   });
 }
 
-function parseResult(content, images) {
+function parseResult(content, images, customCategories = []) {
   let parsed;
   try {
     parsed = JSON.parse(content);
@@ -144,7 +194,7 @@ function parseResult(content, images) {
   const rows = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.images) ? parsed.images : [];
   return images.map((image, index) => {
     const row = rows.find((r) => Number(r?.index) === index) || rows[index] || {};
-    const category = normaliseCategory(row.category || row.roomType || row.type || row.label || row.room);
+    const category = normaliseCategory(row.category || row.roomType || row.type || row.label || row.room, customCategories);
     const confidence = clean(row.confidence, 20).toLowerCase();
     return {
       index,
@@ -157,7 +207,9 @@ function parseResult(content, images) {
   });
 }
 
-function buildPrompt(property, images, instruction = '') {
+function buildPrompt(property, images, instruction = '', customCategories = []) {
+  const custom = normaliseCustomCategories(customCategories);
+  const allowed = categoriesFor(custom);
   return [
     {
       type: 'text',
@@ -169,7 +221,10 @@ function buildPrompt(property, images, instruction = '') {
         (instruction ? `User instructions: ${clean(instruction, 1200)}\n` : '') +
         `\nFor each image in order, decide what room/area it shows.\n` +
         `You MUST classify each image into exactly ONE of these keywords (use the exact spelling):\n` +
-        `${CATEGORIES.join(', ')}\n\n` +
+        `${allowed.join(', ')}\n\n` +
+        (custom.length
+          ? `Saved custom categories from the user: ${custom.join(', ')}. Use these exact names whenever a photo matches one of them instead of forcing it into a generic category such as "Interior".\n\n`
+          : '') +
         `Rules:\n` +
         `- Never use "Other". Pick the closest keyword from the list.\n` +
         `- Use "Front" for the front/main exterior view of the property.\n` +
@@ -202,7 +257,8 @@ function candidateModels(requestedModel = '') {
   return [...new Set(list.filter((model) => /^[A-Za-z0-9._:\/-]{1,200}$/.test(model)))].slice(0, 6);
 }
 
-async function analyzeImages({ images = [], property = {}, model = '', instruction = '' } = {}) {
+async function analyzeImages({ images = [], property = {}, model = '', instruction = '', customCategories, categories } = {}) {
+  const savedCategories = normaliseCustomCategories(customCategories != null ? customCategories : categories);
   const safeImages = (Array.isArray(images) ? images : [])
     .slice(0, MAX_IMAGES)
     .map((image, index) => ({
@@ -216,21 +272,22 @@ async function analyzeImages({ images = [], property = {}, model = '', instructi
 
   if (!openrouter.isConfigured()) {
     return {
-      images: fallbackAnalyse(safeImages),
+      images: fallbackAnalyse(safeImages, savedCategories),
       model: 'fallback',
       mock: true,
       warning: 'AI image analysis is not configured. Choose a room label for each photo before generating the script.',
     };
   }
 
-  const content = buildPrompt(property, safeImages, instruction);
+  const content = buildPrompt(property, safeImages, instruction, savedCategories);
+  const allowed = categoriesFor(savedCategories);
   const errors = [];
   for (const selectedModel of candidateModels(model)) {
     try {
       const result = await openrouter.chat({
         model: selectedModel,
         messages: [
-          { role: 'system', content: `You classify real-estate photos. Return only valid JSON. Use only these categories: ${CATEGORIES.join(', ')}.` },
+          { role: 'system', content: `You classify real-estate photos. Return only valid JSON. Use only these categories: ${allowed.join(', ')}.` },
           { role: 'user', content },
         ],
         temperature: 0.1,
@@ -238,7 +295,7 @@ async function analyzeImages({ images = [], property = {}, model = '', instructi
         jsonMode: false,
       });
       return {
-        images: parseResult(result.content, safeImages),
+        images: parseResult(result.content, safeImages, savedCategories),
         model: result.model || selectedModel,
         mock: false,
       };
@@ -248,7 +305,7 @@ async function analyzeImages({ images = [], property = {}, model = '', instructi
   }
 
   return {
-    images: fallbackAnalyse(safeImages),
+    images: fallbackAnalyse(safeImages, savedCategories),
     model: 'fallback',
     mock: true,
     warning: `Image analysis unavailable (${errors[0] || 'no vision model responded'}). Choose a room label for each photo before generating the script.`,
@@ -258,5 +315,8 @@ async function analyzeImages({ images = [], property = {}, model = '', instructi
 module.exports = {
   MAX_IMAGES,
   CATEGORIES,
+  normaliseCategory,
+  normaliseCustomCategories,
+  categoriesFor,
   analyzeImages,
 };

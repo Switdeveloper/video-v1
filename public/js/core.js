@@ -310,6 +310,9 @@ export const DEFAULT_PREFS = {
   // User-created video styles: [{ value, label, direction }]. Shared across
   // every project so a custom instruction prompt only has to be written once.
   customStyles: [],
+  // User-saved image categories such as Gym: ['Gym', 'Laundry room'].
+  // Shared across every project so a custom label only has to be saved once.
+  customCategories: [],
   voiceProvider: 'auto',
   instructionCustom: '',
   // Presenter clips get a silent walk-in before the voiceover and a short tail
