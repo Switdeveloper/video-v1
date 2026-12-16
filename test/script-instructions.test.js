@@ -778,6 +778,32 @@ test('backend pipeline: state continuity carries previous final camera and last 
   );
 });
 
+test('script normalization keeps every scene duration a whole number of seconds', () => {
+  const scenes = script.normalizeScenes(
+    {
+      scenes: [
+        {
+          room: 'Kitchen',
+          narration: 'Welcome to the kitchen, where the stone island sits under the bright window.',
+          duration: 8.5,
+          photoIndex: 2,
+        },
+        {
+          room: 'Living room',
+          narration: 'Through the opening is the living room with garden views.',
+          duration: 6.2,
+          photoIndex: 1,
+        },
+      ],
+    },
+    { sceneCount: 2, duration: 8.5, imagePlan: IMAGE_PLAN }
+  );
+  assert.deepEqual(scenes.map((scene) => scene.duration), [9, 7]);
+  assert.ok(scenes.every((scene) => Number.isInteger(scene.duration)));
+  const mocked = script.mockScenes(PROPERTY, { sceneCount: 2, duration: 7.2, imagePlan: IMAGE_PLAN });
+  assert.ok(mocked.every((scene) => Number.isInteger(scene.duration) && scene.duration === 8));
+});
+
 test('scopeFocusOptions filters the image array and restores global indexes', () => {
   const indexedPlan = IMAGE_PLAN.map((photo, index) => ({ ...photo, index }));
   const scoped = script.scopeFocusOptions({

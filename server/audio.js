@@ -73,7 +73,7 @@ const round = (value) => Math.round(value * 10) / 10;
 // Pad a narration WAV with silence so the presenter can walk into the room
 // before speaking and settle after the last word. The returned duration is the
 // exact clip length the provider should render.
-function padNarration(buffer, { leadSeconds = 0, tailSeconds = 0, preferredSeconds = 0, maxSeconds = 30 } = {}) {
+function padNarration(buffer, { leadSeconds = 0, tailSeconds = 0, preferredSeconds = 0, maxSeconds = 30, integerSeconds = false } = {}) {
   const parsed = parseWav(buffer);
   if (!parsed) return null;
 
@@ -90,6 +90,9 @@ function padNarration(buffer, { leadSeconds = 0, tailSeconds = 0, preferredSecon
   // Never cut the spoken narration to make room for movement. If the requested
   // clip is longer than the narration, the remainder becomes extra tail.
   let targetSeconds = Math.max(preferred, audioSeconds + lead + tail, 4);
+  // Provider clip durations are whole seconds. Ceil the padded target so the
+  // audio and the requested provider duration always match an integer.
+  if (integerSeconds) targetSeconds = Math.ceil(Math.round(targetSeconds * 100) / 100);
   targetSeconds = Math.min(max, targetSeconds);
   const targetFrames = Math.max(1, Math.round(targetSeconds * sampleRate));
 

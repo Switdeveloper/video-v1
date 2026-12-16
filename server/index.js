@@ -258,6 +258,7 @@ function prepareWalkthroughAudio(ref, { leadSeconds = 0, tailSeconds = 0, durati
     leadSeconds,
     tailSeconds,
     preferredSeconds: duration,
+    integerSeconds: true,
   });
   if (!padded) return null;
 
@@ -1081,7 +1082,10 @@ app.post('/api/video', wrap(async (req, res) => {
   const mode = body.mode === 'reference' ? 'reference' : 'image';
   const audio = body.audio;
   const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 4000) : '';
-  let duration = Math.min(30, Math.max(4, Number(body.duration) || Number(models.duration) || 5));
+  // Every clip duration sent to the provider is a whole number of seconds
+  // (rounded up so narration is never shortened), clamped to 4–30s.
+  const requestedDuration = Number(body.duration) || Number(models.duration) || 5;
+  let duration = Math.min(30, Math.max(4, Math.ceil(Math.round(requestedDuration * 100) / 100)));
   const leadSeconds = Math.min(5, Math.max(0, Number(body.lead) || 0));
   const tailSeconds = Math.min(5, Math.max(0, Number(body.tail) || 0));
   // Rendering resolution: the user's menu choice wins (480p is the default);

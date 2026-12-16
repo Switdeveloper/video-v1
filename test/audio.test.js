@@ -78,6 +78,29 @@ test('padNarration never exceeds the provider clip window', () => {
   assert.equal(result.tailSeconds, 0);
 });
 
+test('padNarration can round the padded clip to a whole second', () => {
+  const result = audio.padNarration(wav(6), {
+    leadSeconds: 1,
+    tailSeconds: 0.6,
+    integerSeconds: true,
+  });
+  assert.ok(result);
+  assert.equal(result.duration, 8, 'clip length is rounded up to a whole second');
+  assert.equal(result.speechSeconds, 6);
+  assert.equal(result.leadSeconds, 1);
+  assert.equal(result.tailSeconds, 1);
+  assert.equal(Math.round(audio.parseWav(result.buffer).duration), 8);
+
+  const preferred = audio.padNarration(wav(5), {
+    leadSeconds: 1,
+    tailSeconds: 0.5,
+    preferredSeconds: 8,
+    integerSeconds: true,
+  });
+  assert.ok(preferred);
+  assert.equal(preferred.duration, 8);
+});
+
 test('padNarration preserves stereo audio and rejects non-WAV input', () => {
   const result = audio.padNarration(wav(4, { channels: 2 }), { leadSeconds: 0.5 });
   assert.ok(result);

@@ -53,6 +53,15 @@ function cleanCategoryName(value) {
     .slice(0, MAX_CATEGORY_NAME_LENGTH);
 }
 
+// Provider clip durations are whole seconds. Round any requested length up
+// (never shorten narration) after removing binary floating-point noise, then
+// keep it inside the 4–30s window.
+function wholeClipSeconds(value, fallback = 8) {
+  const n = Number(value);
+  const seconds = Number.isFinite(n) && n > 0 ? n : Number(fallback) || 8;
+  return clamp(Math.ceil(Math.round(seconds * 100) / 100), 4, 30);
+}
+
 // Saved custom categories are shared workspace settings. Keep them clean,
 // unique (case-insensitive), and never duplicate a built-in room label.
 function normaliseCustomCategories(raw) {
@@ -239,6 +248,14 @@ export default async function render(root, params) {
     project.script.settings.videoStyle = firstCustom ? firstCustom.value : '';
   }
   project.script.settings.instructionCustom = project.script.settings.instructionCustom || '';
+  // Clip durations are sent to the video provider in whole seconds only.
+  project.script.settings.duration = wholeClipSeconds(project.script.settings.duration, 8);
+  project.script.scenes.forEach((scene) => {
+    if (!scene || scene.duration == null || scene.duration === '') return;
+    if (Number.isFinite(Number(scene.duration))) {
+      scene.duration = wholeClipSeconds(scene.duration, project.script.settings.duration);
+    }
+  });
   // Presenter clips carry silent walk-in/walk-out timing around the narration.
   project.script.settings.walkLead = clamp(project.script.settings.walkLead ?? 1, 0, 5);
   project.script.settings.walkTail = clamp(project.script.settings.walkTail ?? 0.6, 0, 5);
@@ -650,7 +667,7 @@ export default async function render(root, params) {
         negatives: sceneNegatives(scene),
         camera: scene.camera || '',
         presenter: sceneIsPresenter(scene),
-        duration: clamp(scene.duration || project.script.settings.duration, 4, 30),
+        duration: wholeClipSeconds(scene.duration || project.script.settings.duration, project.script.settings.duration),
         position: index + 1,
         total: list.length,
         clipLabel: clipPositionLabel(index, list.length),
@@ -747,11 +764,16 @@ export default async function render(root, params) {
       4,
       30
     ));
-    if (!sceneIsPresenter(scene)) return { speech, clip: speech, lead: 0, tail: 0, presenter: false };
+    // Clip duration is always a whole number of seconds for every clip
+    // (presenter walkthrough or b-roll), while narration timing stays precise.
+    if (!sceneIsPresenter(scene)) {
+      const clip = wholeClipSeconds(speech, speech);
+      return { speech, clip, lead: 0, tail: 0, presenter: false };
+    }
 
     const requestedLead = clamp(project.script.settings.walkLead ?? 1, 0, 5);
     const requestedTail = clamp(project.script.settings.walkTail ?? 0.6, 0, 5);
-    const clip = roundOne(clamp(speech + requestedLead + requestedTail, 4, 30));
+    const clip = wholeClipSeconds(speech + requestedLead + requestedTail, speech);
     const room = Math.max(0, clip - speech);
     const lead = roundOne(Math.min(requestedLead, room));
     const tail = roundOne(Math.max(0, room - lead));
@@ -1334,8 +1356,8 @@ export default async function render(root, params) {
         source,
         createdAt: new Date().toISOString(),
       };
-      // Keep the clip duration in the 4–30s provider window and close to the narration.
-      scene.duration = clamp(Math.ceil(duration || scene.duration || 8), 4, 30);
+      // Keep the clip duration a whole number in the 4–30s provider window.
+      scene.duration = wholeClipSeconds(duration || scene.duration, 8);
       await save();
       toast(`Narration saved (${fmtDuration(duration)})`, 'ok');
       paintStepBodyOnly();
@@ -1355,7 +1377,7 @@ export default async function render(root, params) {
       source,
       createdAt: new Date().toISOString(),
     };
-    scene.duration = clamp(Math.ceil(duration || scene.duration || 8), 4, 30);
+    scene.duration = wholeClipSeconds(duration || scene.duration, 8);
     await save();
   }
 
@@ -1608,7 +1630,7 @@ export default async function render(root, params) {
         agent: agent || undefined,
         options: {
           sceneCount: 1,
-          duration: scene.duration || settings.duration,
+          duration: wholeClipSeconds(scene.duration || settings.duration, settings.duration),
           language: settings.language,
           tone: settings.tone,
           style: settings.videoStyle || '',
@@ -1643,7 +1665,7 @@ export default async function render(root, params) {
             pastSummary,
             presenter: sceneIsPresenter(scene),
             presenterVisible: presenterVisibilityOn(),
-            duration: scene.duration || settings.duration,
+            duration: wholeClipSeconds(scene.duration || settings.duration, settings.duration),
             start: scene.start,
             end: scene.end,
             timestamp: scene.timestamp,
@@ -1673,9 +1695,9 @@ export default async function render(root, params) {
         scene.role = next.role || scene.role || '';
         scene.direction = next.direction || scene.direction || '';
         const windowSeconds = scene.end != null && scene.start != null ? scene.end - scene.start : 0;
-        scene.duration = clamp(windowSeconds > 0 ? windowSeconds : (next.duration || scene.duration), 4, 30);
+        scene.duration = wholeClipSeconds(windowSeconds > 0 ? windowSeconds : (next.duration || scene.duration), settings.duration);
       } else {
-        scene.duration = clamp(next.duration || scene.duration, 4, 30);
+        scene.duration = wholeClipSeconds(next.duration || scene.duration, settings.duration);
       }
       if (Number.isInteger(Number(next.photoIndex))) {
         const suggested = clamp(Number(next.photoIndex), 0, Math.max(0, (property.photos || []).length - 1));
@@ -1774,9 +1796,9 @@ export default async function render(root, params) {
           scene.role = generated.role || scene.role || '';
           scene.direction = generated.direction || scene.direction || '';
           const windowSeconds = scene.end != null && scene.start != null ? scene.end - scene.start : 0;
-          scene.duration = clamp(windowSeconds > 0 ? windowSeconds : (generated.duration || scene.duration), 4, 30);
+          scene.duration = wholeClipSeconds(windowSeconds > 0 ? windowSeconds : (generated.duration || scene.duration), settings.duration);
         } else {
-          scene.duration = clamp(generated.duration || scene.duration || settings.duration, 4, 30);
+          scene.duration = wholeClipSeconds(generated.duration || scene.duration || settings.duration, settings.duration);
         }
         const approved = scenePhotoList(scene).filter((i) => plan[i]);
         if (approved.length) {
@@ -1786,7 +1808,7 @@ export default async function render(root, params) {
         }
         scene.model = generated.model || settings.scriptModel || config?.models?.script?.model || scene.model || '';
         if (project.audio[scene.id]) {
-          scene.duration = clamp(Math.ceil(project.audio[scene.id].duration || scene.duration), 4, 30);
+          scene.duration = wholeClipSeconds(project.audio[scene.id].duration || scene.duration, scene.duration);
         }
         written += 1;
         // Persist after every clip so progress survives a later failure,
@@ -2127,7 +2149,7 @@ export default async function render(root, params) {
     const photos = property?.photos || [];
     ensureImageAnalysisRows(photos);
     const total = clamp(Number(count) || Number(project.script.settings.sceneCount) || 6, 1, 12);
-    const secs = clamp(Number(duration) || Number(project.script.settings.duration) || 8, 4, 30);
+    const secs = wholeClipSeconds(duration || project.script.settings.duration, 8);
     const existing = scenes();
     const labelsFor = photos.map((_, index) => propertyPhotoLabel(index));
 
@@ -2660,7 +2682,7 @@ export default async function render(root, params) {
                      <span class="tiny faint">fixed</span>
                    </div>
                    <span class="hint">Each segment’s narration is fitted to its timestamp window, and the whole tour is 30 seconds.</span>`
-                : `<input class="input" type="number" min="4" max="30" value="${esc(settings.duration)}" data-setting="duration" />
+                : `<input class="input" type="number" min="4" max="30" step="1" value="${esc(wholeClipSeconds(settings.duration, 8))}" data-setting="duration" />
                    <span class="hint">Each narration is fitted to ~${Math.round((Number(settings.duration) || 8) * 2.4)} words.</span>`
             }
           </label>
@@ -2835,7 +2857,7 @@ export default async function render(root, params) {
           </label>
           <label class="field">
             <span class="label">Narration length (4–30s)${scene.timestamp ? ' — locked to this timestamped beat' : ''}</span>
-            <input class="input" type="number" min="4" max="30" value="${esc(scene.duration || 8)}" data-scene-field="duration" data-scene-id="${scene.id}" ${scene.timestamp ? 'readonly title="Locked to the timestamped segment window"' : ''} />
+            <input class="input" type="number" min="4" max="30" step="1" value="${esc(wholeClipSeconds(scene.duration || project.script.settings.duration, 8))}" data-scene-field="duration" data-scene-id="${scene.id}" ${scene.timestamp ? 'readonly title="Locked to the timestamped segment window"' : ''} />
             <span class="hint">${scene.timestamp ? `Timestamped segment ${esc(scene.timestamp)} — the narration must fill this window. ${presenter ? `Presenter clip: ${timing.clip}s total with ${timing.lead}s walk-in and ${timing.tail}s tail.` : ''}` : presenter ? `Presenter clip: ${timing.clip}s total with ${timing.lead}s walk-in and ${timing.tail}s tail.` : 'B-roll clip length.'}</span>
           </label>
         </div>
@@ -3162,7 +3184,7 @@ export default async function render(root, params) {
                 </label>
                 <label class="field" style="max-width:138px">
                   <span class="label">Narration secs</span>
-                  <input class="input input-sm" type="number" min="4" max="30" data-clip-field="duration" data-clip-id="${scene.id}" value="${esc(scene.duration || 8)}" />
+                  <input class="input input-sm" type="number" min="4" max="30" step="1" data-clip-field="duration" data-clip-id="${scene.id}" value="${esc(wholeClipSeconds(scene.duration || project.script.settings.duration, 8))}" />
                 </label>
               </div>
               <div class="field">
@@ -3950,7 +3972,10 @@ export default async function render(root, params) {
       if (key === 'videoStyle' || key === 'presenterVisible') return;
       if (['sceneCount', 'duration', 'walkLead', 'walkTail'].includes(key)) value = Number(value);
       if (key === 'sceneCount') value = clamp(value, 1, 12);
-      if (key === 'duration') value = clamp(value, 4, 30);
+      if (key === 'duration') {
+        value = wholeClipSeconds(value, 8);
+        if (setting.value !== '' && !Number.isInteger(Number(setting.value))) setting.value = value;
+      }
       if (['walkLead', 'walkTail'].includes(key)) value = clamp(value, 0, 5);
       project.script.settings[key] = value;
       saveSoon();
@@ -3983,8 +4008,10 @@ export default async function render(root, params) {
       const scene = findScene(clipField.dataset.clipId);
       if (!scene) return;
       const key = clipField.dataset.clipField;
-      if (key === 'duration') scene.duration = clamp(clipField.value, 4, 30);
-      else scene[key] = clipField.value;
+      if (key === 'duration') {
+        scene.duration = wholeClipSeconds(clipField.value, scene.duration || 8);
+        if (clipField.value !== '' && !Number.isInteger(Number(clipField.value))) clipField.value = scene.duration;
+      } else scene[key] = clipField.value;
       const clip = project.clips[scene.id];
       if (clip) {
         clip.stale = true;
@@ -4005,7 +4032,8 @@ export default async function render(root, params) {
         const label = field.parentElement?.querySelector('.switch-label');
         if (label) label.textContent = field.checked ? 'Lip-sync' : 'B-roll';
       } else if (key === 'duration') {
-        scene.duration = clamp(field.value, 4, 30);
+        scene.duration = wholeClipSeconds(field.value, scene.duration || 8);
+        if (field.value !== '' && !Number.isInteger(Number(field.value))) field.value = scene.duration;
       } else {
         scene[key] = field.value;
       }
@@ -4040,7 +4068,7 @@ export default async function render(root, params) {
 
     const durationChange = e.target.closest('[data-setting="duration"]');
     if (durationChange) {
-      const value = clamp(Number(durationChange.value) || 8, 4, 30);
+      const value = wholeClipSeconds(durationChange.value, 8);
       project.script.settings.duration = value;
       if ((project.script.settings.videoStyle || '') !== 'timestamped') {
         scenes().forEach((scene) => { scene.duration = value; });
@@ -4048,6 +4076,30 @@ export default async function render(root, params) {
       state.scriptReview = false;
       await save();
       paint();
+      return;
+    }
+
+    const clipDurationChange = e.target.closest('[data-clip-field="duration"]');
+    if (clipDurationChange) {
+      const scene = findScene(clipDurationChange.dataset.clipId);
+      if (scene) {
+        scene.duration = wholeClipSeconds(clipDurationChange.value, scene.duration || 8);
+        clipDurationChange.value = scene.duration;
+        refreshVideoPrompt(scene);
+        await save();
+      }
+      return;
+    }
+
+    const sceneDurationChange = e.target.closest('[data-scene-field="duration"]');
+    if (sceneDurationChange) {
+      const scene = findScene(sceneDurationChange.dataset.sceneId);
+      if (scene) {
+        scene.duration = wholeClipSeconds(sceneDurationChange.value, scene.duration || 8);
+        sceneDurationChange.value = scene.duration;
+        refreshVideoPrompt(scene);
+        await save();
+      }
       return;
     }
 

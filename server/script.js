@@ -156,7 +156,7 @@ function buildTimestampedPlan(scenePlan = [], imagePlan = []) {
       labels: space.labels,
       photoIndexes: space.photoIndexes,
       photoIndex: space.photoIndexes[0] ?? null,
-      duration: segment.end - segment.start,
+      duration: wholeSeconds(segment.end - segment.start, 8),
       timestamp: timestampLabel(segment.start, segment.end),
       direction,
     };
@@ -477,6 +477,15 @@ function countWords(value) {
   return String(value == null ? '' : value).trim().split(/\s+/).filter(Boolean).length;
 }
 
+// Every scene duration passed to the writer/renderer is a whole number of
+// seconds inside the 4–30s provider window. Round up so narration is never
+// shortened, after stripping binary floating-point noise.
+function wholeSeconds(value, fallback = 8) {
+  const n = Number(value);
+  const seconds = Number.isFinite(n) && n > 0 ? n : Number(fallback) || 8;
+  return Math.min(30, Math.max(4, Math.ceil(Math.round(seconds * 100) / 100)));
+}
+
 // The prompt asks for roughly 2.4 spoken words per second. A tolerance keeps
 // the script natural while still matching the user-defined scene duration.
 function wordBudget(seconds) {
@@ -561,11 +570,13 @@ function enforceNarrationLengths(scenes, { property = {}, style = 'walkthrough',
     // The approved scene plan is authoritative: every scene must fill the
     // duration the user assigned to it, not whatever the model echoed back.
     const plannedSeconds = Number(planned.duration);
-    const seconds = Math.min(30, Math.max(4,
+    const seconds = wholeSeconds(
       (Number.isFinite(plannedSeconds) && plannedSeconds > 0 ? plannedSeconds : 0) ||
       Number(scene.duration) ||
       Number(duration) ||
-      8));
+      8,
+      duration
+    );
     const budget = wordBudget(seconds);
     let narration = clean(scene.narration, 4000);
     if (countWords(narration) > budget.max) narration = trimNarration(narration, budget.max);
@@ -598,7 +609,7 @@ function enforceNarrationLengths(scenes, { property = {}, style = 'walkthrough',
       }
     }
     scene.narration = narration;
-    scene.duration = Math.round(seconds);
+    scene.duration = wholeSeconds(seconds, duration);
     return scene;
   });
 }
@@ -727,7 +738,7 @@ function buildMessages({ property, agent, options = {} }) {
   const previous = focus?.previous && typeof focus.previous === 'object' ? focus.previous : null;
   const next = focus?.next && typeof focus.next === 'object' ? focus.next : null;
   const approvedScenePlan = Array.isArray(options.scenePlan) ? options.scenePlan.slice(0, 12) : [];
-  const duration = Math.min(30, Math.max(4, Number(options.duration) || 8));
+  const duration = wholeSeconds(options.duration, 8);
   const language = clean(options.language, 40) || 'English';
   const tone = clean(options.tone, 200) || 'warm, confident, conversational luxury real-estate host';
   // A user-created style supplies its own designated prompt; it overrides the
@@ -828,7 +839,7 @@ function buildMessages({ property, agent, options = {} }) {
         || (focus.clipLabel ? clean(focus.clipLabel, 60) : '');
       const room = clean(focus.room, 80) || 'this space';
       return [
-        `TARGET CLIP — Clip ${focusPosition || 1}${total ? ` of ${total}` : ''}${label ? ` — ${label}` : ''} — ${room} — categories: ${focusCategories.join(', ') || 'none'} — references (identify every one individually): ${focusRefs.join('; ') || 'none'}${focusImportant ? ` — must-show details: ${clean(focusImportant, 600)}` : ''}${cleanDetails(focus.negatives, 600) ? ` — negatives: ${cleanDetails(focus.negatives, 600)}` : ''} — duration: ${Number(focus.duration) || duration}s`,
+        `TARGET CLIP — Clip ${focusPosition || 1}${total ? ` of ${total}` : ''}${label ? ` — ${label}` : ''} — ${room} — categories: ${focusCategories.join(', ') || 'none'} — references (identify every one individually): ${focusRefs.join('; ') || 'none'}${focusImportant ? ` — must-show details: ${clean(focusImportant, 600)}` : ''}${cleanDetails(focus.negatives, 600) ? ` — negatives: ${cleanDetails(focus.negatives, 600)}` : ''} — duration: ${wholeSeconds(focus.duration, duration)}s`,
       ];
     }
     if (scenePlan.length) {
@@ -850,7 +861,7 @@ function buildMessages({ property, agent, options = {} }) {
           important ? `must-show details: ${clean(important, 400)}` : '',
           cleanDetails(scene.negatives, 400) ? `negatives: ${cleanDetails(scene.negatives, 400)}` : '',
           prevRoom ? `continues from: ${prevRoom}` : '',
-          `duration: ${Math.min(30, Math.max(4, Number(scene.duration) || duration))}s`,
+          `duration: ${wholeSeconds(scene.duration, duration)}s`,
         ];
         return bits.filter(Boolean).join(' — ');
       });
@@ -927,7 +938,7 @@ function buildMessages({ property, agent, options = {} }) {
   const sceneBrief = scenePlan.length
     ? `APPROVED SCENE PLAN (follow this exactly — one output scene per row):\n${scenePlan
         .map((scene, index) => {
-          const seconds = Math.min(30, Math.max(4, Number(scene.duration) || duration));
+          const seconds = wholeSeconds(scene.duration, duration);
           const budget = wordBudget(seconds);
           const categories = entryCategories(scene, imagePlan);
           const indexes = attachedEntryIndexes(scene);
@@ -1126,7 +1137,7 @@ function normalizeScenes(payload, { sceneCount = 6, duration = 8, imagePlan = []
           cleanDetails(scene?.negatives ?? scene?.negative ?? scene?.negativePrompt ?? scene?.avoid, 1200) ||
           DEFAULT_NEGATIVE_PROMPT,
         camera: cleanCamera(scene?.camera ?? scene?.shot ?? scene?.cameraMove) || 'slow dolly-in',
-        duration: Math.min(30, Math.max(4, Number(scene?.duration) || Number(duration) || 8)),
+        duration: wholeSeconds(scene?.duration, duration),
         start,
         end,
         timestamp,
@@ -1193,7 +1204,7 @@ function mockScenes(property = {}, { sceneCount = 6, duration = 8, imagePlan = [
       important: [room, feature].map((value) => clean(value, 80)).filter(Boolean).join('; '),
       negatives: DEFAULT_NEGATIVE_PROMPT,
       camera: index === 0 ? 'continuous establishing glide' : 'continuous glide from the previous space',
-      duration: Math.min(30, Math.max(4, Number(duration) || 8)),
+      duration: wholeSeconds(duration, 8),
     };
   });
 }
@@ -1225,7 +1236,7 @@ function applyFocus(scenes, focus, imagePlan) {
     scene.photoLabel = clean(imagePlan[scene.photoIndex]?.label || imagePlan[scene.photoIndex]?.category, 80) || scene.photoLabel;
   }
   const focusSeconds = Number(focus.duration);
-  if (Number.isFinite(focusSeconds) && focusSeconds > 0) scene.duration = Math.min(30, Math.max(4, focusSeconds));
+  if (Number.isFinite(focusSeconds) && focusSeconds > 0) scene.duration = wholeSeconds(focusSeconds, scene.duration);
 
   // The timestamped cut keeps each regenerated scene on its original beat,
   // camera path and visual action so the 30-second sequence stays in sync.
@@ -1284,7 +1295,7 @@ function applyTimestampedPlan(scenes, plan, { property = {}, imagePlan = [] } = 
   if (!Array.isArray(plan) || !plan.length) return scenes;
   const fallback = mockScenes(property, {
     sceneCount: plan.length,
-    duration: plan[0]?.duration || 8,
+    duration: wholeSeconds(plan[0]?.duration, 8),
     imagePlan,
     style: 'timestamped',
   });
@@ -1301,7 +1312,7 @@ function applyTimestampedPlan(scenes, plan, { property = {}, imagePlan = [] } = 
       base.photoIndex = segment.photoIndex;
       base.photoIndexes = [segment.photoIndex];
     }
-    base.duration = segment.duration;
+    base.duration = wholeSeconds(segment.duration, base.duration);
     base.start = segment.start;
     base.end = segment.end;
     base.timestamp = segment.timestamp;
@@ -1414,7 +1425,7 @@ function sequentialPlanRows(options = {}, imagePlan = []) {
   return [...groups.values()].slice(0, count).map((group) => ({
     ...group,
     photoIndex: group.photoIndexes[0] ?? null,
-    duration: options.duration,
+    duration: wholeSeconds(options.duration, 8),
   }));
 }
 
@@ -1493,7 +1504,7 @@ function scopeFocusOptions(options = {}) {
     negatives: cleanDetails(focus.negatives, 1200),
     camera: cleanCamera(focus.camera),
     presenter: focus.presenter,
-    duration: focus.duration,
+    duration: wholeSeconds(focus.duration, options.duration),
     start: focus.start,
     end: focus.end,
     timestamp: clean(focus.timestamp, 40),
@@ -1549,7 +1560,7 @@ async function generateScript({ property, agent, options = {} }) {
   const imagePlan = Array.isArray(options.imagePlan) ? options.imagePlan.slice(0, 32) : [];
   const focus = options.focus || null;
   const approvedScenePlan = Array.isArray(options.scenePlan) ? options.scenePlan.slice(0, 12) : [];
-  const duration = Math.min(30, Math.max(4, Number(options.duration) || 8));
+  const duration = wholeSeconds(options.duration, 8);
   // Default styles are disabled: generation always runs as the user's
   // custom style (options.styleGuide), never a built-in preset.
   const styleKey = 'custom';
@@ -1559,7 +1570,7 @@ async function generateScript({ property, agent, options = {} }) {
   const timestampedPlan = timestamped && !focus ? buildTimestampedPlan(approvedScenePlan, imagePlan) : null;
   const scenePlan = timestampedPlan || approvedScenePlan;
   const sceneCount = scenePlan.length || Math.min(12, Math.max(1, Number(options.sceneCount) || 6));
-  const focusDuration = focus ? Math.min(30, Math.max(4, Number(focus.duration) || duration)) : duration;
+  const focusDuration = focus ? wholeSeconds(focus.duration, duration) : duration;
 
   // NO MOCK MODE for script generation: there is no local/fake fallback.
   // Every clip is written by the live script model, one clip at a time, and
@@ -1720,7 +1731,7 @@ async function generateScriptSequential({ property, agent, options = {}, onEvent
       references,
       presenter: row.presenter,
       presenterVisible: options.presenterVisible !== false && row.presenterVisible !== false,
-      duration: Math.min(30, Math.max(4, Number(row.duration) || Number(options.duration) || 8)),
+      duration: wholeSeconds(row.duration, options.duration),
       start: row.start,
       end: row.end,
       timestamp: clean(row.timestamp, 40),
@@ -1769,7 +1780,7 @@ async function generateScriptSequential({ property, agent, options = {}, onEvent
         options: {
           ...options,
           sceneCount: 1,
-          duration: focus.duration,
+          duration: wholeSeconds(focus.duration, options.duration),
           sequential: true,
           imagePlan: filteredImagePlan,
           scenePlan: [scopedRow],
