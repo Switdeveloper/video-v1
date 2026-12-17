@@ -55,12 +55,39 @@ function cleanCategoryName(value) {
 
 // Provider clip durations are whole seconds. Round any requested length up
 // (never shorten narration) after removing binary floating-point noise, then
-// keep it inside the 4–30s window.
+// keep it inside the legacy 4–30s window.
 function wholeClipSeconds(value, fallback = 8) {
   const n = Number(value);
   const seconds = Number.isFinite(n) && n > 0 ? n : Number(fallback) || 8;
   return clamp(Math.ceil(Math.round(seconds * 100) / 100), 4, 30);
 }
+
+// Sub-clips are locked to the 5–8 whole-second anchor-pair window. The total
+// rendered clip (including presenter walk-in/tail) always lives in this range.
+const SUB_CLIP_MIN_SECONDS = 5;
+const SUB_CLIP_MAX_SECONDS = 8;
+const SUB_CLIP_DEFAULT_SECONDS = 5;
+
+function wholeSubclipSeconds(value, fallback = SUB_CLIP_DEFAULT_SECONDS) {
+  const n = Number(value);
+  const seconds = Number.isFinite(n) && n > 0 ? n : Number(fallback) || SUB_CLIP_DEFAULT_SECONDS;
+  return clamp(Math.ceil(Math.round(seconds * 100) / 100), SUB_CLIP_MIN_SECONDS, SUB_CLIP_MAX_SECONDS);
+}
+
+// Null-safe property photo anchor parser. Never coerce null/'' to 0.
+function anchorIndex(value) {
+  if (value == null || value === '') return null;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 0 ? n : null;
+}
+
+// Rendered if /api/config is unreachable. The live server copy in
+// config.models.script.systemInstruction.default is always preferred.
+const DEFAULT_SYSTEM_INSTRUCTION_FALLBACK =
+  'You are a senior real-estate walkthrough director and scriptwriter working across many properties and presenters. Each request is ONE 5–8 second sub-clip built from a START and END anchor image pair. Use one stabilized camera motion (slow forward glide or gentle pan) from the start geometry into the end perspective, preserve exact architecture, furniture, lighting and presenter identity, never warp or invent elements, and write only the requested JSON.';
+
+const MANDATORY_GUARDRAILS_FALLBACK =
+  'MANDATORY GUARDRAILS: the attached property photos are the only source of truth; never invent or stage anything; keep geometry and presenter identity exact; no on-screen text, logos or crew; every sub-clip must meet its narration word budget; continue sequentially without reversing or retracing.';
 
 // Saved custom categories are shared workspace settings. Keep them clean,
 // unique (case-insensitive), and never duplicate a built-in room label.
@@ -248,12 +275,19 @@ export default async function render(root, params) {
     project.script.settings.videoStyle = firstCustom ? firstCustom.value : '';
   }
   project.script.settings.instructionCustom = project.script.settings.instructionCustom || '';
-  // Clip durations are sent to the video provider in whole seconds only.
-  project.script.settings.duration = wholeClipSeconds(project.script.settings.duration, 8);
+  // System instruction: built-in default or a shared custom override. The
+  // shared workspace setting wins (like custom categories/styles) so switching
+  // it in one project applies to every project; mandatory guardrails are always
+  // appended by the server.
+  project.script.settings.systemInstructionMode =
+    prefs.systemInstructionMode === 'custom' ? 'custom' : 'default';
+  project.script.settings.systemInstructionCustom = String(prefs.systemInstructionCustom || '');
+  // Sub-clip durations are whole seconds locked to the 5–8s anchor-pair window.
+  project.script.settings.duration = wholeSubclipSeconds(project.script.settings.duration, SUB_CLIP_DEFAULT_SECONDS);
   project.script.scenes.forEach((scene) => {
     if (!scene || scene.duration == null || scene.duration === '') return;
     if (Number.isFinite(Number(scene.duration))) {
-      scene.duration = wholeClipSeconds(scene.duration, project.script.settings.duration);
+      scene.duration = wholeSubclipSeconds(scene.duration, project.script.settings.duration);
     }
   });
   // Presenter clips carry silent walk-in/walk-out timing around the narration.
@@ -300,6 +334,8 @@ export default async function render(root, params) {
     writingClip: null,
     // Human-readable stage for the live progress banner on the Script step.
     scriptStatus: '',
+    systemInstructionTimer: null,
+    systemInstructionDraft: String(project.script.settings.systemInstructionCustom || ''),
   };
 
   project.imageAnalysis = project.imageAnalysis && typeof project.imageAnalysis === 'object' ? project.imageAnalysis : null;
@@ -336,6 +372,264 @@ export default async function render(root, params) {
     const el = root.querySelector('[data-save-state]');
     if (el) el.textContent = 'Saving…';
   };
+
+  // ── Anchor-paired sub-clip model ─────────────────────────────────────
+  // Each scene owns one or more sequential sub-clips derived from its
+  // reference images: 1 image → one hold clip, N images → N−1 pairs
+  // (img1→img2, img2→img3, …). Every sub-clip has explicit start/end anchors,
+  // a 5–8s whole-second duration and its own narration/visual direction.
+  // Important details, negatives, camera, presenter and model stay scene-wide
+  // so editing them once applies to every sub-clip in that scene.
+  function subclipPairsForPhotos(list) {
+    const unique = [...new Set((Array.isArray(list) ? list : []).map(Number).filter((n) => Number.isInteger(n) && n >= 0))];
+    if (!unique.length) return [[null, null]];
+    if (unique.length === 1) return [[unique[0], unique[0]]];
+    return unique.slice(0, -1).map((start, index) => [start, unique[index + 1]]);
+  }
+
+  function makeSubclip(scene, startPhotoIndex, endPhotoIndex) {
+    const settings = project.script.settings || {};
+    const start = startPhotoIndex != null && Number.isInteger(Number(startPhotoIndex)) ? Number(startPhotoIndex) : null;
+    const end = endPhotoIndex != null && Number.isInteger(Number(endPhotoIndex)) ? Number(endPhotoIndex) : null;
+    return {
+      id: uid(),
+      startPhotoIndex: start,
+      endPhotoIndex: end,
+      duration: wholeSubclipSeconds(scene?.duration ?? settings.duration, settings.duration || SUB_CLIP_DEFAULT_SECONDS),
+      narration: '',
+      visualPrompt: '',
+    };
+  }
+
+  function normalizeSubclip(scene, sub) {
+    if (!sub || typeof sub !== 'object') return makeSubclip(scene, null, null);
+    if (!sub.id) sub.id = uid();
+    sub.startPhotoIndex = anchorIndex(sub.startPhotoIndex);
+    sub.endPhotoIndex = anchorIndex(sub.endPhotoIndex);
+    const settings = project.script.settings || {};
+    sub.duration = wholeSubclipSeconds(sub.duration ?? scene?.duration ?? settings.duration, settings.duration || SUB_CLIP_DEFAULT_SECONDS);
+    if (typeof sub.narration !== 'string') sub.narration = '';
+    if (typeof sub.visualPrompt !== 'string') sub.visualPrompt = '';
+    // Scene-wide fields live on the scene, never duplicated on the sub-clip.
+    delete sub.important;
+    delete sub.negatives;
+    delete sub.camera;
+    delete sub.presenter;
+    delete sub.model;
+    delete sub.startReference;
+    delete sub.endReference;
+    return sub;
+  }
+
+  function syncSceneNarration(scene) {
+    if (!scene || !Array.isArray(scene.subclips)) return;
+    scene.narration = scene.subclips
+      .map((sub) => String(sub?.narration || '').trim())
+      .filter(Boolean)
+      .join(' ');
+  }
+
+  // Existing rendered clips and narration audio were keyed by scene id.
+  // Move them onto the scene's first sub-clip so no old work is lost.
+  function migrateLegacyClipKeys(scene) {
+    const first = Array.isArray(scene?.subclips) ? scene.subclips[0] : null;
+    if (!scene || !first) return;
+    if (project.clips && project.clips[scene.id]) {
+      if (!project.clips[first.id]) project.clips[first.id] = project.clips[scene.id];
+      delete project.clips[scene.id];
+    }
+    if (project.audio && project.audio[scene.id]) {
+      if (!project.audio[first.id]) project.audio[first.id] = project.audio[scene.id];
+      delete project.audio[scene.id];
+    }
+  }
+
+  function syncSceneSubclips(scene, { forceSequential = false } = {}) {
+    if (!scene) return [];
+    const photos = currentProperty()?.photos || [];
+    const list = [...new Set(scenePhotoList(scene).filter((i) => !photos.length || photos[i] != null))];
+    const source = list.length
+      ? list
+      : (scene.photoIndex != null && Number.isInteger(Number(scene.photoIndex)) ? [Number(scene.photoIndex)] : []);
+    const pairs = subclipPairsForPhotos(source);
+    const existing = (Array.isArray(scene.subclips) ? scene.subclips : []).filter((s) => s && typeof s === 'object');
+    const pairMatches = (sub, pair) => anchorIndex(sub.startPhotoIndex) === pair[0] && anchorIndex(sub.endPhotoIndex) === pair[1];
+    const anchorsValid = existing.length === pairs.length
+      && existing.every((s, index) => pairMatches(s, pairs[index]));
+    let next;
+    if (!forceSequential && existing.length && anchorsValid) {
+      next = existing.map((s) => normalizeSubclip(scene, s));
+    } else {
+      const used = new Set();
+      next = pairs.map(([start, end], index) => {
+        let match = existing.find((s) => !used.has(s) && pairMatches(s, [start, end])) || null;
+        // Same number of sub-clips at this position: keep its text and id,
+        // updating the anchors to the new sequential pair.
+        if (!match && existing.length === pairs.length && existing[index] && !used.has(existing[index])) {
+          match = existing[index];
+        }
+        if (match) used.add(match);
+        const chosen = match ? normalizeSubclip(scene, match) : makeSubclip(scene, start, end);
+        const changed = chosen.startPhotoIndex !== start || chosen.endPhotoIndex !== end;
+        chosen.startPhotoIndex = start;
+        chosen.endPhotoIndex = end;
+        // Anchor changed — an old rendered clip for this sub-clip is invalid.
+        if (changed && chosen.id && project.clips?.[chosen.id]) delete project.clips[chosen.id];
+        return chosen;
+      });
+    }
+    const seen = new Set();
+    next.forEach((sub) => {
+      if (seen.has(sub.id)) sub.id = uid();
+      seen.add(sub.id);
+    });
+    const nextIds = new Set(next.map((s) => s.id));
+    existing.forEach((old) => {
+      if (old?.id && !nextIds.has(old.id)) {
+        if (project.clips) delete project.clips[old.id];
+        if (project.audio) delete project.audio[old.id];
+      }
+    });
+    scene.subclips = next;
+    syncSceneNarration(scene);
+    if (next[0]) scene.duration = wholeSubclipSeconds(next[0].duration, project.script.settings.duration);
+    return next;
+  }
+
+  function migrateSceneSubclips(scene) {
+    if (!scene || typeof scene !== 'object') return scene;
+    const settings = project.script.settings || {};
+    const existing = (Array.isArray(scene.subclips) ? scene.subclips : []).filter((s) => s && typeof s === 'object');
+    if (existing.length) {
+      scene.subclips = existing.map((s) => normalizeSubclip(scene, s));
+      const photos = currentProperty()?.photos || [];
+      const approved = new Set(scenePhotoList(scene));
+      const valid = scene.subclips.every((s) => {
+        const start = anchorIndex(s.startPhotoIndex);
+        const end = anchorIndex(s.endPhotoIndex);
+        return start != null && end != null
+          && approved.has(start) && approved.has(end)
+          && (!photos.length || (photos[start] != null && photos[end] != null));
+      });
+      if (!valid) syncSceneSubclips(scene);
+      migrateLegacyClipKeys(scene);
+      syncSceneNarration(scene);
+      return scene;
+    }
+    const list = scenePhotoList(scene);
+    const source = list.length ? list : (scene.photoIndex != null ? [Number(scene.photoIndex)] : []);
+    const pairs = subclipPairsForPhotos(source);
+    const legacyNarration = String(scene.narration || '');
+    const legacyVisual = String(scene.visualPrompt || '');
+    const legacyDuration = wholeSubclipSeconds(scene.duration ?? settings.duration, settings.duration || SUB_CLIP_DEFAULT_SECONDS);
+    scene.subclips = pairs.map(([start, end], index) => {
+      const sub = makeSubclip(scene, start, end);
+      sub.duration = legacyDuration;
+      if (index === 0) {
+        sub.narration = legacyNarration;
+        sub.visualPrompt = legacyVisual;
+      }
+      return normalizeSubclip(scene, sub);
+    });
+    migrateLegacyClipKeys(scene);
+    syncSceneNarration(scene);
+    if (scene.subclips[0]) scene.duration = scene.subclips[0].duration;
+    return scene;
+  }
+
+  function sceneSubclips(scene) {
+    if (!scene) return [];
+    if (!Array.isArray(scene.subclips) || !scene.subclips.length) migrateSceneSubclips(scene);
+    return Array.isArray(scene.subclips) ? scene.subclips : [];
+  }
+
+  function allSubclips() {
+    const sceneList = scenes();
+    const flat = [];
+    sceneList.forEach((scene, sceneIndex) => {
+      const subs = sceneSubclips(scene);
+      subs.forEach((sub, subIndex) => {
+        flat.push({
+          scene,
+          sub,
+          id: sub.id,
+          sceneId: scene.id,
+          sceneIndex,
+          subIndex,
+          sceneTotal: sceneList.length,
+          subTotal: subs.length,
+        });
+      });
+    });
+    const total = flat.length;
+    return flat.map((entry, index) => ({ ...entry, flatIndex: index, flatTotal: total }));
+  }
+
+  function findSubclipEntry(subclipId) {
+    if (!subclipId) return null;
+    return allSubclips().find((entry) => entry.id === subclipId) || null;
+  }
+
+  // Resolve a clip target id. New ids are sub-clip ids; a legacy scene id
+  // falls back to that scene's first sub-clip so old handlers keep working.
+  function findClipEntry(id) {
+    if (!id) return null;
+    const direct = findSubclipEntry(id);
+    if (direct) return direct;
+    const scene = findScene(id);
+    if (!scene) return null;
+    const first = sceneSubclips(scene)[0];
+    return first ? findSubclipEntry(first.id) : null;
+  }
+
+  function subclipIsPresenter(scene) {
+    return sceneIsPresenter(scene);
+  }
+
+  // The exact room photos attached to a sub-clip's renderer payload: its
+  // START and END anchors (deduplicated for a one-image hold clip). Both
+  // anchors reach the writer and renderer, presenter portrait aside.
+  function attachedSubclipIndexes(scene, sub) {
+    if (!sub) return [];
+    const photos = currentProperty()?.photos || [];
+    const approved = new Set(scenePhotoList(scene));
+    const raw = [sub.startPhotoIndex, sub.endPhotoIndex]
+      .map((value) => anchorIndex(value))
+      .filter((n) => n != null
+        && (!photos.length || photos[n] != null)
+        && approved.has(n));
+    return [...new Set(raw)].slice(0, 2);
+  }
+
+  // Human-readable anchor pair for a sub-clip, e.g.
+  // "Image 2 — Kitchen → Image 3 — Living room" or a one-image hold.
+  function subclipAnchorPair(scene, sub) {
+    if (!scene || !sub) return '';
+    const start = Number.isInteger(Number(sub.startPhotoIndex)) && sub.startPhotoIndex !== null && sub.startPhotoIndex !== ''
+      ? propertyPhotoTitle(sub.startPhotoIndex)
+      : 'No start anchor';
+    const end = Number.isInteger(Number(sub.endPhotoIndex)) && sub.endPhotoIndex !== null && sub.endPhotoIndex !== ''
+      ? propertyPhotoTitle(sub.endPhotoIndex)
+      : 'No end anchor';
+    if (start === end) return `${start} · single-image hold`;
+    return `${start} → ${end}`;
+  }
+
+  function subclipAnchorRefs(scene, sub) {
+    const start = Number.isInteger(Number(sub?.startPhotoIndex)) && sub.startPhotoIndex !== null && sub.startPhotoIndex !== ''
+      ? propertyPhotoTitle(sub.startPhotoIndex)
+      : '';
+    const end = Number.isInteger(Number(sub?.endPhotoIndex)) && sub.endPhotoIndex !== null && sub.endPhotoIndex !== ''
+      ? propertyPhotoTitle(sub.endPhotoIndex)
+      : '';
+    return { start, end };
+  }
+
+  // Migrate every existing scene to the anchor-paired sub-clip model on load.
+  // Legacy narration/visual direction and any rendered clip/narration audio
+  // are preserved on the first sub-clip; additional sequential pairs start
+  // ready for script generation.
+  project.script.scenes.forEach((scene) => migrateSceneSubclips(scene));
 
   // ── Image analysis helpers ───────────────────────────────────────────
   // The property record embeds every photo as a data URL. Strip them from
@@ -548,6 +842,50 @@ export default async function render(root, params) {
     return refs;
   }
 
+  // The primary image for a sub-clip: presenter portrait for lip-sync clips,
+  // otherwise the START anchor (the clip begins on that image).
+  async function imageForSubclip(scene, sub) {
+    const presenter = subclipIsPresenter(scene, sub);
+    const agent = currentAgent();
+    if (presenter && agent?.image) {
+      return ensureUpload(`agent:${agent.id}`, agent.image, `presenter-${safeFileName(agent.name)}.jpg`);
+    }
+    const index = attachedSubclipIndexes(scene, sub)[0];
+    const photos = currentProperty()?.photos || [];
+    if (index != null && photos[index]) {
+      return ensureUpload(
+        `property:${project.propertyId}:photo-${index}`,
+        photos[index],
+        `subclip-${String(sub.id || 'clip').slice(0, 6)}-anchor-${index}.jpg`
+      );
+    }
+    throw new Error('This sub-clip has no approved anchor images. Choose its start and end images first.');
+  }
+
+  // Exact reference order for one sub-clip: presenter portrait first (when
+  // on camera), then the START anchor, then the END anchor. A one-image hold
+  // clip sends that image once.
+  async function referenceImagesForSubclip(scene, sub) {
+    const presenter = subclipIsPresenter(scene, sub);
+    const agent = currentAgent();
+    const refs = [];
+    if (presenter && agent?.image) {
+      refs.push(await ensureUpload(`agent:${agent.id}`, agent.image, `presenter-${safeFileName(agent.name)}.jpg`));
+    }
+    const photos = currentProperty()?.photos || [];
+    for (const index of attachedSubclipIndexes(scene, sub)) {
+      refs.push(await ensureUpload(
+        `property:${project.propertyId}:photo-${index}`,
+        photos[index],
+        `subclip-${String(sub.id || 'clip').slice(0, 6)}-anchor-${index}.jpg`
+      ));
+    }
+    if (!refs.length) {
+      throw new Error('This sub-clip has no approved anchor images. Choose its start and end images first.');
+    }
+    return refs;
+  }
+
   function imagePlan() {
     const property = currentProperty();
     const photos = property?.photos || [];
@@ -616,9 +954,8 @@ export default async function render(root, params) {
     return `<span class="chip clip-position-chip" data-clip-position="${esc(label)}" title="${esc(label)} — clip ${Number(index) + 1} of ${Number(total)}">${icon(iconName)} ${esc(label)}</span>`;
   }
 
-  // Full context for one scene as sent to the script writer: every approved
-  // reference identified individually, every category, must-show details,
-  // negatives, camera and a plain summary of what the scene already shows.
+  // Full context for one legacy scene (kept for compatibility) as sent to the
+  // script writer: every attached reference identified individually.
   function scriptSceneContext(item) {
     if (!item) return null;
     const indexes = attachedRoomIndexes(item);
@@ -648,33 +985,103 @@ export default async function render(root, params) {
     };
   }
 
-  // Approved plan for EVERY clip (references + categories + details), each
-  // labelled START/END, exactly as the script writer must receive it.
+  // Context for one anchor-paired sub-clip. Used for past/previous/next
+  // continuity entries and for single-sub-clip regeneration, so every beat
+  // stays scoped to its own START/END anchors.
+  function subclipContext(scene, sub, overrides = {}) {
+    if (!scene || !sub) return null;
+    const indexes = attachedSubclipIndexes(scene, sub);
+    const refs = subclipAnchorRefs(scene, sub);
+    const narration = String((overrides.narration !== undefined ? overrides.narration : sub.narration) || '');
+    return {
+      id: sub.id,
+      subclipId: sub.id,
+      sceneId: scene.id,
+      room: scene.room,
+      narration,
+      summary: narration ? narration.trim().slice(0, 500) : '',
+      visualPrompt: (overrides.visualPrompt !== undefined ? overrides.visualPrompt : sub.visualPrompt) || '',
+      important: scene.important || '',
+      negatives: sceneNegatives(scene),
+      camera: scene.camera || '',
+      duration: wholeSubclipSeconds(sub.duration ?? scene.duration ?? project.script.settings.duration, project.script.settings.duration),
+      start: scene.start,
+      end: scene.end,
+      timestamp: scene.timestamp,
+      role: scene.role,
+      direction: scene.direction,
+      photoIndex: indexes[0] ?? null,
+      photoIndexes: indexes,
+      startPhotoIndex: sub.startPhotoIndex,
+      endPhotoIndex: sub.endPhotoIndex,
+      startReference: refs.start,
+      endReference: refs.end,
+      labels: indexes.map((i) => propertyPhotoLabel(i)),
+      categories: sceneCategories(indexes),
+      references: indexes.map((i) => propertyPhotoTitle(i)),
+      presenter: subclipIsPresenter(scene, sub),
+      model: scene.model || '',
+      ...overrides,
+    };
+  }
+
+  // Approved plan for EVERY scene with nested anchor-paired sub-clips. The
+  // server expands this into one flat row per sub-clip (START/END anchors,
+  // 5–8s duration, categories, references, details) so the writer receives
+  // exactly one clip per anchor pair, in walkthrough order.
   function fullScenePlanForScript() {
     const list = scenes();
+    const settings = project.script.settings || {};
     return list.map((scene, index) => {
-      // Only the images actually attached to this clip's renderer payload may
-      // reach the script writer. The UI may show the full approved group, but
-      // the writer and the renderer share this exact subset.
-      const indexes = attachedRoomIndexes(scene);
+      const subs = sceneSubclips(scene);
+      const approved = sceneRoomIndexes(scene);
+      const sceneDuration = wholeSubclipSeconds(subs[0]?.duration ?? scene.duration ?? settings.duration, settings.duration);
       return {
         id: scene.id,
         room: scene.room,
-        photoIndex: indexes[0] != null ? indexes[0] : (scene.photoIndex ?? null),
-        photoIndexes: indexes,
-        labels: indexes.map((i) => propertyPhotoLabel(i)),
-        categories: sceneCategories(indexes),
-        references: indexes.map((i) => propertyPhotoTitle(i)),
+        photoIndex: approved[0] ?? scene.photoIndex ?? null,
+        photoIndexes: approved,
+        labels: approved.map((i) => propertyPhotoLabel(i)),
+        categories: sceneCategories(approved),
+        references: approved.map((i) => propertyPhotoTitle(i)),
         important: scene.important || '',
         negatives: sceneNegatives(scene),
         camera: scene.camera || '',
         presenter: sceneIsPresenter(scene),
-        duration: wholeClipSeconds(scene.duration || project.script.settings.duration, project.script.settings.duration),
+        duration: sceneDuration,
+        start: scene.start,
+        end: scene.end,
+        timestamp: scene.timestamp,
+        role: scene.role,
+        direction: scene.direction,
         position: index + 1,
         total: list.length,
         clipLabel: clipPositionLabel(index, list.length),
         isStart: index === 0,
         isEnd: index === list.length - 1,
+        subclips: subs.map((sub) => {
+          const indexes = attachedSubclipIndexes(scene, sub);
+          const refs = subclipAnchorRefs(scene, sub);
+          return {
+            id: sub.id,
+            subclipId: sub.id,
+            startPhotoIndex: sub.startPhotoIndex,
+            endPhotoIndex: sub.endPhotoIndex,
+            startReference: refs.start,
+            endReference: refs.end,
+            duration: wholeSubclipSeconds(sub.duration ?? sceneDuration, settings.duration),
+            narration: sub.narration || '',
+            visualPrompt: sub.visualPrompt || '',
+            presenter: subclipIsPresenter(scene, sub),
+            important: scene.important || '',
+            negatives: sceneNegatives(scene),
+            camera: scene.camera || '',
+            photoIndexes: indexes,
+            labels: indexes.map((i) => propertyPhotoLabel(i)),
+            categories: sceneCategories(indexes),
+            references: indexes.map((i) => propertyPhotoTitle(i)),
+          };
+        }),
       };
     });
   }
@@ -726,6 +1133,31 @@ export default async function render(root, params) {
     return config?.models?.script?.continuity || CONTINUITY_FALLBACK;
   }
 
+  // Active multi-property/multi-presenter system instruction: the built-in
+  // default or the saved custom override. Mandatory guardrails are always
+  // appended by the server, whichever mode is active.
+  function systemInstructionInfo() {
+    const settings = project.script.settings || {};
+    const builtin = config?.models?.script?.systemInstruction?.default || DEFAULT_SYSTEM_INSTRUCTION_FALLBACK;
+    const guardrails = config?.models?.script?.systemInstruction?.guardrails || MANDATORY_GUARDRAILS_FALLBACK;
+    const custom = String(settings.systemInstructionCustom || '').trim();
+    const mode = settings.systemInstructionMode === 'custom' ? 'custom' : 'default';
+    const usingCustom = mode === 'custom' && Boolean(custom);
+    return {
+      mode,
+      builtin,
+      guardrails,
+      custom,
+      usingCustom,
+      active: usingCustom ? custom : builtin,
+      limits: config?.models?.script?.subclips || {
+        minSeconds: SUB_CLIP_MIN_SECONDS,
+        maxSeconds: SUB_CLIP_MAX_SECONDS,
+        defaultSeconds: SUB_CLIP_DEFAULT_SECONDS,
+      },
+    };
+  }
+
   function defaultNegatives() {
     return config?.models?.script?.negativePrompt || NEGATIVE_PROMPT_FALLBACK;
   }
@@ -751,28 +1183,46 @@ export default async function render(root, params) {
 
   // Narration length and rendered clip length are different for presenter
   // scenes: the presenter needs a silent walk-in before speaking and a short
-  // tail to settle afterwards. Keep both values in one place so the script,
-  // Voice step, clip cards and export agree.
-  function walkTiming(scene) {
-    // A timestamped beat fixes the spoken window it must fill (e.g. 10s for
-    // the slow pan). Keep narration, clip buttons and export on that window.
+  // tail to settle afterwards. Sub-clips lock the TOTAL rendered clip to 5–8
+  // whole seconds; the presenter lead/tail live INSIDE that window and the
+  // narration fills the remaining speech seconds. This matches the server's
+  // subclipSpeechSeconds() budget exactly.
+  function walkTiming(scene, sub = null) {
+    if (sub) {
+      const settings = project.script.settings || {};
+      const clip = wholeSubclipSeconds(sub.duration ?? scene?.duration ?? settings.duration, settings.duration || SUB_CLIP_DEFAULT_SECONDS);
+      if (!subclipIsPresenter(scene, sub)) {
+        return { speech: clip, clip, lead: 0, tail: 0, presenter: false };
+      }
+      const requestedLead = clamp(settings.walkLead ?? 1, 0, 5);
+      const requestedTail = clamp(settings.walkTail ?? 0.6, 0, 5);
+      const maxPad = Math.max(0, clip - 2);
+      const appliedLead = Math.min(requestedLead, maxPad);
+      const appliedTail = Math.min(requestedTail, Math.max(0, maxPad - appliedLead));
+      const speech = roundOne(Math.max(2, clip - appliedLead - appliedTail));
+      return {
+        speech,
+        clip,
+        lead: roundOne(appliedLead),
+        tail: roundOne(appliedTail),
+        presenter: true,
+      };
+    }
+    // Legacy scene-level timing (used only if a caller has no sub-clip).
     const beatLength = scene && Number.isFinite(Number(scene.start)) && Number.isFinite(Number(scene.end))
       ? Math.max(0, Number(scene.end) - Number(scene.start))
       : 0;
     const speech = roundOne(clamp(
       beatLength > 0
         ? beatLength
-        : Number(project.audio?.[scene?.id]?.duration) || Number(scene?.duration) || Number(project.script.settings.duration) || 8,
+        : Number(project.audio?.[scene?.id]?.duration) || Number(scene?.duration) || Number(project.script.settings.duration) || 5,
       4,
       30
     ));
-    // Clip duration is always a whole number of seconds for every clip
-    // (presenter walkthrough or b-roll), while narration timing stays precise.
     if (!sceneIsPresenter(scene)) {
       const clip = wholeClipSeconds(speech, speech);
       return { speech, clip, lead: 0, tail: 0, presenter: false };
     }
-
     const requestedLead = clamp(project.script.settings.walkLead ?? 1, 0, 5);
     const requestedTail = clamp(project.script.settings.walkTail ?? 0.6, 0, 5);
     const clip = wholeClipSeconds(speech + requestedLead + requestedTail, speech);
@@ -782,8 +1232,30 @@ export default async function render(root, params) {
     return { speech, clip, lead, tail, presenter: true };
   }
 
-  function clipDurationFor(scene) {
+  function clipDurationFor(scene, sub = null) {
+    if (sub) return walkTiming(scene, sub).clip;
+    const first = sceneSubclips(scene)[0];
+    if (first) return walkTiming(scene, first).clip;
     return walkTiming(scene).clip;
+  }
+
+  function subclipWordBadge(scene, sub) {
+    const text = String(sub?.narration || '');
+    const words = wordCount(text);
+    const seconds = estimateSeconds(text);
+    const presenter = subclipIsPresenter(scene, sub);
+    const timing = walkTiming(scene, sub);
+    const over = seconds > timing.speech + 1.5;
+    const parts = [
+      `${words} words`,
+      `~${seconds}s speech`,
+      `${timing.speech}s narration window`,
+      presenter
+        ? `${timing.clip}s clip (${timing.lead}s walk-in + ${timing.tail}s tail)`
+        : `${timing.clip}s clip`,
+    ];
+    if (over) parts.push(`too long for ${timing.speech}s`);
+    return { text: parts.join(' · '), over };
   }
 
   // Free-form user instruction for one stage. The Script stage reuses the
@@ -825,16 +1297,102 @@ export default async function render(root, params) {
     </section>`;
   }
 
-  // Build the full prompt handed to the video agent. It carries only the exact
-  // images attached to this clip's renderer payload, the must-show details, the
-  // presenter reference, the walkthrough timing and the negative guardrails, so
-  // the renderer receives a complete and strictly scoped brief.
-  function videoPromptFor(scene) {
+  // Build the full prompt handed to the video agent for ONE anchor-paired
+  // sub-clip. It names only the exact anchors attached to that sub-clip's
+  // renderer payload (plus the presenter portrait when on camera), locks one
+  // stabilized motion between START and END, preserves presenter integrity and
+  // carries the timing, continuity and negative guardrails.
+  function videoPromptFor(scene, sub = null) {
     if (!scene) return '';
+    if (sub) {
+      const presenter = subclipIsPresenter(scene, sub);
+      const roomIndexes = attachedSubclipIndexes(scene, sub);
+      const allowedNumbers = roomIndexes.map((i) => Number(i) + 1);
+      const refs = subclipAnchorRefs(scene, sub);
+      const startTitle = refs.start || 'the START anchor';
+      const endTitle = refs.end || 'the END anchor';
+      const categories = sceneCategories(roomIndexes);
+      const important = stripForeignImageClauses(String(scene.important || '').trim(), allowedNumbers);
+      const visualDirection = stripForeignImageClauses(
+        stripImportantVisibleDetails(stripReferenceAppendices(sub.visualPrompt)),
+        allowedNumbers,
+      );
+      const camera = stripForeignImageClauses(String(scene.camera || '').trim(), allowedNumbers);
+      const negatives = sceneNegatives(scene);
+      const agent = presenter ? currentAgent() : null;
+      const presenterName = String(agent?.name || 'the presenter').trim();
+      const timing = walkTiming(scene, sub);
+      const entries = allSubclips();
+      const entry = entries.find((item) => item.id === sub.id) || {
+        flatIndex: 0,
+        flatTotal: Math.max(1, entries.length),
+        subIndex: 0,
+        subTotal: 1,
+        sceneIndex: Math.max(0, scenes().findIndex((item) => item.id === scene.id)),
+        sceneTotal: Math.max(1, scenes().length),
+      };
+      const prevEntry = entry.flatIndex > 0 ? entries[entry.flatIndex - 1] : null;
+      const nextEntry = entry.flatIndex < entries.length - 1 ? entries[entry.flatIndex + 1] : null;
+      const presenterHasPortrait = presenter && Boolean(agent?.image);
+      const anchorSlots = roomIndexes.map((idx, k) => ({
+        idx,
+        slot: k + (presenterHasPortrait ? 2 : 1),
+        title: propertyPhotoTitle(idx),
+      }));
+      const slotFor = (idx) => anchorSlots.find((item) => item.idx === anchorIndex(idx))?.slot;
+      const startSlot = slotFor(sub.startPhotoIndex);
+      const endSlot = slotFor(sub.endPhotoIndex);
+      const startAnchor = anchorIndex(sub.startPhotoIndex);
+      const endAnchor = anchorIndex(sub.endPhotoIndex);
+      const singleAnchor = startAnchor != null && startAnchor === endAnchor;
+      const referenceLine = presenter
+        ? `Reference photos in order: 1 — ${presenterName} presenter portrait (identity + outfit reference; preserve their face, hair, build and fitted suit/outfit exactly); ${anchorSlots.length ? anchorSlots.map((item) => `${item.slot} — ${item.title}`).join('; ') : 'no room anchors supplied'}. Use the room photos only for the real architecture, furniture, finishes and view.`
+        : anchorSlots.length
+          ? `Attached reference images in order — use exactly these individually: ${anchorSlots.map((item) => `${item.slot} — ${item.title}`).join('; ')}.`
+          : '';
+      const anchorLine = `Anchor pair: START IMAGE — ${startTitle}${startSlot ? ` (reference ${startSlot})` : ''}; END IMAGE — ${endTitle}${endSlot ? ` (reference ${endSlot})` : ''}.${singleAnchor ? ' Single-image hold clip: stay on this anchor and only move within its visible geometry.' : ' Begin exactly on the START IMAGE and finish exactly on the END IMAGE.'}`;
+      const subject = presenter
+        ? `Subject: ${presenterName} is on camera for the whole ${timing.clip}s sub-clip, moving naturally between the anchors while speaking directly to camera with precise lip-sync to the supplied narration. Preserve their exact face, hair, build and fitted suit/outfit from the presenter portrait in every sub-clip — no morphing, facial jitter or wardrobe drift.`
+        : `Subject: the ${scene.room || 'room'} itself, empty of people, with only the elements visible in the START and END anchor images.`;
+      const cameraDirection = `Camera direction: use ONE stabilized motion only — a slow forward glide or gentle pan — that tracks directly from the START IMAGE's geometry into the END IMAGE's perspective${presenter ? `, keeping ${presenterName} framed naturally` : ''}. No cuts, no orbit, no whip pan, no reversal and no retracing steps.`;
+      const spatialLock = 'Spatial lock: geometry, architecture, furniture, finishes and lighting must align strictly with the START and END anchor images; do not introduce, move or stage any element not visible in the anchors, and never warp the room.';
+      const continuity = [
+        prevEntry
+          ? `Continue seamlessly from the previous sub-clip (${prevEntry.scene.room || 'previous space'} → ${scene.room || 'this space'}) along the same linear forward path.`
+          : 'Open the tour at this space on the START anchor.',
+        nextEntry
+          ? `Hand off forward toward the next sub-clip (${nextEntry.scene.room || 'next space'}) without reversing or retracing steps.`
+          : 'Close the tour on the END anchor without reversing or retracing steps.',
+      ].join(' ');
+      const timingLine = `Sub-clip timing: ${timing.clip}s total (sub-clip ${entry.flatIndex + 1} of ${entry.flatTotal}, scene ${entry.sceneIndex + 1} of ${entry.sceneTotal}).${presenter ? ` Narration starts after a ${timing.lead}s silent lead, runs about ${timing.speech}s and closes precisely as the camera finishes the transition into the END IMAGE, followed by a ${timing.tail}s tail.` : ` Narration runs about ${timing.speech}s and closes precisely as the camera finishes the transition into the END IMAGE.`}`;
+      const activeStyle = project.script.settings.videoStyle || '';
+      const sceneIndex = scenes().findIndex((item) => item.id === scene.id);
+      const beat = timestampedBeat(scene, sceneIndex, activeStyle);
+      const timestampedLine = scene.timestamp && beat
+        ? `Timestamped segment ${beat.timestamp}: keep the camera path, visual action and voiceover in sync for this window${beat.direction ? `: ${beat.direction}` : ''}.`
+        : '';
+      return [
+        `Cinematic real-estate sub-clip of the ${scene.room || 'space'} — sub-clip ${entry.flatIndex + 1} of ${entry.flatTotal} (scene ${entry.sceneIndex + 1} of ${entry.sceneTotal}).`,
+        referenceLine,
+        anchorLine,
+        categories.length ? `Attached reference categories that must appear: ${categories.join(', ')}.` : '',
+        important ? `Important details that must be visible: ${important}.` : '',
+        subject,
+        presenter ? `Presenter integrity: keep ${presenterName}'s exact appearance and fitted suit/outfit identical across every sub-clip; no morphing or facial jitter.` : '',
+        visualDirection ? `Visual direction: ${visualDirection}` : '',
+        camera ? `Requested camera move: ${camera}.` : '',
+        cameraDirection,
+        spatialLock,
+        timingLine,
+        timestampedLine,
+        continuity,
+        stageInstruction('generate') ? `Director instructions for this stage: ${stageInstruction('generate')}.` : '',
+        `Negative prompt — never include: ${negatives}.`,
+      ].filter(Boolean).join(' ');
+    }
+
+    // Legacy scene-only prompt (kept for older callers/tests).
     const presenter = sceneIsPresenter(scene);
-    // Presenter mode accepts four references total; reserve the first for the
-    // portrait and name exactly the room photos that are sent with it. B-roll
-    // sends one property photo. Never name an image that is not attached.
     const roomIndexes = attachedRoomIndexes(scene);
     const allowedNumbers = roomIndexes.map((i) => Number(i) + 1);
     const images = roomIndexes.map((i) => propertyPhotoTitle(i));
@@ -858,36 +1416,25 @@ export default async function render(root, params) {
       next ? `and hand off naturally toward the ${next}` : 'and close the tour here',
       'keeping the same architecture, finishes, furniture and lighting.',
     ].join(' ');
-
-    // Timestamped sequences keep the same category order, camera path and
-    // narration window in every generated scene. The timestamp is carried on
-    // the scene itself, so regenerated clips stay on their original beat.
     const activeStyle = project.script.settings.videoStyle || '';
     const beat = timestampedBeat(scene, index, activeStyle);
-    const timestampedLine = activeStyle === 'timestamped' && beat
-      ? `Timestamped director sequence: this clip is the ${beat.timestamp} segment (${beat.start}s–${beat.end}s) of the 30-second cut. Camera path, visual action and voiceover stay in sync for this window — ${beat.direction || 'follow the approved category order and hand off to the next segment'} — then hold until the next segment begins.`
-      : scene.timestamp && beat
-        ? `Timestamped segment ${beat.timestamp} (${beat.start}s–${beat.end}s) of the 30-second director cut. Keep the camera path, visual action and voiceover in sync for this window${beat.direction ? `: ${beat.direction}` : ''}.`
-        : '';
-
+    const timestampedLine = scene.timestamp && beat
+      ? `Timestamped segment ${beat.timestamp} (${beat.start}s–${beat.end}s) of the 30-second director cut. Keep the camera path, visual action and voiceover in sync for this window${beat.direction ? `: ${beat.direction}` : ''}.`
+      : '';
     const referenceLine = presenter
       ? `Reference photos in order: 1 — ${presenterName} presenter portrait (identity reference; preserve their face, hair, build and outfit exactly); ${images.length ? images.map((label, i) => `${i + 2} — ${label}`).join('; ') : 'no room photo supplied'}. Use the room photos only for the real architecture, furniture, finishes and view.`
       : images.length
         ? `Attached reference images — use exactly these individually: ${images.join('; ')}.`
         : '';
-
     const subject = presenter
-      ? `Subject: ${presenterName} is on camera for the whole clip, walking naturally through the ${scene.room || 'space'} at an unhurried real-estate-host pace. They enter from the ${previous || 'entrance'}, stay centred in the frame as they move, and continue toward the ${next || 'final view'}. When narration audio is supplied, they speak directly to camera in precise lip-sync while walking, with natural gestures and expression.`
+      ? `Subject: ${presenterName} is on camera for the whole clip, walking naturally through the ${scene.room || 'space'} at an unhurried real-estate-host pace.`
       : `Subject: the ${scene.room || 'room'} itself, empty of people, with every attached detail visible.`;
-
     const cameraDirection = presenter
-      ? `Camera direction: one continuous eye-level gimbal follow shot. Start slightly wide as ${presenterName} enters the ${scene.room || 'space'}, ease into a medium three-quarter framing as they walk and speak, and keep the room's architecture, furniture and finishes visible around them. Match the camera pace to the narration; no cuts, no orbit, no whip pan, no second person and no visible crew.`
-      : `Camera direction: one continuous eye-level gimbal walkthrough that enters the ${scene.room || 'room'}${previous ? ` from the ${previous}` : ''} and moves steadily toward the ${next || 'the final view'}, matching the narration pace. No cuts, no orbit and no whip pan.`;
-
+      ? `Camera direction: one continuous eye-level gimbal follow shot. No cuts, no orbit, no whip pan, no second person and no visible crew.`
+      : `Camera direction: one continuous eye-level gimbal walkthrough. No cuts, no orbit and no whip pan.`;
     const timingLine = presenter && timing.clip !== timing.speech
       ? `Walkthrough timing: ${timing.clip}s clip. The narration starts after a ${timing.lead}s silent walk-in and runs about ${timing.speech}s; use the final ${timing.tail}s for ${presenterName} to settle in the room before the cut.`
       : '';
-
     return [
       `Cinematic real-estate clip${scene.room ? ` of the ${scene.room}` : ''}${list.length ? ` — scene ${index + 1} of ${list.length}` : ''}.`,
       referenceLine,
@@ -905,8 +1452,19 @@ export default async function render(root, params) {
     ].filter(Boolean).join(' ');
   }
 
-  function refreshVideoPrompt(scene) {
+  function refreshVideoPrompt(scene, sub = null) {
     if (!scene) return;
+    if (sub) {
+      root.querySelectorAll(`[data-video-prompt="${sub.id}"]`).forEach((el) => {
+        el.value = videoPromptFor(scene, sub);
+      });
+      return;
+    }
+    sceneSubclips(scene).forEach((item) => {
+      root.querySelectorAll(`[data-video-prompt="${item.id}"]`).forEach((el) => {
+        el.value = videoPromptFor(scene, item);
+      });
+    });
     root.querySelectorAll(`[data-video-prompt="${scene.id}"]`).forEach((el) => {
       el.value = videoPromptFor(scene);
     });
@@ -1066,7 +1624,7 @@ export default async function render(root, params) {
     },
 
     attachIfActive() {
-      const hasActive = scenes().some((s) => ACTIVE_STATUSES.includes(project.clips[s.id]?.status));
+      const hasActive = allSubclips().some((e) => ACTIVE_STATUSES.includes(project.clips[e.id]?.status));
       if (hasActive && !project.paused) {
         this.ensureTimer();
         this.tick();
@@ -1101,13 +1659,13 @@ export default async function render(root, params) {
     },
 
     activeClips() {
-      return scenes().filter((s) => ACTIVE_STATUSES.includes(project.clips[s.id]?.status));
+      return allSubclips().filter((e) => ACTIVE_STATUSES.includes(project.clips[e.id]?.status));
     },
 
-    needsJob(scene) {
-      // Only scenes with no job at all are auto-submitted. Failed or canceled
-      // clips stay put until the user explicitly retries them.
-      return !project.clips[scene.id];
+    needsJob(entry) {
+      // Only sub-clips with no job at all are auto-submitted. Failed or
+      // canceled clips stay put until the user explicitly retries them.
+      return !project.clips[entry.id];
     },
 
     async tick() {
@@ -1117,8 +1675,8 @@ export default async function render(root, params) {
         const active = this.activeClips();
         let completedNow = false;
         await Promise.all(
-          active.map(async (scene) => {
-            const clip = project.clips[scene.id];
+          active.map(async (entry) => {
+            const clip = project.clips[entry.id];
             const wasStatus = clip.status;
             try {
               const { job } = await api.job(clip.jobId);
@@ -1139,32 +1697,33 @@ export default async function render(root, params) {
         );
 
         if (active.length) await save();
-        // Display the clip the moment it is generated, before the next one
-        // starts rendering.
+        // Display the sub-clip the moment it is generated, before the next
+        // one starts rendering.
         if (completedNow) refreshGenerationUI();
 
         // Fill free slots when the user has started / resumed the queue.
-        // SEQUENTIAL: exactly one clip renders at a time, one after the
-        // other — the next clip is submitted only once the previous one
+        // SEQUENTIAL: exactly one sub-clip renders at a time, one after the
+        // other — the next sub-clip is submitted only once the previous one
         // has finished (completed or failed).
         if (project.autoRun && !project.paused) {
           const limit = 1;
           let slots = limit - this.activeClips().length;
-          const queue = scenes().filter((s) => this.needsJob(s));
+          const queue = allSubclips().filter((e) => this.needsJob(e));
           while (slots > 0 && queue.length) {
-            const scene = queue.shift();
+            const entry = queue.shift();
             slots -= 1;
-            await this.submit(scene);
+            await this.submit(entry);
           }
         }
 
         await save();
 
+        const entries = allSubclips();
         const stillActive = this.activeClips().length;
-        const pending = scenes().filter((s) => this.needsJob(s)).length;
+        const pending = entries.filter((e) => this.needsJob(e)).length;
         if (!stillActive && (!project.autoRun || project.paused || pending === 0)) {
           this.stop();
-          const completed = scenes().length && scenes().every((s) => project.clips[s.id]?.status === 'completed');
+          const completed = entries.length && entries.every((e) => project.clips[e.id]?.status === 'completed');
           if (project.autoRun) {
             project.autoRun = false;
             project.status = completed ? 'completed' : 'ready';
@@ -1172,8 +1731,8 @@ export default async function render(root, params) {
             await save();
             if (!state.startedToast) {
               state.startedToast = true;
-              if (completed) toast('All clips generated — your tour is ready to export.', 'ok', 6000);
-              else toast('Generation stopped with some clips unfinished. Retry the failed scenes.', 'err', 7000);
+              if (completed) toast('All sub-clips generated — your tour is ready to export.', 'ok', 6000);
+              else toast('Generation stopped with some sub-clips unfinished. Retry the failed sub-clips.', 'err', 7000);
             }
           }
         }
@@ -1185,12 +1744,20 @@ export default async function render(root, params) {
       }
     },
 
-    async submit(scene) {
-      const presenter = sceneIsPresenter(scene);
-      const audio = project.audio[scene.id];
-      project.clips[scene.id] = {
+    async submit(entry) {
+      if (!entry?.scene || !entry?.sub) return;
+      const { scene, sub } = entry;
+      const presenter = subclipIsPresenter(scene);
+      const audio = project.audio[sub.id];
+      const anchors = attachedSubclipIndexes(scene, sub);
+      // B-roll pairs with two distinct anchors also go through reference mode
+      // so both START and END reach the provider; single-image b-roll stays
+      // image-to-video. Presenter sub-clips always use reference mode.
+      const mode = presenter || anchors.length >= 2 ? 'reference' : 'image';
+      project.clips[sub.id] = {
         status: 'submitting',
-        mode: presenter ? 'reference' : 'image',
+        mode,
+        subclip: true,
         mock: Boolean(config?.mockMode),
         videoUrl: null,
         error: null,
@@ -1200,27 +1767,30 @@ export default async function render(root, params) {
 
       try {
         if (presenter && !audio?.url) {
-          throw new Error('No narration audio recorded for this presenter scene.');
+          throw new Error('No narration audio recorded for this presenter sub-clip.');
         }
-        const image = await imageForScene(scene);
-        const references = await referenceImagesForScene(scene);
-        const timing = walkTiming(scene);
+        const image = await imageForSubclip(scene, sub);
+        const references = await referenceImagesForSubclip(scene, sub);
+        const timing = walkTiming(scene, sub);
         const { job } = await api.video({
-          mode: presenter ? 'reference' : 'image',
+          mode,
           image,
           images: references.length ? references : [image],
           audio: presenter ? audio?.url : undefined,
           lead: presenter ? timing.lead : undefined,
           tail: presenter ? timing.tail : undefined,
-          prompt: videoPromptFor(scene),
+          prompt: videoPromptFor(scene, sub),
           duration: timing.clip,
           resolution: project.script.settings.resolution,
           aspectRatio: project.script.settings.aspectRatio,
+          subclip: true,
+          presenter,
         });
-        project.clips[scene.id] = {
+        project.clips[sub.id] = {
           jobId: job.id,
           status: job.status || 'queued',
-          mode: job.mode,
+          mode: job.mode || mode,
+          subclip: true,
           mock: Boolean(job.mock),
           posterUrl: job.posterUrl || null,
           videoUrl: null,
@@ -1228,8 +1798,9 @@ export default async function render(root, params) {
           updatedAt: new Date().toISOString(),
         };
       } catch (err) {
-        project.clips[scene.id] = {
-          mode: presenter ? 'reference' : 'image',
+        project.clips[sub.id] = {
+          mode,
+          subclip: true,
           status: 'failed',
           error: err.message,
           mock: Boolean(config?.mockMode),
@@ -1240,23 +1811,25 @@ export default async function render(root, params) {
       refreshGenerationUI();
     },
 
-    // Render one clip without touching the rest of the queue. Used by the
-    // per-card Generate button so a single scene can be re-rendered cheaply.
-    async submitOne(sceneId) {
-      const scene = scenes().find((s) => s.id === sceneId);
-      if (!scene) return false;
+    // Render one sub-clip without touching the rest of the queue. Used by
+    // the per-card Generate button so a single sub-clip can be re-rendered
+    // cheaply without regenerating the whole scene.
+    async submitOne(entryId) {
+      const entry = findClipEntry(entryId);
+      if (!entry) return false;
       // Sequential: a single-clip render waits its turn behind any clip
       // currently generating instead of running in parallel with it.
       while (!state.stopped && this.activeClips().length) {
         await new Promise((resolve) => setTimeout(resolve, 1000));
       }
       if (state.stopped) return false;
-      delete project.clips[sceneId];
+      const current = findClipEntry(entryId) || entry;
+      delete project.clips[current.id];
       project.paused = false;
       project.autoRun = false;
       state.startedToast = false;
       await save();
-      await this.submit(scene);
+      await this.submit(current);
       this.ensureTimer();
       await this.tick();
       paint();
@@ -1272,14 +1845,15 @@ export default async function render(root, params) {
   };
 
   // ── Recording ────────────────────────────────────────────────────────
-  async function startRecording(sceneId) {
+  async function startRecording(entryId) {
     if (state.recorder) return;
-    const scene = scenes().find((s) => s.id === sceneId);
-    if (!scene) return;
+    const entry = findClipEntry(entryId);
+    if (!entry) return;
+    const id = entry.id;
 
     const recorder = new VoiceRecorder({
       onLevel: (rms) => {
-        const meter = root.querySelector(`[data-level="${sceneId}"]`);
+        const meter = root.querySelector(`[data-level="${id}"]`);
         if (meter) meter.style.width = `${Math.min(100, Math.round(rms * 900))}%`;
       },
     });
@@ -1287,7 +1861,7 @@ export default async function render(root, params) {
       const mic = microphoneStatus();
       const input = root.querySelector('[data-audio-input]');
       if (input) {
-        input.dataset.scene = sceneId;
+        input.dataset.scene = id;
         input.value = '';
         input.click();
       }
@@ -1304,12 +1878,12 @@ export default async function render(root, params) {
     }
 
     state.recorder = recorder;
-    state.recScene = sceneId;
+    state.recScene = id;
     paintStepBodyOnly();
 
     clearInterval(state.recTimer);
     state.recTimer = setInterval(async () => {
-      const timerEl = root.querySelector(`[data-rec-timer="${sceneId}"]`);
+      const timerEl = root.querySelector(`[data-rec-timer="${id}"]`);
       if (timerEl) timerEl.textContent = `${recorder.elapsed().toFixed(1)}s`;
       if (recorder.elapsed() >= 30) await stopRecording();
     }, 100);
@@ -1317,8 +1891,8 @@ export default async function render(root, params) {
 
   async function stopRecording() {
     const recorder = state.recorder;
-    const sceneId = state.recScene;
-    if (!recorder || !sceneId) return;
+    const id = state.recScene;
+    if (!recorder || !id) return;
     clearInterval(state.recTimer);
     state.recTimer = null;
     state.recorder = null;
@@ -1336,12 +1910,29 @@ export default async function render(root, params) {
       paintStepBodyOnly();
       return;
     }
-    await storeAudio(sceneId, result.blob, `narration-${sceneId.slice(0, 6)}.wav`, result.duration, 'recording');
+    await storeAudio(id, result.blob, `narration-${id.slice(0, 6)}.wav`, result.duration, 'recording');
   }
 
-  async function storeAudio(sceneId, blob, name, duration, source) {
-    const scene = scenes().find((s) => s.id === sceneId);
-    if (!scene) return;
+  // Narration audio is keyed per sub-clip. A sub-clip's TOTAL rendered length
+  // stays locked to 5–8 whole seconds; if the narration needs a longer window
+  // we grow the sub-clip duration up to 8s, and warn when it cannot fit.
+  function fitSubclipDurationToNarration(entry, duration) {
+    const { scene, sub } = entry;
+    const presenter = subclipIsPresenter(scene);
+    const settings = project.script.settings || {};
+    const lead = presenter ? clamp(settings.walkLead ?? 1, 0, 5) : 0;
+    const tail = presenter ? clamp(settings.walkTail ?? 0.6, 0, 5) : 0;
+    const maxSpeech = Math.max(2, SUB_CLIP_MAX_SECONDS - lead - tail);
+    const needed = Math.ceil(Math.round((Number(duration) + lead + tail) * 100) / 100);
+    sub.duration = wholeSubclipSeconds(Math.max(Number(sub.duration) || 0, needed, SUB_CLIP_MIN_SECONDS), sub.duration);
+    if (sub.duration === SUB_CLIP_MIN_SECONDS && needed < SUB_CLIP_MIN_SECONDS) sub.duration = SUB_CLIP_MIN_SECONDS;
+    scene.duration = wholeSubclipSeconds(sub.duration, project.script.settings.duration);
+    return { overflow: Number(duration) > maxSpeech + 0.05, maxSpeech: roundOne(maxSpeech) };
+  }
+
+  async function storeAudio(entryId, blob, name, duration, source) {
+    const entry = findClipEntry(entryId);
+    if (!entry) return;
     if (!Number.isFinite(duration) || duration < 2) {
       toast('Narration is too short — record or upload at least 2 seconds of audio.', 'err', 6000);
       paintStepBodyOnly();
@@ -1350,7 +1941,7 @@ export default async function render(root, params) {
     const file = new File([blob], name, { type: blob.type || 'audio/wav' });
     try {
       const { media } = await api.uploadMedia(file);
-      project.audio[sceneId] = {
+      project.audio[entry.id] = {
         mediaId: media.id,
         url: media.url,
         name,
@@ -1358,10 +1949,14 @@ export default async function render(root, params) {
         source,
         createdAt: new Date().toISOString(),
       };
-      // Keep the clip duration a whole number in the 4–30s provider window.
-      scene.duration = wholeClipSeconds(duration || scene.duration, 8);
+      const fit = fitSubclipDurationToNarration(entry, duration);
+      syncSceneNarration(entry.scene);
       await save();
-      toast(`Narration saved (${fmtDuration(duration)})`, 'ok');
+      if (fit.overflow) {
+        toast(`Narration saved (${fmtDuration(duration)}), but a sub-clip is capped at 8s (about ${fit.maxSpeech}s of speech). Shorten the narration or reduce walk-in/tail so the full line fits.`, 'warn', 9000);
+      } else {
+        toast(`Narration saved (${fmtDuration(duration)})`, 'ok');
+      }
       paintStepBodyOnly();
     } catch (err) {
       toast(`Audio upload failed: ${err.message}`, 'err', 7000);
@@ -1370,29 +1965,33 @@ export default async function render(root, params) {
   }
 
   // ── AI voiceover (ElevenLabs) ───────────────────────────────────────
-  async function applyServerAudio(scene, media, duration, source) {
-    project.audio[scene.id] = {
+  async function applyServerAudio(entry, media, duration, source) {
+    if (!entry) return;
+    project.audio[entry.id] = {
       mediaId: media.id,
       url: media.url,
-      name: media.name || `voice-${scene.id.slice(0, 6)}.wav`,
+      name: media.name || `voice-${entry.id.slice(0, 6)}.wav`,
       duration: Math.round((duration || 0) * 10) / 10,
       source,
       createdAt: new Date().toISOString(),
     };
-    scene.duration = wholeClipSeconds(duration || scene.duration, 8);
+    const fit = fitSubclipDurationToNarration(entry, duration);
+    if (fit.overflow) {
+      toast(`AI voice is ${fmtDuration(duration)}, but a sub-clip is capped at 8s (about ${fit.maxSpeech}s of speech). Shorten the narration to keep the whole line.`, 'warn', 8000);
+    }
     await save();
   }
 
-  async function synthesizeScene(sceneId, { quiet = false } = {}) {
-    const scene = findScene(sceneId);
-    if (!scene || state.tts.has(sceneId)) return false;
-    const text = String(scene.narration || '').replace(/\s+/g, ' ').trim();
+  async function synthesizeScene(entryId, { quiet = false } = {}) {
+    const entry = findClipEntry(entryId);
+    if (!entry || state.tts.has(entry.id)) return false;
+    const text = String(entry.sub.narration || '').replace(/\s+/g, ' ').trim();
     if (!text) {
-      if (!quiet) toast('Add narration text to this scene first.', 'err');
+      if (!quiet) toast('Add narration text to this sub-clip first.', 'err');
       return false;
     }
 
-    state.tts.add(sceneId);
+    state.tts.add(entry.id);
     paintStepBodyOnly();
     try {
       const agent = currentAgent();
@@ -1409,7 +2008,7 @@ export default async function render(root, params) {
         speakerBoost: delivery?.speakerBoost,
       });
       const source = result.mock ? 'ai-mock' : 'ai';
-      await applyServerAudio(scene, result.media, result.duration, source);
+      await applyServerAudio(entry, result.media, result.duration, source);
       if (!quiet) {
         toast(
           result.mock
@@ -1426,17 +2025,18 @@ export default async function render(root, params) {
       toast(`Voice generation failed: ${err.message}`, 'err', 7000);
       return false;
     } finally {
-      state.tts.delete(sceneId);
+      state.tts.delete(entry.id);
       paintStepBodyOnly();
     }
   }
 
   async function synthesizeAll() {
-    const list = scenes().filter((s) => String(s.narration || '').trim());
+    const entries = allSubclips();
+    const list = entries.filter((e) => String(e.sub.narration || '').trim());
     if (!list.length) return toast('No narration text to synthesize yet.', 'err');
-    const targets = list.filter((s) => !project.audio[s.id]?.url);
+    const targets = list.filter((e) => !project.audio[e.id]?.url);
     if (!targets.length) {
-      return toast('Every scene already has narration. Use “AI voice from script” on a scene to replace it.', 'info', 6000);
+      return toast('Every sub-clip already has narration. Use “AI voice from script” on a sub-clip to replace it.', 'info', 6000);
     }
     const live = Boolean(config?.models?.voice?.configured) && !config?.models?.voice?.mockMode;
     const voice = voiceProviderInfo();
@@ -1444,19 +2044,19 @@ export default async function render(root, params) {
     const ok = await confirmDialog({
       title: live ? `Generate ${targets.length} AI voice clip${targets.length === 1 ? '' : 's'}?` : 'Generate mock voice tracks?',
       message: live
-        ? `ElevenLabs will synthesize ${targets.length} scene${targets.length === 1 ? '' : 's'} using ${voice.label} (${voice.modeLabel} mode). Each clip is billed by ElevenLabs.`
+        ? `ElevenLabs will synthesize ${targets.length} sub-clip${targets.length === 1 ? '' : 's'} using ${voice.label} (${voice.modeLabel} mode). Each clip is billed by ElevenLabs.`
         : 'No ElevenLabs key is configured, so silent placeholder tracks will be created. Add a key in the admin console for real narration.',
       confirmLabel: live ? 'Generate voice' : 'Create placeholders',
     });
     if (!ok) return;
 
     let done = 0;
-    for (const scene of targets) {
+    for (const entry of targets) {
       if (state.stopped) break;
-      if (await synthesizeScene(scene.id, { quiet: true })) done += 1;
+      if (await synthesizeScene(entry.id, { quiet: true })) done += 1;
     }
     paintStepBodyOnly();
-    toast(`AI voice ready for ${done} of ${targets.length} scene${targets.length === 1 ? '' : 's'}`, done ? 'ok' : 'err', 5000);
+    toast(`AI voice ready for ${done} of ${targets.length} sub-clip${targets.length === 1 ? '' : 's'}`, done ? 'ok' : 'err', 5000);
   }
 
   // ── Script ───────────────────────────────────────────────────────────
@@ -1574,15 +2174,52 @@ export default async function render(root, params) {
     }
   }
 
-  async function regenerateScene(sceneId) {
-    const scene = findScene(sceneId);
+  // Apply a script model result to exactly one sub-clip (and its scene-wide
+  // metadata), preserving the explicit start/end anchors and the 5–8s lock.
+  function applyGeneratedToSubclip(entry, generated) {
+    if (!entry || !generated) return;
+    const { scene, sub } = entry;
+    scene.room = generated.room || scene.room || '';
+    if (String(generated.narration || '').trim()) sub.narration = String(generated.narration).trim();
+    if (String(generated.visualPrompt || '').trim()) sub.visualPrompt = String(generated.visualPrompt).trim();
+    if (Number.isFinite(Number(generated.duration)) && Number(generated.duration) > 0) {
+      sub.duration = wholeSubclipSeconds(generated.duration, sub.duration);
+    }
+    scene.important = generated.important || scene.important || '';
+    scene.negatives = generated.negatives || sceneNegatives(scene);
+    scene.camera = generated.camera || scene.camera;
+    if (generated.timestamp || scene.timestamp) {
+      scene.timestamp = generated.timestamp || scene.timestamp;
+      scene.start = Number.isFinite(Number(generated.start)) ? Number(generated.start) : scene.start;
+      scene.end = Number.isFinite(Number(generated.end)) ? Number(generated.end) : scene.end;
+      scene.role = generated.role || scene.role || '';
+      scene.direction = generated.direction || scene.direction || '';
+    }
+    scene.model = generated.model || scene.model || project.script.settings.scriptModel || config?.models?.script?.model || '';
+    syncSceneNarration(scene);
+    const first = sceneSubclips(scene)[0];
+    scene.duration = wholeSubclipSeconds(first?.duration ?? sub.duration ?? scene.duration, project.script.settings.duration);
+  }
+
+  // Regenerate ONE anchor-paired sub-clip without touching the rest of the
+  // scene or tour. The old script for this sub-clip alone is auto-deleted on
+  // click; approved anchors, categories, details and negatives are preserved.
+  async function regenerateSubclip(subclipId) {
+    const initial = findClipEntry(subclipId);
     const property = currentProperty();
-    if (!scene || !property) return;
+    if (!initial || !property) return;
+    if (state.generatingScript) return toast('Script generation is already running — wait for it to finish first.', 'info', 6000);
     if (!activeCustomGuide()) return toast('Create or select a custom video style first — generation runs exclusively on your configured custom style.', 'err');
-    const agent = currentAgent();
     const settings = project.script.settings;
-    const btn = root.querySelector(`[data-regenerate-scene="${sceneId}"]`);
-    if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Regenerating…'; }
+    const agent = currentAgent();
+    const subId = initial.id;
+    const disableButtons = () => {
+      root.querySelectorAll(`[data-regenerate-subclip="${subId}"]`).forEach((b) => {
+        b.disabled = true;
+        b.innerHTML = '<span class="spinner"></span> Regenerating…';
+      });
+    };
+    disableButtons();
     try {
       const plan = (property.photos || []).map((image, index) => ({
         index,
@@ -1590,133 +2227,140 @@ export default async function render(root, params) {
         category: project.imageAnalysis?.images?.[index]?.category || propertyPhotoLabel(index),
         label: project.imageAnalysis?.images?.[index]?.label || propertyPhotoLabel(index),
       }));
-      // Regeneration keeps the exact tour context. A clip after the first one
-      // receives the previously generated scene so it continues that exact
-      // narration and camera path instead of restarting the walkthrough.
-      const tourScenes = scenes();
-      const position = tourScenes.findIndex((s) => s.id === sceneId) + 1;
-      const sceneContext = scriptSceneContext;
-      const previous = position > 1 ? sceneContext(tourScenes[position - 2]) : null;
-      const following = position > 0 && position < tourScenes.length ? sceneContext(tourScenes[position]) : null;
-      // Summary of the past: EVERY earlier scene (room, narration summary,
-      // categories, individual references, must-show details, camera) so the
-      // writer continues the accumulated story instead of restarting it.
-      const pastScenes = position > 1
-        ? tourScenes.slice(0, position - 1).map((item) => sceneContext(item)).filter(Boolean)
-        : [];
+      const flatEntries = allSubclips();
+      const target = flatEntries.find((e) => e.id === subId) || initial;
+      const { scene, sub } = target;
+      const duration = wholeSubclipSeconds(sub.duration ?? scene.duration ?? settings.duration, settings.duration);
+      const timing = walkTiming(scene, sub);
+      const before = flatEntries.slice(0, target.flatIndex);
+      const pastScenes = before.map((e) => subclipContext(e.scene, e.sub));
       const pastSummary = pastScenes
-        .map((item, i) => `Scene ${i + 1} — ${item.room || 'previous space'}: ${item.summary || item.narration || ''}`.trim())
-        .filter((line) => line && !line.endsWith(':'))
+        .map((item, i) => [
+          `Clip ${i + 1} — ${item.room || 'previous space'}`,
+          item.startReference || item.endReference ? `anchors: ${item.startReference || '?'} → ${item.endReference || '?'}` : '',
+          item.summary || item.narration || '',
+        ].filter(Boolean).join(' — '))
+        .filter(Boolean)
         .join('\n');
-      // Every clip's references + categories, labelled START/END.
+      const previous = pastScenes.length ? pastScenes[pastScenes.length - 1] : null;
+      const nextEntry = flatEntries[target.flatIndex + 1] || null;
+      const next = nextEntry
+        ? {
+            room: nextEntry.scene.room,
+            categories: sceneCategories(attachedSubclipIndexes(nextEntry.scene, nextEntry.sub)),
+            narration: '',
+          }
+        : null;
+      // Full nested plan for every scene, with anchor pairs expanded by the
+      // server; built BEFORE clearing so other clips keep their context.
       const scenePlanAll = fullScenePlanForScript();
-      const targetPlan = scenePlanAll[position - 1] || {};
-      // AUTO-DELETE the old script the moment Regenerate is clicked: clear
-      // this clip's narration + visual direction in the UI and in storage
-      // (and mark any rendered clip stale) BEFORE asking the writer for a
-      // fresh one, so the old words can never leak into the new prompt.
-      // Approved photo groups, categories, must-show details and negatives
-      // are settings, not script — they are preserved.
-      scene.narration = '';
-      scene.visualPrompt = '';
-      if (project.clips[scene.id]) project.clips[scene.id].stale = true;
+
+      // AUTO-DELETE only THIS sub-clip's old script before asking the writer
+      // for a fresh line so stale wording can never leak into the new prompt.
+      sub.narration = '';
+      sub.visualPrompt = '';
+      syncSceneNarration(scene);
+      if (project.clips[sub.id]) {
+        project.clips[sub.id].stale = true;
+        project.clips[sub.id].updatedAt = new Date().toISOString();
+      }
       await save();
-      const narrationField = root.querySelector(`textarea[data-scene-field="narration"][data-scene-id="${sceneId}"]`);
-      if (narrationField) narrationField.value = '';
-      const visualField = root.querySelector(`textarea[data-scene-field="visualPrompt"][data-scene-id="${sceneId}"]`);
-      if (visualField) visualField.value = '';
-      const liveBtn = root.querySelector(`[data-regenerate-scene="${sceneId}"]`);
-      if (liveBtn) { liveBtn.disabled = true; liveBtn.innerHTML = '<span class="spinner"></span> Regenerating…'; }
+      root.querySelectorAll(`[data-sub-field="narration"][data-sub-id="${sub.id}"]`).forEach((el) => { el.value = ''; });
+      root.querySelectorAll(`[data-sub-field="visualPrompt"][data-sub-id="${sub.id}"]`).forEach((el) => { el.value = ''; });
+      disableButtons();
+
+      const indexes = attachedSubclipIndexes(scene, sub);
+      const refs = subclipAnchorRefs(scene, sub);
+      const targetPlan = scenePlanAll[target.sceneIndex]?.subclips?.find((row) => row.id === sub.id) || {};
+      const focus = {
+        id: sub.id,
+        subclipId: sub.id,
+        sceneId: scene.id,
+        room: scene.room,
+        narration: '',
+        oldScriptDeleted: true,
+        visualPrompt: '',
+        important: scene.important || '',
+        negatives: sceneNegatives(scene),
+        camera: scene.camera || '',
+        photoIndex: indexes[0] ?? null,
+        photoIndexes: indexes,
+        startPhotoIndex: sub.startPhotoIndex,
+        endPhotoIndex: sub.endPhotoIndex,
+        startReference: refs.start,
+        endReference: refs.end,
+        labels: targetPlan.labels || indexes.map((i) => propertyPhotoLabel(i)),
+        categories: targetPlan.categories || sceneCategories(indexes),
+        references: targetPlan.references || indexes.map((i) => propertyPhotoTitle(i)),
+        presenter: subclipIsPresenter(scene, sub),
+        presenterVisible: presenterVisibilityOn(),
+        duration,
+        leadSeconds: timing.lead,
+        tailSeconds: timing.tail,
+        subclipIndex: target.subIndex,
+        subclipTotal: target.subTotal,
+        sceneIndex: target.sceneIndex,
+        sceneTotal: target.sceneTotal,
+        position: target.flatIndex + 1,
+        total: target.flatTotal,
+        clipLabel: clipPositionLabel(target.flatIndex, target.flatTotal),
+        isStart: target.flatIndex === 0,
+        isEnd: target.flatIndex === target.flatTotal - 1,
+        pastScenes,
+        pastSummary,
+        previous,
+        next,
+        stateContinuity: previous
+          ? {
+              fromPosition: target.flatIndex,
+              room: previous.room,
+              lastLine: String(previous.narration || '').slice(-300),
+              finalCamera: previous.camera || previous.visualPrompt || '',
+            }
+          : null,
+        timestamp: scene.timestamp,
+        start: scene.start,
+        end: scene.end,
+        role: scene.role,
+        direction: scene.direction,
+      };
       const result = await api.script({
         property: propertyForApi(property),
         agent: agent || undefined,
         options: {
           sceneCount: 1,
-          duration: wholeClipSeconds(scene.duration || settings.duration, settings.duration),
+          duration,
+          walkLead: settings.walkLead,
+          walkTail: settings.walkTail,
           language: settings.language,
           tone: settings.tone,
           style: settings.videoStyle || '',
           styleGuide: activeCustomGuide() || undefined,
           presenterVisible: presenterVisibilityOn(),
           instructionCustom: settings.instructionCustom || '',
+          systemInstructionMode: settings.systemInstructionMode === 'custom' ? 'custom' : 'default',
+          systemInstructionCustom: settings.systemInstructionCustom || '',
           stageNotes: scriptStageNotes(),
           model: scene.model || settings.scriptModel || config?.models?.script?.model || undefined,
           imagePlan: plan,
           scenePlan: scenePlanAll,
           pastScenes,
           pastSummary,
-          focus: {
-            id: scene.id,
-            room: scene.room,
-            // The old script was auto-deleted on click — never send it back.
-            narration: '',
-            oldScriptDeleted: true,
-            visualPrompt: '',
-            important: scene.important,
-            negatives: sceneNegatives(scene),
-            camera: scene.camera,
-            photoIndex: attachedRoomIndexes(scene)[0] ?? scene.photoIndex,
-            photoIndexes: attachedRoomIndexes(scene),
-            labels: targetPlan.labels || [],
-            categories: targetPlan.categories || sceneCategories(attachedRoomIndexes(scene)),
-            references: targetPlan.references || attachedRoomIndexes(scene).map((i) => propertyPhotoTitle(i)),
-            clipLabel: targetPlan.clipLabel || clipPositionLabel(position - 1, tourScenes.length),
-            isStart: position === 1,
-            isEnd: position === tourScenes.length && tourScenes.length > 0,
-            pastScenes,
-            pastSummary,
-            presenter: sceneIsPresenter(scene),
-            presenterVisible: presenterVisibilityOn(),
-            duration: wholeClipSeconds(scene.duration || settings.duration, settings.duration),
-            start: scene.start,
-            end: scene.end,
-            timestamp: scene.timestamp,
-            role: scene.role,
-            direction: scene.direction,
-            position,
-            total: tourScenes.length,
-            previous,
-            next: following,
-          },
+          focus,
         },
       });
-      const next = (result.scenes || [])[0];
-      if (!next) throw new Error('No scene returned by the script model');
-      scene.room = next.room || scene.room;
-      scene.narration = next.narration || scene.narration;
-      scene.visualPrompt = next.visualPrompt || scene.visualPrompt;
-      scene.important = next.important || scene.important;
-      scene.negatives = next.negatives || sceneNegatives(scene);
-      scene.camera = next.camera || scene.camera;
-      // A regenerated timestamped scene keeps its original beat, camera path
-      // and window so the 30-second sequence stays in sync end to end.
-      if (next.timestamp || scene.timestamp) {
-        scene.timestamp = next.timestamp || scene.timestamp;
-        scene.start = Number.isFinite(Number(next.start)) ? Number(next.start) : scene.start;
-        scene.end = Number.isFinite(Number(next.end)) ? Number(next.end) : scene.end;
-        scene.role = next.role || scene.role || '';
-        scene.direction = next.direction || scene.direction || '';
-        const windowSeconds = scene.end != null && scene.start != null ? scene.end - scene.start : 0;
-        scene.duration = wholeClipSeconds(windowSeconds > 0 ? windowSeconds : (next.duration || scene.duration), settings.duration);
-      } else {
-        scene.duration = wholeClipSeconds(next.duration || scene.duration, settings.duration);
-      }
-      if (Number.isInteger(Number(next.photoIndex))) {
-        const suggested = clamp(Number(next.photoIndex), 0, Math.max(0, (property.photos || []).length - 1));
-        const approved = scenePhotoList(scene);
-        scene.photoIndexes = approved.length ? approved : [suggested];
-        scene.photoIndex = approved.includes(suggested) ? suggested : scene.photoIndexes[0];
-        scene.photoLabel = scene.photoIndex != null ? propertyPhotoLabel(scene.photoIndex) : '';
-      }
-      scene.model = scene.model || settings.scriptModel || config?.models?.script?.model || '';
+      const nextScene = (result.scenes || [])[0];
+      if (!nextScene) throw new Error('No sub-clip returned by the script model');
+      applyGeneratedToSubclip(target, nextScene);
       await save();
       paint();
-      toast('Scene regenerated.', 'ok');
+      toast('Sub-clip regenerated.', 'ok');
     } catch (err) {
-      toast(`Could not regenerate scene: ${err.message}`, 'err', 7000);
+      toast(`Could not regenerate sub-clip: ${err.message}`, 'err', 7000);
       paint();
     }
   }
+
   async function generateScript() {
     const property = currentProperty();
     if (!property) return toast('Choose a property first', 'err');
@@ -1741,7 +2385,8 @@ export default async function render(root, params) {
     // banner before any network call, so the click never looks idle.
     state.scriptReview = false;
     state.writingClip = null;
-    state.scriptStatus = 'Preparing the approved scene plan…';
+    state.writingSubclip = null;
+    state.scriptStatus = 'Preparing the approved sub-clip plan…';
     paintStepBodyOnly();
     setProgress(state.scriptStatus);
     try {
@@ -1756,80 +2401,73 @@ export default async function render(root, params) {
         label: analysis?.images?.[index]?.label || propertyPhotoLabel(index),
       }));
 
-      // Every clip's references + categories + must-show details, labelled
-      // START/END — sent with every sequential call at highest priority.
-      const scenePlan = fullScenePlanForScript();
-      total = scenes().length;
+      total = allSubclips().length;
       if (!total) throw new Error('Create the scene plan first, then generate the script.');
-      state.scriptStatus = 'Queuing every clip for regeneration…';
+      state.scriptStatus = 'Queuing every sub-clip for regeneration…';
       paintStepBodyOnly();
       setProgress(state.scriptStatus);
-      // Auto-delete the old script before regenerating everything: clear
-      // every narration/visual direction (approved photo groups, categories,
+
+      // Auto-delete the old script before regenerating everything: clear every
+      // sub-clip's narration/visual direction (approved anchors, categories,
       // details and negatives stay) so stale wording cannot be reused.
       scenes().forEach((scene) => {
-        scene.narration = '';
-        scene.visualPrompt = '';
-        if (project.clips[scene.id]) project.clips[scene.id].stale = true;
+        sceneSubclips(scene).forEach((sub) => {
+          sub.narration = '';
+          sub.visualPrompt = '';
+          if (project.clips[sub.id]) {
+            project.clips[sub.id].stale = true;
+            project.clips[sub.id].updatedAt = new Date().toISOString();
+          }
+        });
+        syncSceneNarration(scene);
       });
       await save();
-      state.scriptStatus = `Starting clip 1 of ${total}…`;
+      const scenePlan = fullScenePlanForScript();
+      state.scriptStatus = `Starting sub-clip 1 of ${total}…`;
       paintStepBodyOnly();
       setProgress(state.scriptStatus);
 
       // SEQUENTIAL BACKEND PIPELINE (no mock): the server strictly controls
-      // the iteration — it writes clip 1, emits its completion event, then
-      // starts clip 2 from clip 1's trailing state (final camera vector +
-      // last narration line), and so on. Each payload the server sends the
-      // writer is dynamically filtered to ONLY that scene's images. This
-      // client consumes the streamed status events ("Writing clip n of N..."
-      // → "Clip n Complete"): every completed clip is applied, saved and
-      // painted immediately — the stream reader awaits this handler before
-      // processing the next event — so each clip displays the moment it is
-      // generated, one after the other.
+      // the iteration — it writes sub-clip 1, emits its completion event, then
+      // starts sub-clip 2 from sub-clip 1's trailing state (final camera
+      // vector + last narration line), and so on. Each payload is dynamically
+      // filtered to ONLY that sub-clip's anchor pair. Every completed sub-clip
+      // is applied, saved and painted immediately as the event lands.
       let tourTitle = '';
       let streamError = null;
+      const resolveGeneratedEntry = (generated, positionHint) => {
+        if (!generated) return null;
+        if (generated.subclipId) {
+          const hit = findSubclipEntry(generated.subclipId);
+          if (hit) return hit;
+        }
+        if (generated.id) {
+          const hit = findSubclipEntry(generated.id);
+          if (hit) return hit;
+        }
+        const pos = Number(positionHint);
+        if (Number.isInteger(pos) && pos >= 1) {
+          const byPos = allSubclips()[pos - 1];
+          if (byPos) return byPos;
+        }
+        if (generated.sceneId) {
+          const scene = scenes().find((item) => item.id === generated.sceneId);
+          const first = scene ? sceneSubclips(scene)[0] : null;
+          if (first) return findSubclipEntry(first.id);
+        }
+        return null;
+      };
       const applyClip = async (generated, positionHint) => {
         if (!generated || !String(generated.narration || '').trim()) return;
+        const entry = resolveGeneratedEntry(generated, positionHint);
+        if (!entry) return;
         const position = Number.isInteger(Number(generated.__position))
           ? Number(generated.__position)
-          : (Number.isInteger(Number(positionHint)) ? Number(positionHint) : 0);
-        const scene = scenes().find((item) => item.id === generated.id)
-          || (position > 0 ? scenes()[position - 1] : null)
-          || null;
-        if (!scene) return;
-        scene.room = generated.room || scene.room;
-        scene.narration = generated.narration || '';
-        scene.visualPrompt = generated.visualPrompt || '';
-        scene.important = generated.important || scene.important || '';
-        scene.negatives = generated.negatives || sceneNegatives(scene);
-        scene.camera = generated.camera || scene.camera;
-        if (generated.timestamp || scene.timestamp) {
-          scene.timestamp = generated.timestamp || scene.timestamp;
-          scene.start = Number.isFinite(Number(generated.start)) ? Number(generated.start) : scene.start;
-          scene.end = Number.isFinite(Number(generated.end)) ? Number(generated.end) : scene.end;
-          scene.role = generated.role || scene.role || '';
-          scene.direction = generated.direction || scene.direction || '';
-          const windowSeconds = scene.end != null && scene.start != null ? scene.end - scene.start : 0;
-          scene.duration = wholeClipSeconds(windowSeconds > 0 ? windowSeconds : (generated.duration || scene.duration), settings.duration);
-        } else {
-          scene.duration = wholeClipSeconds(generated.duration || scene.duration || settings.duration, settings.duration);
-        }
-        const approved = scenePhotoList(scene).filter((i) => plan[i]);
-        if (approved.length) {
-          scene.photoIndexes = approved;
-          scene.photoIndex = approved[0];
-          scene.photoLabel = plan[approved[0]]?.label || propertyPhotoLabel(approved[0]);
-        }
-        scene.model = generated.model || settings.scriptModel || config?.models?.script?.model || scene.model || '';
-        if (project.audio[scene.id]) {
-          scene.duration = wholeClipSeconds(project.audio[scene.id].duration || scene.duration, scene.duration);
-        }
+          : (Number.isInteger(Number(positionHint)) ? Number(positionHint) : entry.flatIndex + 1);
+        applyGeneratedToSubclip(entry, generated);
         written += 1;
-        // Persist after every clip so progress survives a later failure,
-        // and reveal each finished clip in the UI as it lands.
         state.scriptStatus = position && position < total
-          ? `Clip ${position} complete — writing clip ${position + 1} of ${total}…`
+          ? `Sub-clip ${position} complete — writing sub-clip ${position + 1} of ${total}…`
           : 'Finishing the script…';
         await save();
         paintStepBodyOnly();
@@ -1841,26 +2479,28 @@ export default async function render(root, params) {
         options: {
           sceneCount: total,
           duration: settings.duration,
+          walkLead: settings.walkLead,
+          walkTail: settings.walkTail,
           language: settings.language,
           tone: settings.tone,
           style: settings.videoStyle || '',
           styleGuide: activeCustomGuide() || undefined,
           presenterVisible: presenterVisibilityOn(),
           instructionCustom: settings.instructionCustom || '',
+          systemInstructionMode: settings.systemInstructionMode === 'custom' ? 'custom' : 'default',
+          systemInstructionCustom: settings.systemInstructionCustom || '',
           stageNotes: scriptStageNotes(),
           model: settings.scriptModel || config?.models?.script?.model || undefined,
-          // The full approved plan is sent ONCE; the backend filters the
-          // image array per clip to only that scene's assigned images.
+          // The full approved plan (scenes with nested anchor pairs) is sent
+          // ONCE; the backend filters the image array per sub-clip.
           imagePlan: plan,
           scenePlan,
           sequential: true,
         },
       }, async (event) => {
         if (event.type === 'clip-start') {
-          // Reveal which clip is being written before it lands: repaint the
-          // step so that scene's card shows a live "writing" state, then keep
-          // the progress label on the freshly rendered buttons.
           state.writingClip = event.position;
+          state.writingSubclip = event.subclipId || null;
           state.scriptStatus = event.message || `Writing clip ${event.position} of ${event.total || total}…`;
           paintStepBodyOnly();
           setProgress(state.scriptStatus);
@@ -1868,17 +2508,25 @@ export default async function render(root, params) {
         }
         if (event.type === 'clip-complete') {
           state.writingClip = null;
-          await applyClip(event.scene ? { ...event.scene, __position: event.position } : null, event.position);
+          state.writingSubclip = null;
+          const generated = event.scene
+            ? {
+                ...event.scene,
+                subclipId: event.scene.subclipId || event.subclipId || null,
+                sceneId: event.scene.sceneId || event.sceneId || event.scene.id || null,
+              }
+            : null;
+          await applyClip(generated, event.position);
           return;
         }
         if (event.type === 'error') {
           streamError = event;
-          // Clips the server already completed (e.g. missed in a non-stream
-          // transport) are still applied; written ones are kept.
+          // Sub-clips the server already completed are still applied.
           if (Array.isArray(event.scenes)) {
-            for (const [sceneIndex, generatedScene] of event.scenes.entries()) {
-              if (!scenes()[sceneIndex]?.narration) {
-                await applyClip({ ...generatedScene, __position: sceneIndex + 1 }, sceneIndex + 1);
+            for (const [index, generatedScene] of event.scenes.entries()) {
+              const target = resolveGeneratedEntry(generatedScene, index + 1);
+              if (target && !String(target.sub.narration || '').trim()) {
+                await applyClip({ ...generatedScene, __position: index + 1 }, index + 1);
               }
             }
           }
@@ -1890,13 +2538,13 @@ export default async function render(root, params) {
         throw err;
       }
       if (finalPayload?.title) tourTitle = finalPayload.title;
-      // Non-streaming transports: apply any scenes returned in one payload.
+      // Non-streaming transports: apply any sub-clips returned in one payload.
       if (!written && Array.isArray(finalPayload?.scenes)) {
-        for (const [sceneIndex, generatedScene] of finalPayload.scenes.entries()) {
-          await applyClip({ ...generatedScene, __position: sceneIndex + 1 }, sceneIndex + 1);
+        for (const [index, generatedScene] of finalPayload.scenes.entries()) {
+          await applyClip({ ...generatedScene, __position: index + 1 }, index + 1);
         }
       }
-      if (written < total) throw new Error(`The script model returned ${written} of ${total} clips.`);
+      if (written < total) throw new Error(`The script model returned ${written} of ${total} sub-clips.`);
 
       if (tourTitle && isDefaultTitle(project.title)) project.title = tourTitle;
       project.status = 'ready';
@@ -1905,20 +2553,21 @@ export default async function render(root, params) {
       project.step = 4;
       await save();
       paint();
-      toast(`Script ready — ${total} clips written one after another, each continuing the last. Review per scene.`, 'ok');
+      toast(`Script ready — ${total} sub-clips written one after another, each continuing the last. Review per scene.`, 'ok');
     } catch (err) {
       await save().catch(() => {});
       paint();
       toast(
         written
-          ? `Script generation stopped at clip ${written + 1} of ${total}: ${err.message} The ${written} clip(s) already written were kept — press Generate all script to write the rest.`
-          : `Script generation failed at clip 1 of ${total || '?'}: ${err.message}`,
+          ? `Script generation stopped at sub-clip ${written + 1} of ${total}: ${err.message} The ${written} sub-clip(s) already written were kept — press Generate all script to write the rest.`
+          : `Script generation failed at sub-clip 1 of ${total || '?'}: ${err.message}`,
         'err',
         9000,
       );
     } finally {
       state.generatingScript = false;
       state.writingClip = null;
+      state.writingSubclip = null;
       state.scriptStatus = '';
       genButtons.forEach((btn) => {
         btn.disabled = false;
@@ -2164,7 +2813,7 @@ export default async function render(root, params) {
     const photos = property?.photos || [];
     ensureImageAnalysisRows(photos);
     const total = clamp(Number(count) || Number(project.script.settings.sceneCount) || 6, 1, 12);
-    const secs = wholeClipSeconds(duration || project.script.settings.duration, 8);
+    const secs = wholeSubclipSeconds(duration || project.script.settings.duration, SUB_CLIP_DEFAULT_SECONDS);
     const existing = scenes();
     const labelsFor = photos.map((_, index) => propertyPhotoLabel(index));
 
@@ -2192,15 +2841,15 @@ export default async function render(root, params) {
         const label = primary != null ? labelsFor[primary] : (prev.room || `Scene ${i + 1}`);
         const keep = preserveText && String(prev.narration || '').trim();
         const beat = TIMESTAMPED_BEATS[i];
-        return {
+        const scene = {
           id: prev.id || uid(),
           room: keep ? (prev.room || label) : label,
-          narration: prev.narration || '',
-          visualPrompt: prev.visualPrompt || '',
+          narration: keep ? prev.narration || '' : '',
+          visualPrompt: '',
           important: prev.important || '',
           negatives: prev.negatives || defaultNegatives(),
           camera: prev.camera || beat.camera,
-          duration: beat.end - beat.start,
+          duration: wholeSubclipSeconds(beat.end - beat.start, secs),
           start: beat.start,
           end: beat.end,
           timestamp: `${beatLabel(beat.start)}–${beatLabel(beat.end)}`,
@@ -2213,6 +2862,14 @@ export default async function render(root, params) {
           model: prev.model || project.script.settings.scriptModel || '',
           status: prev.status || 'draft',
         };
+        if (preserveText && Array.isArray(prev.subclips)) scene.subclips = prev.subclips;
+        else if (preserveText && String(prev.narration || '').trim()) {
+          scene.subclips = [makeSubclip(scene, primary, primary)];
+          scene.subclips[0].narration = String(prev.narration || '');
+          scene.subclips[0].visualPrompt = String(prev.visualPrompt || '');
+        }
+        syncSceneSubclips(scene, { forceSequential: !(preserveText && Array.isArray(prev.subclips)) });
+        return scene;
       });
       project.script.scenes = next;
       project.script.settings.sceneCount = 4;
@@ -2283,11 +2940,11 @@ export default async function render(root, params) {
       const primary = group[0] != null ? group[0] : null;
       const label = primary != null ? labelsFor[primary] : (prev.room || `Scene ${i + 1}`);
       const keep = preserveText && String(prev.narration || '').trim();
-      return {
+      const scene = {
         id: prev.id || uid(),
         room: keep ? (prev.room || label) : label,
-        narration: prev.narration || '',
-        visualPrompt: prev.visualPrompt || '',
+        narration: keep ? prev.narration || '' : '',
+        visualPrompt: '',
         important: prev.important || '',
         negatives: prev.negatives || defaultNegatives(),
         camera: prev.camera || 'slow push-in',
@@ -2299,6 +2956,15 @@ export default async function render(root, params) {
         model: prev.model || project.script.settings.scriptModel || '',
         status: prev.status || 'draft',
       };
+      if (preserveText && Array.isArray(prev.subclips)) scene.subclips = prev.subclips;
+      else if (preserveText && String(prev.narration || '').trim()) {
+        // Legacy text with no sub-clip list: attach it to the first pair.
+        scene.subclips = [makeSubclip(scene, group[0] ?? null, group.length > 1 ? group[1] : (group[0] ?? null))];
+        scene.subclips[0].narration = String(prev.narration || '');
+        scene.subclips[0].visualPrompt = String(prev.visualPrompt || '');
+      }
+      syncSceneSubclips(scene, { forceSequential: !(preserveText && Array.isArray(prev.subclips)) });
+      return scene;
     });
 
     project.script.scenes = next;
@@ -2316,10 +2982,11 @@ export default async function render(root, params) {
     const needs = force
       || !list.length
       || list.length !== desired
-      || list.some((s, i) => s.photoIndex == null && photos.length)
+      || list.some((s) => !Array.isArray(s.subclips) || !s.subclips.length)
+      || list.some((s) => !Array.isArray(s.photoIndexes) && s.photoIndex == null && photos.length)
       || (timestamped && list.some((s, i) => !s.timestamp || s.start !== TIMESTAMPED_BEATS[i]?.start || s.end !== TIMESTAMPED_BEATS[i]?.end));
     if (!needs) return list;
-    return buildScenePlan({ count: desired, duration: project.script.settings.duration, preserveText: preserveText && list.some((s) => String(s.narration || '').trim()) });
+    return buildScenePlan({ count: desired, duration: project.script.settings.duration, preserveText: preserveText && list.some((s) => String(s.narration || '').trim() || Array.isArray(s.subclips)) });
   }
 
   async function saveAndContinueFromImages() {
@@ -2470,8 +3137,15 @@ export default async function render(root, params) {
     // Show the scene list for the whole sequential run, even before the first
     // clip lands, so every clip's writing/generated state is visible as it
     // happens instead of the cards appearing only after clip 1 completes.
-    const hasScript = Boolean(state.generatingScript) || list.some((s) => String(s.narration || '').trim());
+    const entries = allSubclips();
+    const subclipCount = entries.length;
+    const hasScript = Boolean(state.generatingScript) || entries.some((e) => String(e.sub.narration || '').trim());
     const scriptProgress = state.scriptStatus || 'Preparing the sequential run…';
+    const sysInfo = systemInstructionInfo();
+    const sysMode = sysInfo.mode;
+    const sysCustomDraft = state.systemInstructionDraft !== undefined && state.systemInstructionDraft !== null
+      ? state.systemInstructionDraft
+      : sysInfo.custom;
     const categoryList = availableCategories();
     const style = stylePreset();
     const voice = voiceProviderInfo();
@@ -2485,6 +3159,7 @@ export default async function render(root, params) {
           ${list.map((scene, index) => {
             const assigned = assignedFor(scene);
             const cats = sceneCategories(assigned);
+            const subs = sceneSubclips(scene);
             return `<article class="plan-scene" data-plan-scene="${scene.id}">
               <div class="plan-scene-head">
                 <span class="scene-index">${index + 1}</span>
@@ -2492,7 +3167,7 @@ export default async function render(root, params) {
                 ${scene.timestamp ? `<span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}
                 <input class="input input-sm" style="max-width:200px" data-scene-field="room" data-scene-id="${scene.id}" value="${esc(scene.room)}" aria-label="Scene ${index + 1} name" />
                 <span style="flex:1"></span>
-                <span class="tiny muted">${assigned.length} reference image${assigned.length === 1 ? '' : 's'}</span>
+                <span class="tiny muted">${assigned.length} reference image${assigned.length === 1 ? '' : 's'} · ${subs.length} sub-clip${subs.length === 1 ? '' : 's'}</span>
               </div>
               ${scene.direction ? `<div class="tiny muted" style="margin:2px 0 6px">${esc(scene.direction)}</div>` : ''}
               <div class="plan-scene-cats">
@@ -2500,6 +3175,13 @@ export default async function render(root, params) {
                   ? cats.map((label) => `<span class="scene-cat">${esc(label)}</span>`).join('')
                   : `<span class="tiny faint">No categories yet</span>`}
               </div>
+              ${subs.length ? `<div class="plan-scene-subclips">
+                ${subs.map((sub, k) => `<span class="chip sub-anchor-chip" title="Sub-clip ${k + 1} of ${subs.length}: ${esc(subclipAnchorPair(scene, sub))} · ${wholeSubclipSeconds(sub.duration, settings.duration)}s">
+                  <span class="sub-anchor-num">${k + 1}</span>
+                  <span class="truncate">${esc(subclipAnchorPair(scene, sub))}</span>
+                  <span class="tiny faint">${esc(wholeSubclipSeconds(sub.duration, settings.duration))}s</span>
+                </span>`).join('')}
+              </div>` : ''}
               <div class="plan-scene-category-controls">
                 <span class="tiny muted">Reference categories</span>
                 <div class="cat-toggle-list">
@@ -2541,7 +3223,7 @@ export default async function render(root, params) {
           <div class="between wrap" style="gap:12px;align-items:flex-start">
             <div>
               <h3 style="margin:0;font-size:16px">Final review</h3>
-              <p class="small muted" style="margin:4px 0 0">${list.length} scene${list.length === 1 ? '' : 's'} · ${esc(settings.duration)}s each · ${esc(style.label)} style · ${esc(voice.label)} · ${photos.length} property image${photos.length === 1 ? '' : 's'} available. Confirm the scene groups, then generate the script.</p>
+              <p class="small muted" style="margin:4px 0 0">${list.length} scene${list.length === 1 ? '' : 's'} · ${subclipCount} sub-clip${subclipCount === 1 ? '' : 's'} (${SUB_CLIP_MIN_SECONDS}–${SUB_CLIP_MAX_SECONDS}s each) · ${esc(style.label)} style · ${esc(voice.label)} · ${photos.length} property image${photos.length === 1 ? '' : 's'} available. Confirm the scene groups and anchor pairs, then generate the script.</p>
             </div>
             <div class="flex wrap" style="gap:8px">
               <button class="btn" data-cancel-review ${state.generatingScript ? 'disabled' : ''}>${icon('left')} Back to editing</button>
@@ -2552,19 +3234,23 @@ export default async function render(root, params) {
             ${list.map((scene, index) => {
               const assigned = assignedFor(scene);
               const cats = sceneCategories(assigned);
+              const subs = sceneSubclips(scene);
               return `<div class="plan-review-row">
                 <div class="flex" style="gap:8px;align-items:center">
                   <span class="scene-index">${index + 1}</span>
                   ${clipBadgeHtml(index, list.length)}
                   ${scene.timestamp ? `<span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}
                   <strong style="font-size:12.5px">${esc(scene.room)}</strong>
-                  <span class="tiny faint">${assigned.length} image${assigned.length === 1 ? '' : 's'}</span>
+                  <span class="tiny faint">${assigned.length} image${assigned.length === 1 ? '' : 's'} · ${subs.length} sub-clip${subs.length === 1 ? '' : 's'}</span>
                 </div>
                 <div class="scene-cats">
                   ${cats.length
                     ? cats.map((label) => `<span class="scene-cat">${esc(label)}</span>`).join('')
                     : `<span class="tiny faint">No categories yet</span>`}
                 </div>
+                ${subs.length ? `<div class="plan-scene-subclips">
+                  ${subs.map((sub, k) => `<span class="chip sub-anchor-chip" title="${esc(subclipAnchorPair(scene, sub))} · ${wholeSubclipSeconds(sub.duration, settings.duration)}s"><span class="sub-anchor-num">${k + 1}</span><span class="truncate">${esc(subclipAnchorPair(scene, sub))}</span><span class="tiny faint">${esc(wholeSubclipSeconds(sub.duration, settings.duration))}s</span></span>`).join('')}
+                </div>` : ''}
                 <div class="plan-review-thumbs">
                   ${assigned.length
                     ? assigned.map((i) => `<div class="plan-review-thumb" title="${esc(propertyPhotoTitle(i))}"><img src="${esc(photos[i])}" alt="${esc(propertyPhotoTitle(i))}" loading="lazy" /><span>${esc(propertyPhotoTitle(i))}</span></div>`).join('')
@@ -2573,7 +3259,7 @@ export default async function render(root, params) {
               </div>`;
             }).join('')}
           </div>
-          <div class="callout info mt-3">${icon('info')} Generating auto-deletes the old script first, then writes the clips <strong>one after another</strong> with the live model (no mock): clip 1 first, then each next clip receives the summary of the clip before it — its exact last line and camera move — and continues from there, ending on the END CLIP. The approved image groups stay attached to their scenes.</div>
+          <div class="callout info mt-3">${icon('info')} Generating auto-deletes the old script first, then writes every anchor-paired sub-clip <strong>one after another</strong> with the live model (no mock): each sub-clip receives its START and END anchors, its own 5–8s timing and the trailing state of the sub-clip before it — its exact last line and camera move — and continues forward without reversing. Each sub-clip animation is written from its own anchor pair. The approved image groups stay attached to their scenes.</div>
         </div>`
       : '';
 
@@ -2594,7 +3280,7 @@ export default async function render(root, params) {
         ? `<div class="callout info script-progress mt-3" data-script-progress role="status" aria-live="polite" style="display:flex;align-items:center;gap:10px">
             <span class="spinner"></span>
             <div>
-              <strong>Writing every clip one after another</strong>
+              <strong>Writing every sub-clip one after another</strong>
               <div class="small" style="margin-top:2px">${esc(scriptProgress)}</div>
             </div>
           </div>`
@@ -2604,7 +3290,7 @@ export default async function render(root, params) {
         <div class="between wrap" style="gap:10px;align-items:flex-start">
           <div>
             <h3 style="margin:0;font-size:16px">Global configuration</h3>
-            <p class="small muted" style="margin:4px 0 0">These settings apply to every scene and clip in this tour. Duration controls the narration word budget, and the style preset shapes the writing and visual direction.</p>
+            <p class="small muted" style="margin:4px 0 0">These settings apply to every scene and sub-clip in this tour. Multi-image scenes split into sequential 5–8s sub-clips, one per anchor pair (1 image → one hold clip, 2 images → one pair, 3 images → two pairs). Duration controls the narration word budget inside the locked clip length.</p>
           </div>
           <div class="flex wrap" style="gap:6px">
             <span class="chip">${icon('video')} ${esc(style.label)}</span>
@@ -2658,6 +3344,42 @@ export default async function render(root, params) {
             </label>
             <span class="hint">${settings.presenterVisible !== false ? 'The presenter appears in lip-sync scenes (per-scene switches still apply).' : 'Hard override: the presenter face never appears — every clip is b-roll with no portrait sent, whatever the per-scene switches say. The script is written as detached voiceover.'}</span>
           </div>
+          <div class="instruction-panel full" data-system-instruction-panel>
+            <details open>
+              <summary>
+                <span class="flex" style="gap:6px;align-items:center">${icon('edit')} System instruction</span>
+                <span class="tiny faint">${sysMode === 'custom' ? (sysInfo.usingCustom ? 'Custom' : 'Custom (empty — using default)') : 'Built-in default'} · guardrails always on</span>
+              </summary>
+              <div class="instruction-body">
+                <label class="field full">
+                  <span class="label">Walkthrough system instruction</span>
+                  <select class="select" data-system-instruction-mode>
+                    <option value="default" ${sysMode === 'default' ? 'selected' : ''}>Built-in default — multi-property &amp; multi-presenter</option>
+                    <option value="custom" ${sysMode === 'custom' ? 'selected' : ''}>Custom instruction</option>
+                  </select>
+                  <span class="hint">The built-in default works for any property and any presenter: sequential 5–8s anchor-paired sub-clips, one stabilized motion from START to END, spatial lock, presenter integrity and forward-only continuity.</span>
+                </label>
+                ${sysMode === 'custom'
+                  ? `<label class="field full">
+                      <span class="label">Custom system instruction</span>
+                      <textarea class="textarea mono" rows="8" data-system-instruction-custom placeholder="Write your own walkthrough system instruction…">${esc(sysCustomDraft)}</textarea>
+                      <span class="hint">Replaces the built-in narrative instruction. Mandatory guardrails still apply: 5–8s sub-clips, START/END anchor tracking, single stabilized motion, spatial lock, presenter integrity and no reversing or retracing.</span>
+                    </label>
+                    <div class="flex wrap" style="gap:8px">
+                      <button class="btn btn-accent btn-sm" data-save-system-instruction>${icon('check')} Save custom instruction</button>
+                      <button class="btn btn-sm" data-reset-system-instruction>Reset to built-in default</button>
+                    </div>`
+                  : `<div class="field full">
+                      <span class="label">Built-in default instruction <span class="tiny faint">— read-only; choose Custom instruction to override</span></span>
+                      <textarea class="textarea mono" rows="8" readonly data-system-instruction-default>${esc(sysInfo.builtin)}</textarea>
+                    </div>`}
+                <details class="sys-guardrails">
+                  <summary class="tiny">Mandatory guardrails always appended</summary>
+                  <pre class="sys-guardrails-text">${esc(sysInfo.guardrails)}</pre>
+                </details>
+              </div>
+            </details>
+          </div>
           <div class="instruction-panel full">
             <details open>
               <summary>
@@ -2700,16 +3422,16 @@ export default async function render(root, params) {
             }
           </label>
           <label class="field">
-            <span class="label">Seconds / scene</span>
+            <span class="label">Sub-clip duration (5–8s)</span>
             ${
               (settings.videoStyle || '') === 'timestamped'
                 ? `<div class="locked-field" title="Timestamped beats set the length of each narration">
-                     ${icon('lock')} <span class="mono">8s · 10s · 7s · 5s</span>
+                     ${icon('lock')} <span class="mono">${TIMESTAMPED_BEATS.map((b) => `${wholeSubclipSeconds(b.end - b.start, SUB_CLIP_DEFAULT_SECONDS)}s`).join(' · ')}</span>
                      <span class="tiny faint">fixed</span>
                    </div>
-                   <span class="hint">Each segment’s narration is fitted to its timestamp window, and the whole tour is 30 seconds.</span>`
-                : `<input class="input" type="number" min="4" max="30" step="1" value="${esc(wholeClipSeconds(settings.duration, 8))}" data-setting="duration" />
-                   <span class="hint">Each narration is fitted to ~${Math.round((Number(settings.duration) || 8) * 2.4)} words.</span>`
+                   <span class="hint">Each segment’s narration is fitted inside its 5–8s sub-clip window.</span>`
+                : `<input class="input" type="number" min="${SUB_CLIP_MIN_SECONDS}" max="${SUB_CLIP_MAX_SECONDS}" step="1" value="${esc(wholeSubclipSeconds(settings.duration, SUB_CLIP_DEFAULT_SECONDS))}" data-setting="duration" />
+                   <span class="hint">Whole seconds, locked to ${SUB_CLIP_MIN_SECONDS}–${SUB_CLIP_MAX_SECONDS}s per sub-clip (default ${SUB_CLIP_DEFAULT_SECONDS}s). Each narration is fitted to ~${Math.round(wholeSubclipSeconds(settings.duration, SUB_CLIP_DEFAULT_SECONDS) * 2.4)} words; presenter lead/tail are carved inside this window.</span>`
             }
           </label>
           <label class="field">
@@ -2737,7 +3459,7 @@ export default async function render(root, params) {
             <div class="between wrap" style="gap:10px;align-items:flex-start">
               <div>
                 <h3 style="margin:0;font-size:15px">Scene image groups</h3>
-                <p class="small muted" style="margin:4px 0 0">Pre-assign exact reference categories per scene so the AI never groups unrelated rooms. Toggling a category moves all its photos into that scene and out of the others; you can still drag thumbnails or use the menus to fine-tune. The first group is labelled <strong>START CLIP</strong> and the last <strong>END CLIP</strong>, so the script writer always knows which clip opens the tour and which one must land the closing summary.</p>
+                <p class="small muted" style="margin:4px 0 0">Pre-assign exact reference categories per scene so the AI never groups unrelated rooms. Each scene’s approved photos become sequential anchor-paired sub-clips: 1 image → one hold clip, 2 images → one <span class="mono">img1→img2</span> pair, 3 images → <span class="mono">img1→img2</span> and <span class="mono">img2→img3</span>. Toggling a category moves all its photos into that scene and out of the others; drag thumbnails or use the menus to fine-tune. The first sub-clip is labelled <strong>START CLIP</strong> and the last <strong>END CLIP</strong>.</p>
               </div>
               <div class="flex wrap" style="gap:8px">
                 <button class="btn btn-sm" data-add-scene>${icon('plus')} Add scene</button>
@@ -2754,7 +3476,7 @@ export default async function render(root, params) {
 
       ${!state.scriptReview && list.length
         ? `<div class="between wrap mt-3" style="gap:10px;align-items:center">
-            <span class="tiny faint">Generating auto-deletes the old script first, then writes every clip one after another with the live model — each next clip gets the summary (last line + camera) of the clip before it. The approved image groups stay attached to their scenes.</span>
+            <span class="tiny faint">Generating auto-deletes the old script first, then writes every anchor-paired sub-clip one after another with the live model — each next sub-clip gets the START/END anchors, 5–8s lock and the trailing state (last line + camera) of the sub-clip before it. The approved image groups stay attached to their scenes.</span>
             <button class="btn btn-accent" data-gen-all-script ${state.analyzingImages || state.generatingScript ? 'disabled' : ''}>${state.generatingScript ? `<span class="spinner light"></span> ${esc(scriptProgress)}` : `${icon('sparkles')} Generate all script`}</button>
           </div>`
         : ''}
@@ -2763,7 +3485,7 @@ export default async function render(root, params) {
         ? `<div class="between wrap mt-4" style="align-items:flex-end;gap:10px">
             <div>
               <h3 style="margin:0;font-size:16px">${state.generatingScript ? 'Writing the script…' : 'Generated script'}</h3>
-              <p class="small muted" style="margin:4px 0 0">${state.generatingScript ? 'Clips are written one after another by the backend — each appears here the moment it is complete.' : 'Narration and the approved reference images for each scene.'}</p>
+              <p class="small muted" style="margin:4px 0 0">${state.generatingScript ? 'Sub-clips are written one after another by the backend — each appears here the moment it is complete.' : 'Edit each sub-clip’s anchors, 5–8s duration, visual write-up and narration below.'}</p>
             </div>
             <span class="tiny faint">${state.generatingScript ? 'Sequential generation' : 'Edits save automatically'}</span>
           </div>
@@ -2773,48 +3495,48 @@ export default async function render(root, params) {
         : `<div class="empty mt-3">
             <div class="empty-icon">${icon('file')}</div>
             <h3>Script output appears here</h3>
-            <p>Review the scene groups, then generate the script. Each scene will show its narration with the approved reference images in a row underneath.</p>
+            <p>Review the scene groups and anchor pairs, then generate the script. Every sub-clip will show its START/END anchors, 5–8s duration, visual direction and narration.</p>
           </div>`}
     `;
   }
 
   function sceneCard(scene, index) {
-    const words = wordCount(scene.narration);
-    const seconds = estimateSeconds(scene.narration);
-    const target = Number(scene.duration) || project.script.settings.duration;
-    const tooLong = seconds > target + 2.5;
-    const presenter = sceneIsPresenter(scene);
-    const timing = walkTiming(scene);
+    const settings = project.script.settings;
     const property = currentProperty();
     const photos = property?.photos || [];
-    const photoIndex = propertyPhotoIndex(scene, index);
-    const approved = scenePhotoList(scene).filter((i) => photos[i]);
-    const categories = sceneCategories(approved);
-    // Lip-sync scenes send the presenter portrait first, ahead of the room
-    // photos, so show it as reference 1 in the gallery.
+    const subs = sceneSubclips(scene);
+    const entries = allSubclips();
+    const presenter = sceneIsPresenter(scene);
     const agent = currentAgent();
     const presenterRef = presenter && agent?.image ? agent : null;
     const presenterRefLabel = presenterRef ? `Presenter ref — ${agent.name || 'Presenter'}` : '';
-    const modelOptions = [...new Set([scene.model || project.script.settings.scriptModel || config?.models?.script?.model || '', ...state.scriptModels.map((m) => m.id)])].filter(Boolean);
-    // Sequential script pipeline state, displayed per card: the clip being
-    // written right now, and the clips still queued behind it. Each finished
-    // clip's narration appears in place the moment it lands.
-    const writingNow = state.writingClip === index + 1;
-    const queued = Boolean(state.generatingScript) && !writingNow && !String(scene.narration || '').trim();
+    const approved = scenePhotoList(scene).filter((i) => photos[i]);
+    const categories = sceneCategories(approved);
+    const photoIndex = propertyPhotoIndex(scene, index);
+    const modelOptions = [...new Set([scene.model || settings.scriptModel || config?.models?.script?.model || '', ...state.scriptModels.map((m) => m.id)])].filter(Boolean);
+    const sceneEntries = entries.filter((e) => e.scene.id === scene.id);
+    const writingEntry = state.generatingScript
+      ? sceneEntries.find((e) => (state.writingSubclip ? e.id === state.writingSubclip : state.writingClip === e.flatIndex + 1)) || null
+      : null;
+    const queuedCount = state.generatingScript
+      ? sceneEntries.filter((e) => !String(e.sub.narration || '').trim() && !(writingEntry && writingEntry.id === e.id)).length
+      : 0;
+    const firstTiming = subs[0] ? walkTiming(scene, subs[0]) : walkTiming(scene);
 
-    return `<article class="scene-card${writingNow ? ' is-writing' : ''}" data-scene-card="${scene.id}">
+    return `<article class="scene-card${writingEntry ? ' is-writing' : ''}" data-scene-card="${scene.id}">
       <div class="scene-head">
         <span class="scene-index">${index + 1}</span>
         ${clipBadgeHtml(index, scenes().length)}
-        ${writingNow
-          ? `<span class="chip clip-seq-chip" data-scene-writing="${index + 1}">${icon('sparkles')} Writing clip ${index + 1} of ${scenes().length}…</span>`
-          : queued
-            ? `<span class="chip clip-seq-chip" data-scene-queued="${index + 1}">${icon('clock')} Queued · clip ${index + 1}</span>`
+        <span class="chip">${icon('film')} ${subs.length} sub-clip${subs.length === 1 ? '' : 's'}</span>
+        ${writingEntry
+          ? `<span class="chip clip-seq-chip" data-scene-writing="${writingEntry.flatIndex + 1}">${icon('sparkles')} Writing sub-clip ${writingEntry.flatIndex + 1} of ${writingEntry.flatTotal}…</span>`
+          : queuedCount
+            ? `<span class="chip clip-seq-chip" data-scene-queued="${index + 1}">${icon('clock')} ${queuedCount} queued</span>`
             : ''}
         ${scene.timestamp ? `<span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}${scene.role ? ` · ${esc(scene.role)}` : ''}</span>` : ''}
         <input class="input" style="max-width:180px;padding:5px 9px;font-weight:650;font-size:12.5px" value="${esc(scene.room)}" data-scene-field="room" data-scene-id="${scene.id}" aria-label="Room name" />
         <span class="spacer"></span>
-        <label class="switch" title="${presenterVisibilityOn() ? 'Render this scene as a talking-head lip-sync shot' : 'Presenter visibility is off — this scene always renders as b-roll'}">
+        <label class="switch" title="${presenterVisibilityOn() ? 'Render this scene’s sub-clips as talking-head lip-sync shots' : 'Presenter visibility is off — every sub-clip renders as b-roll'}">
           <input type="checkbox" data-scene-field="presenter" data-scene-id="${scene.id}" ${presenter ? 'checked' : ''} ${presenterVisibilityOn() ? '' : 'disabled'} />
           <span class="switch-track"></span>
           <span class="switch-label tiny">${presenter ? 'Lip-sync' : 'B-roll'}</span>
@@ -2826,15 +3548,11 @@ export default async function render(root, params) {
         </div>
       </div>
       <div class="scene-body">
-        <label class="field full">
-          <span class="label">Narration <span class="words ${tooLong ? 'warn' : ''}" data-words="${scene.id}">${words} words · ~${seconds}s speech${presenter && timing.clip !== timing.speech ? ` · ${timing.clip}s clip (${timing.lead}s walk-in + ${timing.tail}s tail)` : ''}${tooLong ? ` — too long for ${target}s` : ''}</span></span>
-          <textarea class="textarea" rows="3" data-scene-field="narration" data-scene-id="${scene.id}" placeholder="What the presenter says, in their own voice…">${esc(scene.narration)}</textarea>
-        </label>
         <div class="field full">
-          <span class="label">Approved reference images <span class="tiny faint">— ${presenterRef ? 'presenter portrait is reference 1; tap a room thumbnail to make it primary' : 'tap a thumbnail to make it this clip’s primary image'}</span></span>
+          <span class="label">Approved reference images <span class="tiny faint">— ${presenterRef ? 'presenter portrait is reference 1; ' : ''}tap a thumbnail to make it the first reference (sub-clips rebuild in image order)</span></span>
           ${categories.length ? `<div class="scene-cats">${categories.map((label) => `<span class="scene-cat">${esc(label)}</span>`).join('')}</div>` : ''}
           ${approved.length || presenterRef
-            ? `<div class="scene-gallery" role="group" aria-label="Approved reference images for this clip">
+            ? `<div class="scene-gallery" role="group" aria-label="Approved reference images for this scene">
                 ${presenterRef ? `<div class="scene-gallery-item presenter-ref" title="${esc(presenterRefLabel)} — identity reference sent first to the video agent">
                     <span class="scene-gallery-num">P</span>
                     <img src="${esc(presenterRef.image)}" alt="${esc(presenterRefLabel)}" loading="lazy" />
@@ -2853,39 +3571,36 @@ export default async function render(root, params) {
         </div>
         <div class="scene-tools">
           <label class="field">
-            <span class="label">Script AI for this clip</span>
-            <input class="input mono" list="script-model-options" data-scene-field="model" data-scene-id="${scene.id}" value="${esc(scene.model || project.script.settings.scriptModel || config?.models?.script?.model || '')}" placeholder="${esc(config?.models?.script?.model || 'anthropic/claude-sonnet-5')}" />
+            <span class="label">Script AI for this scene</span>
+            <input class="input mono" list="script-model-options" data-scene-field="model" data-scene-id="${scene.id}" value="${esc(scene.model || settings.scriptModel || config?.models?.script?.model || '')}" placeholder="${esc(config?.models?.script?.model || 'anthropic/claude-sonnet-5')}" />
           </label>
           <div class="field">
-            <span class="label">Script actions</span>
+            <span class="label">Scene actions</span>
             <div class="flex wrap" style="gap:6px">
-              <button class="btn btn-sm" data-copy-scene="${scene.id}">${icon('copy')} Copy</button>
-              <button class="btn btn-sm" data-regenerate-scene="${scene.id}" title="Deletes the old script for this clip first, then writes a fresh one from its approved references, categories, your instructions and the summary of the past">${icon('refresh')} Regenerate script</button>
+              <button class="btn btn-sm" data-copy-scene="${scene.id}">${icon('copy')} Copy scene script</button>
             </div>
           </div>
         </div>
         <label class="field full">
-          <span class="label">Important details <span class="tiny faint">— must appear in the clip</span></span>
+          <span class="label">Important details <span class="tiny faint">— must appear in every sub-clip of this scene</span></span>
           <textarea class="textarea" rows="2" data-scene-field="important" data-scene-id="${scene.id}" placeholder="White shaker cabinets; stone island; north-facing window…">${esc(scene.important || '')}</textarea>
-        </label>
-        <label class="field">
-          <span class="label">Visual direction</span>
-          <textarea class="textarea" rows="2" data-scene-field="visualPrompt" data-scene-id="${scene.id}" placeholder="Slow push-in, soft window light…">${esc(scene.visualPrompt || '')}</textarea>
         </label>
         <label class="field full">
           <span class="label">Negative prompt <span class="tiny faint">— elements the video agent must avoid</span></span>
           <textarea class="textarea mono" rows="2" data-scene-field="negatives" data-scene-id="${scene.id}" placeholder="No invented furniture, no people, no text…">${esc(sceneNegatives(scene))}</textarea>
         </label>
-        <div class="stack" style="gap:12px">
+        <div class="scene-tools">
           <label class="field">
-            <span class="label">Camera move</span>
-            <input class="input" value="${esc(scene.camera || '')}" data-scene-field="camera" data-scene-id="${scene.id}" placeholder="slow dolly-in" />
+            <span class="label">Camera move <span class="tiny faint">— one stabilized motion per sub-clip</span></span>
+            <input class="input" value="${esc(scene.camera || '')}" data-scene-field="camera" data-scene-id="${scene.id}" placeholder="slow forward glide" />
           </label>
-          <label class="field">
-            <span class="label">Narration length (4–30s)${scene.timestamp ? ' — locked to this timestamped beat' : ''}</span>
-            <input class="input" type="number" min="4" max="30" step="1" value="${esc(wholeClipSeconds(scene.duration || project.script.settings.duration, 8))}" data-scene-field="duration" data-scene-id="${scene.id}" ${scene.timestamp ? 'readonly title="Locked to the timestamped segment window"' : ''} />
-            <span class="hint">${scene.timestamp ? `Timestamped segment ${esc(scene.timestamp)} — the narration must fill this window. ${presenter ? `Presenter clip: ${timing.clip}s total with ${timing.lead}s walk-in and ${timing.tail}s tail.` : ''}` : presenter ? `Presenter clip: ${timing.clip}s total with ${timing.lead}s walk-in and ${timing.tail}s tail.` : 'B-roll clip length.'}</span>
-          </label>
+          <div class="field">
+            <span class="label">Sub-clip pacing</span>
+            <div class="locked-field" title="Every anchor-paired sub-clip is locked to 5–8 whole seconds">
+              ${icon('lock')} <span class="mono">${SUB_CLIP_MIN_SECONDS}–${SUB_CLIP_MAX_SECONDS}s per sub-clip</span>
+              <span class="tiny faint">${firstTiming.presenter ? `${firstTiming.lead}s lead · ${firstTiming.tail}s tail inside clip` : 'whole-second clip'}</span>
+            </div>
+          </div>
         </div>
         ${scene.timestamp || scene.direction
           ? `<label class="field full">
@@ -2893,19 +3608,107 @@ export default async function render(root, params) {
               <textarea class="textarea" rows="2" data-scene-field="direction" data-scene-id="${scene.id}" placeholder="Anchor frame on the arrival category; slow pan into the next category…">${esc(scene.direction || '')}</textarea>
             </label>`
           : ''}
-        <details class="video-agent-prompt">
-          <summary>${icon('sparkles')} Full prompt sent to the video agent</summary>
-          <textarea class="textarea mono" rows="6" readonly data-video-prompt="${scene.id}">${esc(videoPromptFor(scene))}</textarea>
-          <span class="hint">Includes every approved image, category, must-show detail, camera direction, continuity hand-off and negative constraint.</span>
-        </details>
+        <div class="subclip-section">
+          <div class="between wrap" style="gap:8px;align-items:flex-start">
+            <div>
+              <h4 class="subclip-section-title">Sub-clips <span class="tiny faint">— sequential anchor pairs (${SUB_CLIP_MIN_SECONDS}–${SUB_CLIP_MAX_SECONDS}s each)</span></h4>
+              <p class="tiny muted" style="margin:2px 0 0">Each sub-clip owns its START/END images, duration, visual write-up and narration. A 1-image scene is one hold clip; 2 images = one pair; 3 images = two pairs (img1→img2, img2→img3).</p>
+            </div>
+          </div>
+          <div class="subclip-list">
+            ${subs.map((sub, k) => {
+              const entry = entries.find((e) => e.id === sub.id) || sceneEntries[k];
+              const flatIndex = entry ? entry.flatIndex : k;
+              const flatTotal = entry ? entry.flatTotal : subs.length;
+              const writingNow = state.generatingScript && (
+                state.writingSubclip ? state.writingSubclip === sub.id : state.writingClip === flatIndex + 1
+              );
+              const queued = state.generatingScript && !writingNow && !String(sub.narration || '').trim();
+              const badge = subclipWordBadge(scene, sub);
+              const refs = subclipAnchorRefs(scene, sub);
+              const startIdx = anchorIndex(sub.startPhotoIndex);
+              const endIdx = anchorIndex(sub.endPhotoIndex);
+              const startPhoto = startIdx != null ? photos[startIdx] : null;
+              const endPhoto = endIdx != null ? photos[endIdx] : null;
+              const optionList = [...new Set([
+                ...approved,
+                ...[startIdx, endIdx].filter((i) => i != null && i >= 0 && photos[i]),
+              ])];
+              const subPresenter = subclipIsPresenter(scene, sub);
+              return `<section class="subclip-card${writingNow ? ' is-writing' : ''}" data-subclip-card="${sub.id}" data-scene-id="${scene.id}">
+                <div class="subclip-head">
+                  <span class="subclip-index">${k + 1}</span>
+                  <span class="tiny muted">Sub-clip ${k + 1} of ${subs.length}</span>
+                  ${clipBadgeHtml(flatIndex, flatTotal)}
+                  ${writingNow
+                    ? `<span class="chip clip-seq-chip" data-subclip-writing="${sub.id}">${icon('sparkles')} Writing sub-clip ${flatIndex + 1} of ${flatTotal}…</span>`
+                    : queued
+                      ? `<span class="chip clip-seq-chip" data-subclip-queued="${sub.id}">${icon('clock')} Queued · ${flatIndex + 1} of ${flatTotal}</span>`
+                      : ''}
+                  <span class="sub-anchor-label truncate" title="${esc(subclipAnchorPair(scene, sub))}">${esc(refs.start || 'No start')} → ${esc(refs.end || 'No end')}</span>
+                  <span class="spacer"></span>
+                  <button class="btn btn-sm" data-copy-subclip="${sub.id}" title="Copy this sub-clip’s narration and visual direction">${icon('copy')} Copy</button>
+                  <button class="btn btn-sm" data-regenerate-subclip="${sub.id}" ${state.generatingScript ? 'disabled' : ''} title="Deletes this sub-clip’s old script first, then writes a fresh one from its START/END anchors and scene context — other sub-clips are untouched">${icon('refresh')} Regenerate sub-clip</button>
+                </div>
+                <div class="subclip-anchors">
+                  <div class="subclip-anchor">
+                    <span class="label">Start image</span>
+                    <div class="subclip-anchor-row">
+                      <div class="subclip-anchor-thumb">${startPhoto ? `<img src="${esc(startPhoto)}" alt="${esc(refs.start || 'Start anchor')}" loading="lazy" />` : icon('image')}</div>
+                      <select class="select select-sm" data-sub-field="startPhotoIndex" data-sub-id="${sub.id}" data-scene-id="${scene.id}" aria-label="Start image for sub-clip ${k + 1}" ${optionList.length ? '' : 'disabled'}>
+                        ${optionList.length
+                          ? optionList.map((i) => `<option value="${i}" ${anchorIndex(sub.startPhotoIndex) === i ? 'selected' : ''}>${esc(propertyPhotoTitle(i))}</option>`).join('')
+                          : '<option value="">No approved images</option>'}
+                      </select>
+                    </div>
+                  </div>
+                  <span class="subclip-arrow" aria-hidden="true">→</span>
+                  <div class="subclip-anchor">
+                    <span class="label">End image</span>
+                    <div class="subclip-anchor-row">
+                      <div class="subclip-anchor-thumb">${endPhoto ? `<img src="${esc(endPhoto)}" alt="${esc(refs.end || 'End anchor')}" loading="lazy" />` : icon('image')}</div>
+                      <select class="select select-sm" data-sub-field="endPhotoIndex" data-sub-id="${sub.id}" data-scene-id="${scene.id}" aria-label="End image for sub-clip ${k + 1}" ${optionList.length ? '' : 'disabled'}>
+                        ${optionList.length
+                          ? optionList.map((i) => `<option value="${i}" ${anchorIndex(sub.endPhotoIndex) === i ? 'selected' : ''}>${esc(propertyPhotoTitle(i))}</option>`).join('')
+                          : '<option value="">No approved images</option>'}
+                      </select>
+                    </div>
+                  </div>
+                  <label class="field subclip-duration-field">
+                    <span class="label">Duration</span>
+                    <div class="subclip-duration-input">
+                      <input class="input input-sm" type="number" min="${SUB_CLIP_MIN_SECONDS}" max="${SUB_CLIP_MAX_SECONDS}" step="1" value="${esc(wholeSubclipSeconds(sub.duration ?? scene.duration ?? settings.duration, settings.duration))}" data-sub-field="duration" data-sub-id="${sub.id}" data-scene-id="${scene.id}" aria-label="Sub-clip duration in seconds" />
+                      <span class="tiny faint">s</span>
+                    </div>
+                  </label>
+                </div>
+                <div class="subclip-body">
+                  <label class="field full">
+                    <span class="label">Visual write-up <span class="tiny faint">— brief, focused strictly on the START → END transition</span></span>
+                    <textarea class="textarea" rows="2" data-sub-field="visualPrompt" data-sub-id="${sub.id}" data-scene-id="${scene.id}" placeholder="${esc(startIdx === endIdx ? 'Hold on the anchor image; subtle breathing movement only…' : 'Slow forward glide from the start view into the end view, keeping geometry and light unchanged…')}">${esc(sub.visualPrompt || '')}</textarea>
+                  </label>
+                  <label class="field full">
+                    <span class="label">Narration <span class="words ${badge.over ? 'warn' : ''}" data-sub-words="${sub.id}">${esc(badge.text)}</span></span>
+                    <textarea class="textarea" rows="3" data-sub-field="narration" data-sub-id="${sub.id}" data-scene-id="${scene.id}" placeholder="${subPresenter ? 'What the presenter says in this sub-clip, closing as the camera lands on the end image…' : 'Short voiceover line timed to close as the camera lands on the end image…'}">${esc(sub.narration || '')}</textarea>
+                  </label>
+                </div>
+                <details class="video-agent-prompt">
+                  <summary>${icon('sparkles')} Full prompt sent to the video agent for this sub-clip</summary>
+                  <textarea class="textarea mono" rows="6" readonly data-video-prompt="${sub.id}">${esc(videoPromptFor(scene, sub))}</textarea>
+                  <span class="hint">Includes only this sub-clip’s START/END anchors${subPresenter ? ' + presenter portrait' : ''}, one stabilized motion, spatial lock, presenter ${subPresenter ? 'integrity, ' : ''}5–8s timing, continuity hand-off and negative constraints.</span>
+                </details>
+              </section>`;
+            }).join('') || `<div class="callout warn" style="font-size:11.5px">${icon('image')} Approve at least one reference image to create sub-clips.</div>`}
+          </div>
+        </div>
       </div>
     </article>`;
   }
 
   function stepVoice() {
-    const list = scenes();
+    const entries = allSubclips();
     const presenterMode = presenterVisibilityOn() && project.script.settings.presenterMode !== false;
-    const ready = list.filter((s) => project.audio[s.id]?.url).length;
+    const ready = entries.filter((e) => project.audio[e.id]?.url).length;
     const ttsReady = config?.features?.tts !== false;
     const ttsLive = Boolean(config?.models?.voice?.configured) && !config?.models?.voice?.mockMode;
     const mic = microphoneStatus();
@@ -2917,17 +3720,17 @@ export default async function render(root, params) {
       <div class="between wrap" style="align-items:flex-start;gap:14px">
         <div>
           <h2 class="wizard-title">Narrate the tour</h2>
-          <p class="wizard-desc" style="margin-bottom:0">Generate AI voice from each scene’s script, record in the browser, or upload pre-recorded audio. Presenter scenes add a silent walk-in before the voiceover and a short tail after it, so the narration lands while they are moving through the room. 2–30 seconds per scene.</p>
+          <p class="wizard-desc" style="margin-bottom:0">Every anchor-paired sub-clip has its own concise narration line, timed to close as the camera finishes the transition into its END image. Generate AI voice from the sub-clip’s script, record in the browser, or upload pre-recorded audio. Each rendered sub-clip is locked to 5–8 whole seconds; presenter scenes carve a silent lead and short tail inside that window.</p>
         </div>
         <div class="page-actions">
-          <span class="badge ${ready === list.length && list.length ? 'completed' : 'draft'}">${ready}/${list.length} narrated</span>
-          <button class="btn btn-accent" data-tts-all ${ttsReady && list.length ? '' : 'disabled'}>${icon('sparkles')} Generate AI voice</button>
+          <span class="badge ${ready === entries.length && entries.length ? 'completed' : 'draft'}">${ready}/${entries.length} narrated</span>
+          <button class="btn btn-accent" data-tts-all ${ttsReady && entries.length ? '' : 'disabled'}>${icon('sparkles')} Generate AI voice</button>
         </div>
       </div>
 
       ${
         presenterMode
-          ? `<div class="callout info mt-3">${icon('mic')} In lip-sync mode every presenter scene needs audio. Scenes marked <strong>B-roll</strong> can stay silent. If you upload a long take, it is trimmed to 30 seconds.</div>`
+          ? `<div class="callout info mt-3">${icon('mic')} In lip-sync mode every presenter sub-clip needs audio. Sub-clips marked <strong>B-roll</strong> can stay silent. Uploaded recordings longer than 30 seconds are trimmed; aim for each sub-clip’s narration window.</div>`
           : `<div class="callout mt-3">${icon('info')} B-roll mode is on, so audio is optional. Turn on presenter lip-sync in the Presenter step to use narration for lip movement.</div>`
       }
 
@@ -2950,28 +3753,28 @@ export default async function render(root, params) {
       <div class="card card-pad mt-3">
         <div>
           <h3 style="margin:0;font-size:15px">Walkthrough timing</h3>
-          <p class="small muted" style="margin:4px 0 0">Presenter clips are timed to physical movement: the voiceover starts after a silent walk-in and the clip holds for a short tail after the last word. B-roll clips use the narration length only.</p>
+          <p class="small muted" style="margin:4px 0 0">Sub-clip length is locked to 5–8 whole seconds. In presenter sub-clips the voiceover starts after a silent walk-in and the clip holds for a short tail after the last word — both are carved inside the locked clip window, so the narration must fit the remaining speech seconds.</p>
         </div>
         <div class="config-grid mt-2">
           <label class="field">
             <span class="label">Walk-in before speech (seconds)</span>
             <input class="input" type="number" min="0" max="5" step="0.1" value="${esc(walkLead)}" data-setting="walkLead" />
-            <span class="hint">Silent time for the presenter to enter and face the room.</span>
+            <span class="hint">Silent time for the presenter to enter and face the room (inside the sub-clip).</span>
           </label>
           <label class="field">
             <span class="label">Walk-out after speech (seconds)</span>
             <input class="input" type="number" min="0" max="5" step="0.1" value="${esc(walkTail)}" data-setting="walkTail" />
-            <span class="hint">Time to settle in the space before the clip ends.</span>
+            <span class="hint">Time to settle in the space before the sub-clip ends (inside the sub-clip).</span>
           </label>
         </div>
       </div>
 
       ${
-        list.length
-          ? `<div class="mt-3">${list.map((scene, index) => voiceRow(scene, index)).join('')}</div>`
+        entries.length
+          ? `<div class="mt-3">${entries.map((entry, index) => voiceRow(entry, index)).join('')}</div>`
           : `<div class="empty mt-3">
               <div class="empty-icon">${icon('mic')}</div>
-              <h3>No scenes to narrate</h3>
+              <h3>No sub-clips to narrate</h3>
               <p>Generate or add scenes in the Script step first.</p>
               <button class="btn" data-step="4">Go to script ${icon('right')}</button>
             </div>`
@@ -2979,13 +3782,16 @@ export default async function render(root, params) {
     `;
   }
 
-  function voiceRow(scene, index) {
-    const audio = project.audio[scene.id];
-    const active = state.recScene === scene.id && state.recorder;
-    const synthing = state.tts.has(scene.id);
-    const presenter = sceneIsPresenter(scene);
-    const timing = walkTiming(scene);
-    const canTts = config?.features?.tts !== false && Boolean(String(scene.narration || '').trim());
+  function voiceRow(entry, index) {
+    if (!entry) return '';
+    const { scene, sub } = entry;
+    const subId = sub.id;
+    const audio = project.audio[subId];
+    const active = state.recScene === subId && state.recorder;
+    const synthing = state.tts.has(subId);
+    const presenter = subclipIsPresenter(scene, sub);
+    const timing = walkTiming(scene, sub);
+    const canTts = config?.features?.tts !== false && Boolean(String(sub.narration || '').trim());
     const sourceLabel =
       audio?.source === 'recording'
         ? 'Recorded in browser'
@@ -3004,32 +3810,34 @@ export default async function render(root, params) {
         <button class="btn btn-block" disabled>${icon('sparkles')} Please wait</button>`;
     } else if (active) {
       side = `<div class="audio-box">
-          <div class="between"><span class="flex small" style="gap:6px"><span class="rec-dot"></span> Recording</span><span class="timer" data-rec-timer="${scene.id}">0.0s</span></div>
-          <div class="level mt-2"><div class="level-fill" data-level="${scene.id}" style="width:0%"></div></div>
+          <div class="between"><span class="flex small" style="gap:6px"><span class="rec-dot"></span> Recording</span><span class="timer" data-rec-timer="${subId}">0.0s</span></div>
+          <div class="level mt-2"><div class="level-fill" data-level="${subId}" style="width:0%"></div></div>
         </div>
         <button class="btn btn-danger btn-block" data-stop-rec>${icon('stop')} Stop &amp; use take</button>`;
     } else if (audio?.url) {
       side = `<div class="audio-box"><audio controls preload="metadata" src="${esc(audio.url)}"></audio></div>
-        <button class="btn btn-sm btn-block" data-tts="${scene.id}" ${canTts ? '' : 'disabled'}>${icon('sparkles')} AI voice from script</button>
+        <button class="btn btn-sm btn-block" data-tts="${subId}" ${canTts ? '' : 'disabled'}>${icon('sparkles')} AI voice from script</button>
         <div class="flex" style="gap:6px">
-          <button class="btn btn-sm grow" data-record="${scene.id}">${icon('mic')} Re-record</button>
-          <button class="btn btn-sm" data-upload-audio="${scene.id}">${icon('upload')} Replace</button>
-          <button class="btn btn-sm btn-icon btn-danger" data-remove-audio="${scene.id}" title="Remove audio">${icon('trash')}</button>
+          <button class="btn btn-sm grow" data-record="${subId}">${icon('mic')} Re-record</button>
+          <button class="btn btn-sm" data-upload-audio="${subId}">${icon('upload')} Replace</button>
+          <button class="btn btn-sm btn-icon btn-danger" data-remove-audio="${subId}" title="Remove audio">${icon('trash')}</button>
         </div>
         <span class="tiny faint">${esc(sourceLabel)}</span>`;
     } else {
-      side = `<button class="btn btn-accent btn-block" data-record="${scene.id}">${icon('mic')} Record narration</button>
-        <button class="btn btn-block" data-upload-audio="${scene.id}">${icon('upload')} Upload audio file</button>
-        <button class="btn btn-block" data-tts="${scene.id}" ${canTts ? '' : 'disabled'}>${icon('sparkles')} Generate AI voice</button>
+      side = `<button class="btn btn-accent btn-block" data-record="${subId}">${icon('mic')} Record narration</button>
+        <button class="btn btn-block" data-upload-audio="${subId}">${icon('upload')} Upload audio file</button>
+        <button class="btn btn-block" data-tts="${subId}" ${canTts ? '' : 'disabled'}>${icon('sparkles')} Generate AI voice</button>
         <span class="tiny faint">WAV, MP3, M4A or WebM · or AI voice from the script</span>`;
     }
 
-    return `<div class="voice-row" data-voice-row="${scene.id}">
+    return `<div class="voice-row" data-voice-row="${subId}">
       <div class="voice-script">
-        <div class="flex" style="gap:7px">
-          <span class="scene-index">${index + 1}</span>
+        <div class="flex wrap" style="gap:7px;align-items:center">
+          <span class="scene-index">${entry.flatIndex + 1}</span>
+          ${clipBadgeHtml(entry.flatIndex, entry.flatTotal)}
           ${scene.timestamp ? `<span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}
           <strong>${esc(scene.room)}</strong>
+          <span class="tiny faint">sub-clip ${entry.subIndex + 1}/${entry.subTotal} · ${esc(subclipAnchorPair(scene, sub))}</span>
           <span class="badge ${presenter ? 'ready' : 'draft'}">${presenter ? 'lip-sync' : 'b-roll'}</span>
           ${
             audio?.url
@@ -3039,8 +3847,8 @@ export default async function render(root, params) {
                 : ''
           }
         </div>
-        <p class="mt-1" style="color:var(--ink-2);font-size:12.5px;line-height:1.5">${esc(scene.narration || 'No narration text for this scene yet.')}</p>
-        ${presenter && timing.clip !== timing.speech ? `<p class="tiny faint" style="margin:4px 0 0">${timing.speech}s narration + ${timing.lead}s walk-in + ${timing.tail}s tail = ${timing.clip}s clip</p>` : ''}
+        <p class="mt-1" style="color:var(--ink-2);font-size:12.5px;line-height:1.5">${esc(sub.narration || 'No narration text for this sub-clip yet.')}</p>
+        <p class="tiny faint" style="margin:4px 0 0">${presenter && timing.clip !== timing.speech ? `${timing.speech}s narration + ${timing.lead}s walk-in + ${timing.tail}s tail = ${timing.clip}s sub-clip` : `${timing.speech}s narration · ${timing.clip}s sub-clip`}</p>
       </div>
       <div class="voice-side">${side}</div>
     </div>`;
@@ -3048,14 +3856,14 @@ export default async function render(root, params) {
 
   function stepGenerate() {
     const stats = projectStats(project);
-    const list = scenes();
+    const entries = allSubclips();
     const active = controller.activeClips().length;
     const mock = Boolean(config?.mockMode);
     return `
       <div class="between wrap" style="align-items:flex-start;gap:14px">
         <div>
-          <h2 class="wizard-title">Generate the clips</h2>
-          <p class="wizard-desc" style="margin-bottom:0">Each scene becomes one HD clip. Presenter scenes send the presenter portrait plus the room reference and timed narration to Seedance 2.5, so the presenter walks through the actual space while speaking. B-roll scenes use the property photo as their only reference.</p>
+          <h2 class="wizard-title">Generate the sub-clips</h2>
+          <p class="wizard-desc" style="margin-bottom:0">Each anchor-paired sub-clip renders as its own 5–8s clip, strictly one after another. Presenter sub-clips send the presenter portrait plus the START and END anchor images with timed narration so the presenter moves from the start perspective into the end perspective while speaking. B-roll sub-clips send their START and END anchors as references (single-image hold clips use the image directly).</p>
         </div>
         <div class="flex wrap">
           ${
@@ -3068,13 +3876,13 @@ export default async function render(root, params) {
       </div>
 
       ${mock ? `<div class="callout mock mt-3">${icon('info')} Mock mode: clips simulate progress and finish without a video file. Add Higgsfield keys in the admin console to render real lip-synced video.</div>` : ''}
-      ${project.paused ? `<div class="callout warn mt-3">${icon('pause')} Generation is paused. Running provider jobs continue in the background; resume to keep polling and fan out the rest.</div>` : ''}
+      ${project.paused ? `<div class="callout warn mt-3">${icon('pause')} Generation is paused. Running provider jobs continue in the background; resume to keep polling and continue down the queue.</div>` : ''}
 
       <div class="gen-toolbar mt-3">
         <div class="grow">
           <div class="between" style="margin-bottom:6px">
-            <span class="small" style="font-weight:650" data-gen-count>${stats.done} of ${stats.total} clips complete${stats.failed ? ` · ${stats.failed} failed` : ''}</span>
-            <span class="tiny faint">${esc(project.script.settings.resolution)} · ${esc(project.script.settings.aspectRatio)} · ${esc(project.script.settings.concurrency)} parallel · ${esc(voiceProviderInfo().modeLabel)} voice</span>
+            <span class="small" style="font-weight:650" data-gen-count>${stats.done} of ${stats.total} sub-clips complete${stats.failed ? ` · ${stats.failed} failed` : ''}</span>
+            <span class="tiny faint">${esc(project.script.settings.resolution)} · ${esc(project.script.settings.aspectRatio)} · sequential · ${esc(voiceProviderInfo().modeLabel)} voice</span>
           </div>
           <div class="progress-bar"><span data-gen-progress style="width:${stats.percent}%"></span></div>
         </div>
@@ -3082,55 +3890,63 @@ export default async function render(root, params) {
       </div>
 
       ${
-        list.length
-          ? `<div class="clip-grid">${list.map((scene, index) => clipCard(scene, index)).join('')}</div>`
+        entries.length
+          ? `<div class="clip-grid">${entries.map((entry, index) => clipCard(entry, index)).join('')}</div>`
           : `<div class="empty mt-3">
               <div class="empty-icon">${icon('film')}</div>
-              <h3>No scenes yet</h3>
-              <p>Add scenes and narration before generating clips.</p>
+              <h3>No sub-clips yet</h3>
+              <p>Add scenes, images and narration before generating clips.</p>
               <button class="btn" data-step="4">Go to script ${icon('right')}</button>
             </div>`
       }
     `;
   }
 
-  function clipCard(scene, index) {
-    const clip = project.clips[scene.id];
+  function clipCard(entry, index) {
+    if (!entry) return '';
+    const { scene, sub } = entry;
+    const subId = sub.id;
+    const clip = project.clips[subId];
     const status = clip?.status || 'pending';
-    const presenter = sceneIsPresenter(scene);
+    const presenter = subclipIsPresenter(scene, sub);
     const property = currentProperty();
     const agent = currentAgent();
     const photos = property?.photos || [];
-    const approved = scenePhotoList(scene).filter((i) => photos[i]);
-    const photoIndex = propertyPhotoIndex(scene, index);
-    const scenePhoto = photoIndex != null ? photos[photoIndex] : null;
-    // Strict references: b-roll may only preview one of its approved room
-    // photos; a presenter clip may also show the presenter portrait (its
-    // identity reference). Nothing else is displayed.
-    const preview = presenter ? agent?.image || scenePhoto : scenePhoto;
-    const categories = sceneCategories(approved);
+    const anchorIndexes = attachedSubclipIndexes(scene, sub);
+    const refs = subclipAnchorRefs(scene, sub);
+    const startIdx = anchorIndex(sub.startPhotoIndex);
+    const endIdx = anchorIndex(sub.endPhotoIndex);
+    const startPhoto = startIdx != null ? photos[startIdx] : null;
+    const endPhoto = endIdx != null ? photos[endIdx] : null;
+    // Strict references: only this sub-clip's START/END anchors may preview
+    // (plus the presenter portrait for lip-sync sub-clips).
+    const preview = presenter ? agent?.image || startPhoto || endPhoto : startPhoto || endPhoto;
+    const categories = sceneCategories(anchorIndexes);
     const voice = voiceProviderInfo();
-    const timing = walkTiming(scene);
-    const editing = state.editingClip === scene.id;
+    const timing = walkTiming(scene, sub);
+    const editing = state.editingClip === subId;
     const stale = Boolean(clip?.stale);
     const active = ACTIVE_STATUSES.includes(status);
     const canCancel = active;
     const canRetry = ['failed', 'nsfw', 'canceled'].includes(status);
     const isMockDone = clip?.mock && status === 'completed' && !clip.videoUrl;
-    const generateLabel = clip?.videoUrl ? 'Regenerate clip' : 'Generate clip';
-    // Sequential generation state: clips render strictly one after another,
-    // so each card shows whether it is generating now, waiting its turn, or
-    // already generated — and finished clips appear the moment they land.
-    const totalClips = scenes().length;
+    const generateLabel = clip?.videoUrl ? 'Regenerate sub-clip' : 'Generate sub-clip';
+    const totalClips = allSubclips().length;
+    const clipNumber = entry.flatIndex + 1;
     const seqChip = active
-      ? '<span class="chip clip-seq-chip" data-clip-seq="generating">' + icon('sparkles') + ' Generating now · Clip ' + (index + 1) + ' of ' + totalClips + '</span>'
+      ? '<span class="chip clip-seq-chip" data-clip-seq="generating">' + icon('sparkles') + ' Generating now · Clip ' + clipNumber + ' of ' + totalClips + '</span>'
       : status === 'completed'
-        ? '<span class="chip ok clip-seq-chip" data-clip-seq="generated">' + icon('check') + ' Generated · Clip ' + (index + 1) + ' of ' + totalClips + '</span>'
+        ? '<span class="chip ok clip-seq-chip" data-clip-seq="generated">' + icon('check') + ' Generated · Clip ' + clipNumber + ' of ' + totalClips + '</span>'
         : !clip
-          ? '<span class="chip clip-seq-chip" data-clip-seq="waiting">' + icon('clock') + ' ' + (index === 0 ? 'First up' : 'Up next · after clip ' + index) + ' · Clip ' + (index + 1) + ' of ' + totalClips + '</span>'
+          ? '<span class="chip clip-seq-chip" data-clip-seq="waiting">' + icon('clock') + ' ' + (clipNumber === 1 ? 'First up' : 'Up next · after clip ' + (clipNumber - 1)) + ' · Clip ' + clipNumber + ' of ' + totalClips + '</span>'
           : '';
+    const availableForAnchors = [...new Set([
+      ...anchorIndexes,
+      ...[startIdx, endIdx].filter((i) => i != null && i >= 0 && photos[i]),
+      ...scenePhotoList(scene).filter((i) => photos[i]),
+    ])];
 
-    return `<article class="clip-card${active ? ' is-generating' : ''}${status === 'completed' ? ' is-generated' : ''}" data-clip="${scene.id}" data-clip-status="${esc(status)}">
+    return `<article class="clip-card${active ? ' is-generating' : ''}${status === 'completed' ? ' is-generated' : ''}" data-clip="${subId}" data-clip-status="${esc(status)}">
       <div class="clip-media" style="aspect-ratio:${project.script.settings.aspectRatio === '9:16' ? '9/16' : '16/9'}">
         ${
           clip?.videoUrl
@@ -3146,30 +3962,31 @@ export default async function render(root, params) {
       <div class="clip-body">
         <div class="between" style="align-items:flex-start;gap:8px">
           <div class="grow">
-            <div class="clip-room truncate">${index + 1}. ${esc(scene.room)} ${clipBadgeHtml(index, scenes().length)}${scene.timestamp ? ` <span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}</div>
+            <div class="clip-room truncate">${clipNumber}. ${esc(scene.room)} ${clipBadgeHtml(entry.flatIndex, entry.flatTotal)} <span class="tiny faint">sub-clip ${entry.subIndex + 1}/${entry.subTotal}</span>${scene.timestamp ? ` <span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}</div>
+            <div class="tiny muted truncate" title="${esc(subclipAnchorPair(scene, sub))}">${esc(refs.start || 'No start')} → ${esc(refs.end || 'No end')}</div>
             ${scene.direction ? `<div class="tiny muted truncate" title="${esc(scene.direction)}">${esc(scene.direction)}</div>` : ''}
-            <div class="clip-narr">${esc(scene.narration || '')}</div>
+            <div class="clip-narr">${esc(sub.narration || '')}</div>
           </div>
-          <button class="btn btn-sm btn-icon btn-ghost" data-edit-clip="${scene.id}" aria-pressed="${editing ? 'true' : 'false'}" title="${editing ? 'Close clip editor' : 'Edit clip details'}">${icon(editing ? 'x' : 'edit')}</button>
+          <button class="btn btn-sm btn-icon btn-ghost" data-edit-clip="${subId}" aria-pressed="${editing ? 'true' : 'false'}" title="${editing ? 'Close sub-clip editor' : 'Edit sub-clip details'}">${icon(editing ? 'x' : 'edit')}</button>
         </div>
         ${categories.length
           ? `<div class="scene-cats clip-cats">${categories.map((label) => `<span class="scene-cat">${esc(label)}</span>`).join('')}</div>`
           : ''}
-        ${approved.length || (presenter && agent?.image)
-          ? `<div class="scene-cats clip-cats clip-image-cats">${presenter && agent?.image ? `<span class="scene-cat image-ref presenter-ref-chip" title="Presenter identity reference — sent first to the video agent"><img class="presenter-ref-thumb" src="${esc(agent.image)}" alt="" loading="lazy" />${esc(`Presenter ref — ${agent.name || 'Presenter'}`)}</span>` : ''}${approved.map((i) => `<span class="scene-cat image-ref" title="Approved reference image">${esc(propertyPhotoTitle(i))}</span>`).join('')}</div>`
+        ${anchorIndexes.length || (presenter && agent?.image)
+          ? `<div class="scene-cats clip-cats clip-image-cats">${presenter && agent?.image ? `<span class="scene-cat image-ref presenter-ref-chip" title="Presenter identity reference — sent first to the video agent"><img class="presenter-ref-thumb" src="${esc(agent.image)}" alt="" loading="lazy" />${esc(`Presenter ref — ${agent.name || 'Presenter'}`)}</span>` : ''}${startPhoto ? `<span class="scene-cat image-ref" title="START anchor image"><img class="presenter-ref-thumb" src="${esc(startPhoto)}" alt="" loading="lazy" />START · ${esc(refs.start || propertyPhotoTitle(startIdx))}</span>` : ''}${endPhoto && endIdx !== startIdx ? `<span class="scene-cat image-ref" title="END anchor image"><img class="presenter-ref-thumb" src="${esc(endPhoto)}" alt="" loading="lazy" />END · ${esc(refs.end || propertyPhotoTitle(endIdx))}</span>` : ''}</div>`
           : ''}
         <div class="clip-foot">
           <div class="flex wrap" style="gap:5px">
             <span class="chip">${presenter ? icon('mic') + ' Presenter walkthrough' : icon('video') + ' B-roll'}</span>
-            <span class="chip" title="${presenter ? `${timing.speech}s narration + ${timing.lead}s walk-in + ${timing.tail}s tail` : `${timing.speech}s narration`}">${esc(timing.clip)}s clip</span>
+            <span class="chip" title="${presenter ? `${timing.speech}s narration + ${timing.lead}s walk-in + ${timing.tail}s tail inside a ${timing.clip}s clip` : `${timing.speech}s narration · ${timing.clip}s clip`}">${esc(timing.clip)}s sub-clip</span>
             <span class="chip" title="${esc(voice.label)}">${icon('mic')} ${esc(voice.modeLabel)} · ${esc(voice.provider)}</span>
             ${seqChip}
             ${stale ? `<span class="chip warn">${icon('refresh')} Needs render</span>` : ''}
           </div>
           <div class="flex wrap" style="gap:4px">
-            ${canCancel ? `<button class="btn btn-sm" data-cancel-job="${scene.id}">Cancel</button>` : ''}
-            <button class="btn btn-sm ${clip?.videoUrl ? '' : 'btn-accent'}" data-generate-clip="${scene.id}" ${active ? 'disabled' : ''}>${icon('sparkles')} ${generateLabel}</button>
-            ${canRetry ? `<button class="btn btn-sm" data-retry-scene="${scene.id}">${icon('refresh')} Retry</button>` : ''}
+            ${canCancel ? `<button class="btn btn-sm" data-cancel-job="${subId}">Cancel</button>` : ''}
+            <button class="btn btn-sm ${clip?.videoUrl ? '' : 'btn-accent'}" data-generate-clip="${subId}" ${active ? 'disabled' : ''}>${icon('sparkles')} ${generateLabel}</button>
+            ${canRetry ? `<button class="btn btn-sm" data-retry-scene="${subId}">${icon('refresh')} Retry</button>` : ''}
             ${clip?.videoUrl ? `<a class="btn btn-sm btn-icon" href="${esc(clip.videoUrl)}" target="_blank" rel="noopener" title="Open clip">${icon('external')}</a>` : ''}
             ${isMockDone ? '<span class="tiny faint">Simulated render</span>' : ''}
           </div>
@@ -3179,54 +3996,63 @@ export default async function render(root, params) {
           ? `<div class="clip-edit">
               <label class="field">
                 <span class="label">Room</span>
-                <input class="input input-sm" data-clip-field="room" data-clip-id="${scene.id}" value="${esc(scene.room)}" />
+                <input class="input input-sm" data-clip-field="room" data-clip-id="${subId}" value="${esc(scene.room)}" />
               </label>
               <label class="field">
                 <span class="label">Narration</span>
-                <textarea class="textarea" rows="3" data-clip-field="narration" data-clip-id="${scene.id}">${esc(scene.narration || '')}</textarea>
+                <textarea class="textarea" rows="3" data-clip-field="narration" data-clip-id="${subId}">${esc(sub.narration || '')}</textarea>
               </label>
               <label class="field">
-                <span class="label">Important details <span class="tiny faint">— must appear</span></span>
-                <textarea class="textarea" rows="2" data-clip-field="important" data-clip-id="${scene.id}" placeholder="White shaker cabinets; stone island…">${esc(scene.important || '')}</textarea>
+                <span class="label">Visual direction <span class="tiny faint">— brief, START → END only</span></span>
+                <textarea class="textarea" rows="2" data-clip-field="visualPrompt" data-clip-id="${subId}">${esc(sub.visualPrompt || '')}</textarea>
               </label>
+              <div class="clip-edit-row">
+                <label class="field">
+                  <span class="label">Start image</span>
+                  <select class="select select-sm" data-clip-field="startPhotoIndex" data-clip-id="${subId}" ${availableForAnchors.length ? '' : 'disabled'}>
+                    ${availableForAnchors.length
+                      ? availableForAnchors.map((i) => `<option value="${i}" ${anchorIndex(sub.startPhotoIndex) === i ? 'selected' : ''}>${esc(propertyPhotoTitle(i))}</option>`).join('')
+                      : '<option value="">No images</option>'}
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="label">End image</span>
+                  <select class="select select-sm" data-clip-field="endPhotoIndex" data-clip-id="${subId}" ${availableForAnchors.length ? '' : 'disabled'}>
+                    ${availableForAnchors.length
+                      ? availableForAnchors.map((i) => `<option value="${i}" ${anchorIndex(sub.endPhotoIndex) === i ? 'selected' : ''}>${esc(propertyPhotoTitle(i))}</option>`).join('')
+                      : '<option value="">No images</option>'}
+                  </select>
+                </label>
+              </div>
               <label class="field">
-                <span class="label">Visual direction</span>
-                <textarea class="textarea" rows="2" data-clip-field="visualPrompt" data-clip-id="${scene.id}">${esc(scene.visualPrompt || '')}</textarea>
+                <span class="label">Important details <span class="tiny faint">— must appear (scene-wide)</span></span>
+                <textarea class="textarea" rows="2" data-clip-field="important" data-clip-id="${subId}" placeholder="White shaker cabinets; stone island…">${esc(scene.important || '')}</textarea>
               </label>
               ${scene.timestamp || scene.direction
                 ? `<label class="field">
                     <span class="label">Directorial beat${scene.timestamp ? ` <span class="tiny faint">${esc(scene.timestamp)}</span>` : ''}</span>
-                    <textarea class="textarea" rows="2" data-clip-field="direction" data-clip-id="${scene.id}" placeholder="Anchor frame… slow pan… adjoining flow… hallway exit…">${esc(scene.direction || '')}</textarea>
+                    <textarea class="textarea" rows="2" data-clip-field="direction" data-clip-id="${subId}" placeholder="Anchor frame… slow pan… adjoining flow… hallway exit…">${esc(scene.direction || '')}</textarea>
                   </label>`
                 : ''}
               <label class="field">
-                <span class="label">Negative prompt <span class="tiny faint">— avoid</span></span>
-                <textarea class="textarea mono" rows="2" data-clip-field="negatives" data-clip-id="${scene.id}">${esc(sceneNegatives(scene))}</textarea>
+                <span class="label">Negative prompt <span class="tiny faint">— avoid (scene-wide)</span></span>
+                <textarea class="textarea mono" rows="2" data-clip-field="negatives" data-clip-id="${subId}">${esc(sceneNegatives(scene))}</textarea>
               </label>
               <div class="clip-edit-row">
                 <label class="field">
                   <span class="label">Camera move</span>
-                  <input class="input input-sm" data-clip-field="camera" data-clip-id="${scene.id}" value="${esc(scene.camera || '')}" placeholder="slow dolly-in" />
+                  <input class="input input-sm" data-clip-field="camera" data-clip-id="${subId}" value="${esc(scene.camera || '')}" placeholder="slow forward glide" />
                 </label>
                 <label class="field" style="max-width:138px">
-                  <span class="label">Narration secs</span>
-                  <input class="input input-sm" type="number" min="4" max="30" step="1" data-clip-field="duration" data-clip-id="${scene.id}" value="${esc(wholeClipSeconds(scene.duration || project.script.settings.duration, 8))}" />
+                  <span class="label">Clip secs (${SUB_CLIP_MIN_SECONDS}–${SUB_CLIP_MAX_SECONDS})</span>
+                  <input class="input input-sm" type="number" min="${SUB_CLIP_MIN_SECONDS}" max="${SUB_CLIP_MAX_SECONDS}" step="1" data-clip-field="duration" data-clip-id="${subId}" value="${esc(wholeSubclipSeconds(sub.duration ?? scene.duration ?? project.script.settings.duration, project.script.settings.duration))}" />
                 </label>
-              </div>
-              <div class="field">
-                <span class="label">Primary image <span class="tiny faint">— the clip starts from this reference</span></span>
-                ${approved.length
-                  ? `<div class="clip-edit-images">${approved.map((i) => `<button type="button" class="clip-edit-img ${i === photoIndex ? 'selected' : ''}" data-clip-primary="${scene.id}" data-photo-index="${i}" title="${esc(propertyPhotoTitle(i))}">
-                      <img src="${esc(photos[i])}" alt="" loading="lazy" />
-                      <span>${esc(propertyPhotoTitle(i))}</span>
-                    </button>`).join('')}</div>`
-                  : `<span class="tiny faint">No approved images for this scene.</span>`}
               </div>
               <details class="video-agent-prompt">
                 <summary>${icon('sparkles')} Full prompt sent to the video agent</summary>
-                <textarea class="textarea mono" rows="6" readonly data-video-prompt="${scene.id}">${esc(videoPromptFor(scene))}</textarea>
+                <textarea class="textarea mono" rows="6" readonly data-video-prompt="${subId}">${esc(videoPromptFor(scene, sub))}</textarea>
               </details>
-              <div class="callout info" style="font-size:11px">${icon('info')} Editing marks this clip stale. Use <strong>Regenerate clip</strong> to re-render only this scene.</div>
+              <div class="callout info" style="font-size:11px">${icon('info')} Editing marks this sub-clip stale. Use <strong>Regenerate sub-clip</strong> to re-render only this sub-clip.</div>
             </div>`
           : ''}
       </div>
@@ -3235,18 +4061,18 @@ export default async function render(root, params) {
 
   function stepExport() {
     const stats = projectStats(project);
-    const list = scenes();
+    const entries = allSubclips();
     const property = currentProperty();
     const stitched = project.stitched;
-    const videoClips = list.filter((s) => project.clips[s.id]?.videoUrl);
-    const canStitch = videoClips.length >= 2;
-    const totalDuration = list.reduce((sum, s) => sum + (Number(project.clips[s.id]?.duration || clipDurationFor(s)) || 0), 0);
+    const videoEntries = entries.filter((e) => project.clips[e.id]?.videoUrl);
+    const canStitch = videoEntries.length >= 2;
+    const totalDuration = entries.reduce((sum, e) => sum + (Number(project.clips[e.id]?.duration || clipDurationFor(e.scene, e.sub)) || 0), 0);
 
     return `
       <div class="between wrap" style="align-items:flex-start;gap:14px">
         <div>
           <h2 class="wizard-title">Review &amp; export</h2>
-          <p class="wizard-desc" style="margin-bottom:0">Stitch the clips into one continuous tour, or download each scene. The final file is rendered on the server with ffmpeg.</p>
+          <p class="wizard-desc" style="margin-bottom:0">Stitch the sequential sub-clips into one continuous tour, or download each sub-clip. The final file is rendered on the server with ffmpeg.</p>
         </div>
         <div class="page-actions">
           <button class="btn" data-download-project>${icon('download')} Project JSON</button>
@@ -3255,7 +4081,7 @@ export default async function render(root, params) {
       </div>
 
       <div class="stats" style="grid-template-columns:repeat(4,minmax(0,1fr));margin:18px 0 20px">
-        <div class="stat accent"><div class="stat-label">Scenes</div><div class="stat-value">${stats.total}</div></div>
+        <div class="stat accent"><div class="stat-label">Sub-clips</div><div class="stat-value">${stats.total}</div></div>
         <div class="stat"><div class="stat-label">Rendered</div><div class="stat-value">${stats.done}</div></div>
         <div class="stat"><div class="stat-label">Tour length</div><div class="stat-value" style="font-size:24px">${fmtDuration(totalDuration)}</div></div>
         <div class="stat"><div class="stat-label">Property</div><div class="stat-value" style="font-size:18px;font-family:var(--sans);font-weight:650;line-height:1.3">${esc(property?.title || '—')}</div></div>
@@ -3271,7 +4097,7 @@ export default async function render(root, params) {
               <video src="${esc(stitched.url)}" controls preload="metadata"></video>
             </div>`
           : `<div class="gen-toolbar">
-              <div class="grow small">${canStitch ? `${videoClips.length} rendered clips are ready to stitch in scene order.` : 'At least two rendered clips with video files are needed to stitch a tour.'}</div>
+              <div class="grow small">${canStitch ? `${videoEntries.length} rendered sub-clips are ready to stitch in sequence.` : 'At least two rendered sub-clips with video files are needed to stitch a tour.'}</div>
               <button class="btn btn-accent" data-stitch ${canStitch ? '' : 'disabled'}>${icon('scissors')} Stitch final tour</button>
             </div>`
       }
@@ -3282,42 +4108,52 @@ export default async function render(root, params) {
           : ''
       }
 
-      <h3 class="section-title mt-4 mb-2">Scene timeline</h3>
+      <h3 class="section-title mt-4 mb-2">Sub-clip timeline</h3>
       <div class="timeline">
-        ${list
-          .map((scene, index) => {
-            const clip = project.clips[scene.id];
-            const preview = project.audio[scene.id] ? null : null;
+        ${entries
+          .map((entry, index) => {
+            const { scene, sub } = entry;
+            const clip = project.clips[sub.id];
+            const presenter = subclipIsPresenter(scene, sub);
             const propertyPhotos = property?.photos || [];
-            const photoIndex = propertyPhotoIndex(scene, index);
-            const scenePhoto = photoIndex != null ? propertyPhotos[photoIndex] : null;
-            const thumb = clip?.posterUrl || (sceneIsPresenter(scene) ? currentAgent()?.image || scenePhoto : scenePhoto);
-            void preview;
-            return `<div class="timeline-row" data-timeline="${scene.id}">
+            const photos = propertyPhotos;
+            const startIdx = anchorIndex(sub.startPhotoIndex);
+            const endIdx = anchorIndex(sub.endPhotoIndex);
+            const startPhoto = startIdx != null ? photos[startIdx] : null;
+            const endPhoto = endIdx != null ? photos[endIdx] : null;
+            const thumb = clip?.posterUrl || (presenter ? currentAgent()?.image || startPhoto : startPhoto) || endPhoto;
+            const refs = subclipAnchorRefs(scene, sub);
+            const timing = walkTiming(scene, sub);
+            const sceneItems = entries.filter((e) => e.scene.id === scene.id);
+            const sceneFirst = sceneItems[0]?.id === sub.id;
+            const sceneIndex = scenes().findIndex((s) => s.id === scene.id);
+            return `<div class="timeline-row" data-timeline="${sub.id}">
               <div class="timeline-reorder">
-                <button class="btn btn-sm btn-icon btn-ghost" data-move-scene="${scene.id}:up" ${index === 0 ? 'disabled' : ''}>${icon('up')}</button>
-                <button class="btn btn-sm btn-icon btn-ghost" data-move-scene="${scene.id}:down" ${index === list.length - 1 ? 'disabled' : ''}>${icon('down')}</button>
+                ${sceneFirst
+                  ? `<button class="btn btn-sm btn-icon btn-ghost" data-move-scene="${scene.id}:up" ${sceneIndex === 0 ? 'disabled' : ''} title="Move scene up">${icon('up')}</button>
+                     <button class="btn btn-sm btn-icon btn-ghost" data-move-scene="${scene.id}:down" ${sceneIndex === scenes().length - 1 ? 'disabled' : ''} title="Move scene down">${icon('down')}</button>`
+                  : ''}
               </div>
               <div class="timeline-thumb">
                 ${thumb ? `<img src="${esc(thumb)}" alt="" />` : ''}
-                <span class="num">${index + 1}</span>
+                <span class="num">${entry.flatIndex + 1}</span>
               </div>
               <div class="grow">
-                <div class="clip-room">${esc(scene.room)}${scene.timestamp ? ` <span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}</div>
-                <div class="small muted truncate">${esc(scene.narration || '')}</div>
+                <div class="clip-room">${esc(scene.room)} <span class="tiny faint">sub-clip ${entry.subIndex + 1}/${entry.subTotal} · ${esc(refs.start || '?')} → ${esc(refs.end || '?')}</span>${scene.timestamp ? ` <span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}</div>
+                <div class="small muted truncate">${esc(sub.narration || '')}</div>
                 <div class="flex wrap mt-1" style="gap:5px">
                   ${statusBadge(clip?.status || 'pending', { mock: clip?.mock })}
-                  <span class="chip">${esc(clipDurationFor(scene))}s clip</span>
-                  ${project.audio[scene.id]?.url ? `<span class="chip">${icon('music')} narrated</span>` : ''}
+                  <span class="chip">${esc(timing.clip)}s sub-clip</span>
+                  ${project.audio[sub.id]?.url ? `<span class="chip">${icon('music')} narrated</span>` : ''}
                 </div>
               </div>
               <div class="row-actions flex" style="gap:5px">
                 ${clip?.videoUrl ? `<a class="btn btn-sm" href="${esc(clip.videoUrl)}" target="_blank" rel="noopener" download>${icon('download')} Clip</a>` : ''}
-                ${['failed', 'nsfw', 'canceled'].includes(clip?.status) ? `<button class="btn btn-sm" data-retry-scene="${scene.id}">${icon('refresh')} Retry</button>` : ''}
+                ${['failed', 'nsfw', 'canceled'].includes(clip?.status) ? `<button class="btn btn-sm" data-retry-scene="${sub.id}">${icon('refresh')} Retry</button>` : ''}
               </div>
             </div>`;
           })
-          .join('') || '<p class="small muted">No scenes yet.</p>'}
+          .join('') || '<p class="small muted">No sub-clips yet.</p>'}
       </div>
     `;
   }
@@ -3327,17 +4163,17 @@ export default async function render(root, params) {
 
     const stats = projectStats(project);
     const count = root.querySelector('[data-gen-count]');
-    if (count) count.textContent = `${stats.done} of ${stats.total} clips complete${stats.failed ? ` · ${stats.failed} failed` : ''}`;
+    if (count) count.textContent = `${stats.done} of ${stats.total} sub-clips complete${stats.failed ? ` · ${stats.failed} failed` : ''}`;
     const progress = root.querySelector('[data-gen-progress]');
     if (progress) progress.style.width = `${stats.percent}%`;
 
-    for (const scene of scenes()) {
+    for (const entry of allSubclips()) {
       // Never replace the card the user is editing — it would steal focus.
-      if (state.editingClip === scene.id) continue;
-      const el = root.querySelector(`[data-clip="${scene.id}"]`);
+      if (state.editingClip === entry.id) continue;
+      const el = root.querySelector(`[data-clip="${entry.id}"]`);
       if (el) {
         const temp = document.createElement('div');
-        temp.innerHTML = clipCard(scene, scenes().indexOf(scene));
+        temp.innerHTML = clipCard(entry, entry.flatIndex);
         const next = temp.firstElementChild;
         if (next) el.replaceWith(next);
       }
@@ -3404,16 +4240,16 @@ export default async function render(root, params) {
     const scene = findScene(sceneId);
     const photos = currentProperty()?.photos || [];
     if (!scene || !Number.isInteger(next) || next < 0 || !photos[next]) return;
+    const hadClip = allSubclips().some((e) => e.scene.id === scene.id && project.clips[e.id]);
     const approved = scenePhotoList(scene).filter((i) => i !== next);
     approved.unshift(next);
     scene.photoIndexes = approved;
     scene.photoIndex = next;
     scene.photoLabel = propertyPhotoLabel(next);
-    const hadClip = Boolean(project.clips[scene.id]);
-    if (hadClip) delete project.clips[scene.id];
+    syncSceneSubclips(scene);
     refreshSceneCard(scene);
     await save();
-    if (hadClip) toast('Image changed. This clip will be regenerated when you start generation again.', 'info', 6000);
+    if (hadClip) toast('Reference order changed. Affected sub-clips will be regenerated when you start generation again.', 'info', 6000);
   }
 
   function scenePhotoList(scene) {
@@ -3433,7 +4269,9 @@ export default async function render(root, params) {
     scene.photoIndexes = list;
     scene.photoIndex = list.length ? list[0] : null;
     scene.photoLabel = scene.photoIndex != null ? propertyPhotoLabel(scene.photoIndex) : '';
-    if (project.clips[scene.id]) delete project.clips[scene.id];
+    // Rebuild the scene's sequential anchor pairs for its new image list;
+    // unchanged pairs keep their text, audio and rendered clip.
+    syncSceneSubclips(scene);
   }
 
   async function addScenePhoto(sceneId, index) {
@@ -3445,6 +4283,7 @@ export default async function render(root, params) {
     scene.photoIndexes = list;
     if (scene.photoIndex == null) scene.photoIndex = i;
     scene.photoLabel = propertyPhotoLabel(scene.photoIndex);
+    syncSceneSubclips(scene);
     await save();
     paintStepBodyOnly();
   }
@@ -3478,35 +4317,42 @@ export default async function render(root, params) {
     paintStepBodyOnly();
   }
 
-  async function setClipPrimary(sceneId, index) {
-    const scene = findScene(sceneId);
+  async function setClipPrimary(clipId, index) {
+    const entry = findClipEntry(clipId);
     const i = Number(index);
     const photos = currentProperty()?.photos || [];
-    if (!scene || !Number.isInteger(i) || !photos[i]) return;
+    if (!entry || !Number.isInteger(i) || !photos[i]) return;
+    const { scene, sub } = entry;
     const approved = scenePhotoList(scene);
     if (!approved.includes(i)) approved.push(i);
-    scene.photoIndexes = [i, ...approved.filter((n) => n !== i)];
+    scene.photoIndexes = approved;
     scene.photoIndex = i;
     scene.photoLabel = propertyPhotoLabel(i);
-    if (project.clips[scene.id]) project.clips[scene.id].stale = true;
+    // The picked image becomes this sub-clip's START anchor.
+    sub.startPhotoIndex = i;
+    if (project.clips[sub.id]) {
+      project.clips[sub.id].stale = true;
+      project.clips[sub.id].updatedAt = new Date().toISOString();
+    }
     await save();
     paint();
   }
 
-  // Render one scene independently from the queue.
-  async function generateSingleClip(sceneId) {
-    const scene = findScene(sceneId);
-    if (!scene) return;
-    if (!String(scene.narration || '').trim()) {
-      state.editingClip = scene.id;
+  // Render one sub-clip independently from the queue.
+  async function generateSingleClip(clipId) {
+    const entry = findClipEntry(clipId);
+    if (!entry) return;
+    const { scene, sub } = entry;
+    if (!String(sub.narration || '').trim()) {
+      state.editingClip = sub.id;
       paint();
-      return toast('Add narration to this scene before generating its clip.', 'err', 6000);
+      return toast('Add narration to this sub-clip before generating its clip.', 'err', 6000);
     }
-    if (sceneIsPresenter(scene) && !project.audio[scene.id]?.url) {
-      return toast('This is a lip-sync scene. Generate or record narration for it in the Voice step first.', 'info', 8000);
+    if (subclipIsPresenter(scene, sub) && !project.audio[sub.id]?.url) {
+      return toast('This is a lip-sync sub-clip. Generate or record narration for it in the Voice step first.', 'info', 8000);
     }
     state.editingClip = null;
-    await controller.submitOne(sceneId);
+    await controller.submitOne(sub.id);
   }
 
   async function removeScenePhoto(sceneId, index) {
@@ -3554,18 +4400,24 @@ export default async function render(root, params) {
   }
 
   async function deleteScene(id) {
-    if (!(await confirmDialog({ title: 'Delete this scene?', message: 'The script line, narration audio reference and generated clip for this scene will be removed.', confirmLabel: 'Delete scene', danger: true }))) return;
-    project.script.scenes = scenes().filter((s) => s.id !== id);
+    if (!(await confirmDialog({ title: 'Delete this scene?', message: 'Its sub-clips, narration audio references and generated clips will be removed.', confirmLabel: 'Delete scene', danger: true }))) return;
+    const scene = findScene(id);
+    if (scene) {
+      sceneSubclips(scene).forEach((sub) => {
+        delete project.clips[sub.id];
+        delete project.audio[sub.id];
+      });
+    }
     delete project.clips[id];
     delete project.audio[id];
+    project.script.scenes = scenes().filter((s) => s.id !== id);
     await save();
     paint();
   }
 
   async function stitchTour() {
-    const list = scenes();
-    const urls = list.map((s) => project.clips[s.id]?.videoUrl).filter(Boolean);
-    if (urls.length < 2) return toast('At least two rendered clips are needed', 'err');
+    const urls = allSubclips().map((e) => project.clips[e.id]?.videoUrl).filter(Boolean);
+    if (urls.length < 2) return toast('At least two rendered sub-clips are needed', 'err');
     const btn = root.querySelector('[data-stitch]');
     if (btn) {
       btn.disabled = true;
@@ -3591,6 +4443,8 @@ export default async function render(root, params) {
   function downloadScript() {
     const property = currentProperty();
     const agent = currentAgent();
+    const settings = project.script.settings || {};
+    const sysInfo = systemInstructionInfo();
     const stageNotes = Object.entries(STAGE_INSTRUCTION_META)
       .map(([stage, meta]) => {
         const value = stageInstruction(stage);
@@ -3602,17 +4456,25 @@ export default async function render(root, params) {
       property ? `${property.title}${property.address ? ` · ${property.address}` : ''}` : '',
       agent ? `Presenter: ${agent.name}${agent.role ? ` (${agent.role})` : ''}` : '',
       property ? `Price: ${property.price || '—'} · ${property.beds || '—'} bd · ${property.baths || '—'} ba · ${property.sqft || '—'} sq ft` : '',
+      `System instruction: ${sysInfo.usingCustom ? 'Custom' : 'Built-in default'}${sysInfo.usingCustom ? ` — ${sysInfo.active.replace(/\s+/g, ' ').slice(0, 300)}` : ''}`,
       '',
       ...(stageNotes.length ? ['USER INSTRUCTIONS', ...stageNotes, ''] : []),
-      ...scenes().flatMap((s, i) => [
-        `SCENE ${i + 1} — ${s.room} (${s.duration || 8}s)${s.timestamp ? ` [${s.timestamp}${s.role ? ` · ${s.role}` : ''}]` : ''}`,
-        s.direction ? `Beat: ${s.direction}` : '',
-        s.narration || '',
-        s.important ? `Important: ${s.important}` : '',
-        s.visualPrompt ? `Camera action: ${s.visualPrompt}` : '',
-        `Negative: ${sceneNegatives(s)}`,
-        '',
-      ]),
+      ...scenes().flatMap((s, i) => {
+        const subs = sceneSubclips(s);
+        return [
+          `SCENE ${i + 1} — ${s.room}${s.timestamp ? ` [${s.timestamp}${s.role ? ` · ${s.role}` : ''}]` : ''}`,
+          s.direction ? `Beat: ${s.direction}` : '',
+          s.important ? `Important: ${s.important}` : '',
+          `Negative: ${sceneNegatives(s)}`,
+          ...subs.flatMap((sub, k) => [
+            `SUB-CLIP ${k + 1}/${subs.length} — ${subclipAnchorPair(s, sub)} (${wholeSubclipSeconds(sub.duration ?? s.duration ?? settings.duration, settings.duration || SUB_CLIP_DEFAULT_SECONDS)}s)`,
+            sub.narration || '',
+            sub.visualPrompt ? `Visual: ${sub.visualPrompt}` : '',
+            '',
+          ]),
+          '',
+        ];
+      }),
     ].filter((line) => line !== undefined);
     downloadText(`${safeFileName(project.title)}-script.txt`, lines.join('\n'));
   }
@@ -3669,6 +4531,34 @@ export default async function render(root, params) {
       await save();
       paintStepBodyOnly();
       toast('Custom style deleted.', 'ok');
+      return;
+    }
+
+    if (e.target.closest('[data-save-system-instruction]')) {
+      const area = root.querySelector('[data-system-instruction-custom]');
+      const value = String(area ? area.value : state.systemInstructionDraft || '').trim();
+      if (!value) {
+        toast('Write a custom system instruction before saving — or reset to the built-in default.', 'warn', 6000);
+        return;
+      }
+      project.script.settings.systemInstructionMode = 'custom';
+      project.script.settings.systemInstructionCustom = value;
+      state.systemInstructionDraft = value;
+      await save();
+      await saveAppSettings({ systemInstructionMode: 'custom', systemInstructionCustom: value });
+      paintStepBodyOnly();
+      toast('Custom system instruction saved and active. Mandatory guardrails stay appended.', 'ok');
+      return;
+    }
+
+    if (e.target.closest('[data-reset-system-instruction]')) {
+      project.script.settings.systemInstructionMode = 'default';
+      project.script.settings.systemInstructionCustom = '';
+      state.systemInstructionDraft = '';
+      await save();
+      await saveAppSettings({ systemInstructionMode: 'default', systemInstructionCustom: '' });
+      paintStepBodyOnly();
+      toast('Reset to the built-in default system instruction.', 'ok');
       return;
     }
 
@@ -3798,22 +4688,50 @@ export default async function render(root, params) {
       return removeScenePhoto(sceneId, Number(index));
     }
 
-    const copyBtn = e.target.closest('[data-copy-scene]');
-    if (copyBtn) {
-      const scene = findScene(copyBtn.dataset.copyScene);
-      if (!scene) return;
+    const copySubBtn = e.target.closest('[data-copy-subclip]');
+    if (copySubBtn) {
+      const entry = findClipEntry(copySubBtn.dataset.copySubclip);
+      if (!entry) return;
+      const { scene, sub } = entry;
       const text = [
-        scene.room,
+        `${scene.room} — sub-clip ${entry.subIndex + 1}/${entry.subTotal} (${subclipAnchorPair(scene, sub)})`,
         '',
-        scene.narration,
+        sub.narration || '',
         '',
+        sub.visualPrompt ? `Visual: ${sub.visualPrompt}` : '',
         scene.important ? `Important: ${scene.important}` : '',
-        scene.visualPrompt ? `Visual: ${scene.visualPrompt}` : '',
         `Negative: ${sceneNegatives(scene)}`,
       ].filter(Boolean).join('\n');
       try {
         await navigator.clipboard.writeText(text);
-        toast('Scene copied.', 'ok');
+        toast('Sub-clip copied.', 'ok');
+      } catch {
+        downloadText(`${safeFileName(`${scene.room || 'scene'}-subclip-${entry.subIndex + 1}`)}.txt`, text);
+        toast('Clipboard unavailable; downloaded the sub-clip text instead.', 'info', 5000);
+      }
+      return;
+    }
+
+    const copyBtn = e.target.closest('[data-copy-scene]');
+    if (copyBtn) {
+      const scene = findScene(copyBtn.dataset.copyScene);
+      if (!scene) return;
+      const subs = sceneSubclips(scene);
+      const text = [
+        scene.room,
+        '',
+        ...subs.flatMap((sub, k) => [
+          `Sub-clip ${k + 1}/${subs.length} — ${subclipAnchorPair(scene, sub)} (${wholeSubclipSeconds(sub.duration ?? scene.duration ?? project.script.settings.duration, project.script.settings.duration)}s)`,
+          sub.narration || '',
+          sub.visualPrompt ? `Visual: ${sub.visualPrompt}` : '',
+          '',
+        ]),
+        scene.important ? `Important: ${scene.important}` : '',
+        `Negative: ${sceneNegatives(scene)}`,
+      ].filter(Boolean).join('\n');
+      try {
+        await navigator.clipboard.writeText(text);
+        toast('Scene script copied.', 'ok');
       } catch {
         downloadText(`${safeFileName(scene.room || 'scene')}.txt`, text);
         toast('Clipboard unavailable; downloaded the scene text instead.', 'info', 5000);
@@ -3821,27 +4739,32 @@ export default async function render(root, params) {
       return;
     }
 
-    const regenBtn = e.target.closest('[data-regenerate-scene]');
-    if (regenBtn) return regenerateScene(regenBtn.dataset.regenerateScene);
+    const regenBtn = e.target.closest('[data-regenerate-subclip], [data-regenerate-scene]');
+    if (regenBtn) {
+      const id = regenBtn.dataset.regenerateSubclip || regenBtn.dataset.regenerateScene;
+      return regenerateSubclip(id);
+    }
 
     if (e.target.closest('[data-add-scene]')) {
       const photos = currentProperty()?.photos || [];
       const used = new Set(scenes().flatMap((scene) => scenePhotoList(scene)));
       const nextPhoto = photos.findIndex((_, i) => !used.has(i));
-      scenes().push({
+      const scene = {
         id: uid(),
         room: nextPhoto >= 0 ? propertyPhotoLabel(nextPhoto) : 'New room',
         narration: '',
         visualPrompt: '',
         important: '',
         negatives: defaultNegatives(),
-        camera: 'slow push-in',
-        duration: Number(project.script.settings.duration) || 8,
+        camera: 'slow forward glide',
+        duration: wholeSubclipSeconds(project.script.settings.duration, SUB_CLIP_DEFAULT_SECONDS),
         presenter: undefined,
         photoIndex: nextPhoto >= 0 ? nextPhoto : null,
         photoIndexes: nextPhoto >= 0 ? [nextPhoto] : [],
         photoLabel: nextPhoto >= 0 ? propertyPhotoLabel(nextPhoto) : '',
-      });
+      };
+      syncSceneSubclips(scene);
+      scenes().push(scene);
       await save();
       paint();
       return;
@@ -3885,15 +4808,15 @@ export default async function render(root, params) {
 
     // Generation.
     if (e.target.closest('[data-start]')) {
-      if (!scenes().length) return toast('Add scenes first', 'err');
+      if (!allSubclips().length) return toast('Add scenes first', 'err');
       const presenter = presenterVisibilityOn() && project.script.settings.presenterMode !== false;
       if (presenter) {
-        const missing = scenes().filter((s) => sceneIsPresenter(s) && !project.audio[s.id]?.url);
+        const missing = allSubclips().filter((e) => subclipIsPresenter(e.scene, e.sub) && !project.audio[e.id]?.url);
         if (missing.length) {
-          toast(`${missing.length} lip-sync scene${missing.length === 1 ? '' : 's'} still need narration audio. Generate AI voice or record them first.`, 'info', 8000);
+          toast(`${missing.length} lip-sync sub-clip${missing.length === 1 ? '' : 's'} still need narration audio. Generate AI voice or record them first.`, 'info', 8000);
         }
         if (!currentAgent()?.image) {
-          toast('The selected presenter has no portrait, so lip-sync scenes will fall back to property photos. Add a portrait for precise lip-sync.', 'info', 8000);
+          toast('The selected presenter has no portrait, so lip-sync sub-clips will fall back to property photos. Add a portrait for precise lip-sync.', 'info', 8000);
         }
       }
       return controller.start();
@@ -3912,8 +4835,8 @@ export default async function render(root, params) {
     }
 
     if (e.target.closest('[data-retry-failed]')) {
-      for (const scene of scenes()) {
-        if (['failed', 'nsfw', 'canceled'].includes(project.clips[scene.id]?.status)) delete project.clips[scene.id];
+      for (const entry of allSubclips()) {
+        if (['failed', 'nsfw', 'canceled'].includes(project.clips[entry.id]?.status)) delete project.clips[entry.id];
       }
       await save();
       return controller.start();
@@ -3921,8 +4844,8 @@ export default async function render(root, params) {
 
     const cancelBtn = e.target.closest('[data-cancel-job]');
     if (cancelBtn) {
-      const scene = findScene(cancelBtn.dataset.cancelJob);
-      const clip = project.clips[scene?.id];
+      const entry = findClipEntry(cancelBtn.dataset.cancelJob);
+      const clip = entry ? project.clips[entry.id] : null;
       if (!clip?.jobId) return;
       try {
         const { job } = await api.cancelJob(clip.jobId);
@@ -3978,6 +4901,12 @@ export default async function render(root, params) {
       return;
     }
 
+    const sysCustomInput = e.target.closest('[data-system-instruction-custom]');
+    if (sysCustomInput) {
+      state.systemInstructionDraft = sysCustomInput.value;
+      return;
+    }
+
     const stageInstructionInput = e.target.closest('[data-stage-instruction]');
     if (stageInstructionInput) {
       const stage = stageInstructionInput.dataset.stageInstruction;
@@ -3999,7 +4928,7 @@ export default async function render(root, params) {
       if (['sceneCount', 'duration', 'walkLead', 'walkTail'].includes(key)) value = Number(value);
       if (key === 'sceneCount') value = clamp(value, 1, 12);
       if (key === 'duration') {
-        value = wholeClipSeconds(value, 8);
+        value = wholeSubclipSeconds(value, SUB_CLIP_DEFAULT_SECONDS);
         if (setting.value !== '' && !Number.isInteger(Number(setting.value))) setting.value = value;
       }
       if (['walkLead', 'walkTail'].includes(key)) value = clamp(value, 0, 5);
@@ -4029,16 +4958,73 @@ export default async function render(root, params) {
       return;
     }
 
+    const subField = e.target.closest('[data-sub-field]');
+    if (subField) {
+      const entry = findClipEntry(subField.dataset.subId);
+      if (!entry) return;
+      const { scene, sub } = entry;
+      const key = subField.dataset.subField;
+      if (key === 'duration') {
+        sub.duration = wholeSubclipSeconds(subField.value, sub.duration || SUB_CLIP_DEFAULT_SECONDS);
+        if (subField.value !== '' && !Number.isInteger(Number(subField.value))) subField.value = sub.duration;
+        if (sceneSubclips(scene)[0]?.id === sub.id) scene.duration = sub.duration;
+      } else if (key === 'narration') {
+        sub.narration = subField.value;
+        syncSceneNarration(scene);
+        const badge = root.querySelector(`[data-sub-words="${sub.id}"]`);
+        if (badge) {
+          const info = subclipWordBadge(scene, sub);
+          badge.textContent = info.text;
+          badge.classList.toggle('warn', info.over);
+        }
+      } else if (key === 'visualPrompt') {
+        sub.visualPrompt = subField.value;
+      } else if (key === 'startPhotoIndex' || key === 'endPhotoIndex') {
+        sub[key] = anchorIndex(subField.value);
+      } else {
+        return;
+      }
+      if (key !== 'narration') {
+        const clip = project.clips[sub.id];
+        if (clip) {
+          clip.stale = true;
+          clip.updatedAt = new Date().toISOString();
+        }
+        const anchorLabel = root.querySelector(`[data-subclip-card="${sub.id}"] .sub-anchor-label`);
+        if (anchorLabel) {
+          anchorLabel.textContent = subclipAnchorPair(scene, sub);
+          anchorLabel.title = subclipAnchorPair(scene, sub);
+        }
+      }
+      refreshVideoPrompt(scene, sub);
+      saveSoon();
+      return;
+    }
+
     const clipField = e.target.closest('[data-clip-field]');
     if (clipField) {
-      const scene = findScene(clipField.dataset.clipId);
-      if (!scene) return;
+      const entry = findClipEntry(clipField.dataset.clipId);
+      if (!entry) return;
+      const { scene, sub } = entry;
       const key = clipField.dataset.clipField;
+      const sceneKeys = ['room', 'important', 'negatives', 'camera', 'direction'];
       if (key === 'duration') {
-        scene.duration = wholeClipSeconds(clipField.value, scene.duration || 8);
-        if (clipField.value !== '' && !Number.isInteger(Number(clipField.value))) clipField.value = scene.duration;
-      } else scene[key] = clipField.value;
-      const clip = project.clips[scene.id];
+        sub.duration = wholeSubclipSeconds(clipField.value, sub.duration || SUB_CLIP_DEFAULT_SECONDS);
+        if (clipField.value !== '' && !Number.isInteger(Number(clipField.value))) clipField.value = sub.duration;
+        if (sceneSubclips(scene)[0]?.id === sub.id) scene.duration = sub.duration;
+      } else if (key === 'narration') {
+        sub.narration = clipField.value;
+        syncSceneNarration(scene);
+      } else if (key === 'visualPrompt') {
+        sub.visualPrompt = clipField.value;
+      } else if (key === 'startPhotoIndex' || key === 'endPhotoIndex') {
+        sub[key] = anchorIndex(clipField.value);
+      } else if (sceneKeys.includes(key)) {
+        scene[key] = clipField.value;
+      } else {
+        return;
+      }
+      const clip = project.clips[sub.id];
       if (clip) {
         clip.stale = true;
         clip.updatedAt = new Date().toISOString();
@@ -4058,22 +5044,18 @@ export default async function render(root, params) {
         const label = field.parentElement?.querySelector('.switch-label');
         if (label) label.textContent = field.checked ? 'Lip-sync' : 'B-roll';
       } else if (key === 'duration') {
-        scene.duration = wholeClipSeconds(field.value, scene.duration || 8);
-        if (field.value !== '' && !Number.isInteger(Number(field.value))) field.value = scene.duration;
+        const value = wholeSubclipSeconds(field.value, scene.duration || SUB_CLIP_DEFAULT_SECONDS);
+        if (field.value !== '' && !Number.isInteger(Number(field.value))) field.value = value;
+        sceneSubclips(scene).forEach((sub) => { sub.duration = value; });
+        scene.duration = value;
+      } else if (key === 'narration') {
+        // Legacy scene-level narration input (if ever rendered): keep the
+        // first sub-clip in sync and derive scene.narration from sub-clips.
+        const first = sceneSubclips(scene)[0];
+        if (first) first.narration = field.value;
+        syncSceneNarration(scene);
       } else {
         scene[key] = field.value;
-      }
-      if (key === 'narration') {
-        const words = wordCount(field.value);
-        const seconds = estimateSeconds(field.value);
-        const target = Number(scene.duration) || project.script.settings.duration;
-        const timing = walkTiming(scene);
-        const badge = root.querySelector(`[data-words="${scene.id}"]`);
-        if (badge) {
-          const presenter = sceneIsPresenter(scene);
-          badge.textContent = `${words} words · ~${seconds}s speech${presenter && timing.clip !== timing.speech ? ` · ${timing.clip}s clip (${timing.lead}s walk-in + ${timing.tail}s tail)` : ''}${seconds > target + 2.5 ? ` — too long for ${target}s` : ''}`;
-          badge.classList.toggle('warn', seconds > target + 2.5);
-        }
       }
       refreshVideoPrompt(scene);
       saveSoon();
@@ -4092,12 +5074,33 @@ export default async function render(root, params) {
       return;
     }
 
+    const systemModeChange = e.target.closest('[data-system-instruction-mode]');
+    if (systemModeChange) {
+      const mode = systemModeChange.value === 'custom' ? 'custom' : 'default';
+      project.script.settings.systemInstructionMode = mode;
+      if (mode === 'custom') state.systemInstructionDraft = String(project.script.settings.systemInstructionCustom || '');
+      await save();
+      await saveAppSettings({ systemInstructionMode: mode });
+      paintStepBodyOnly();
+      toast(
+        mode === 'custom'
+          ? 'Custom system instruction mode selected — write or edit your instruction, then Save.'
+          : 'Built-in default system instruction active.',
+        'info',
+        4000
+      );
+      return;
+    }
+
     const durationChange = e.target.closest('[data-setting="duration"]');
     if (durationChange) {
-      const value = wholeClipSeconds(durationChange.value, 8);
+      const value = wholeSubclipSeconds(durationChange.value, SUB_CLIP_DEFAULT_SECONDS);
       project.script.settings.duration = value;
       if ((project.script.settings.videoStyle || '') !== 'timestamped') {
-        scenes().forEach((scene) => { scene.duration = value; });
+        scenes().forEach((scene) => {
+          sceneSubclips(scene).forEach((sub) => { sub.duration = value; });
+          scene.duration = value;
+        });
       }
       state.scriptReview = false;
       await save();
@@ -4105,14 +5108,78 @@ export default async function render(root, params) {
       return;
     }
 
+    const subDurationChange = e.target.closest('[data-sub-field="duration"]');
+    if (subDurationChange) {
+      const entry = findClipEntry(subDurationChange.dataset.subId);
+      if (entry) {
+        const { scene, sub } = entry;
+        sub.duration = wholeSubclipSeconds(subDurationChange.value, sub.duration || SUB_CLIP_DEFAULT_SECONDS);
+        subDurationChange.value = sub.duration;
+        if (sceneSubclips(scene)[0]?.id === sub.id) scene.duration = sub.duration;
+        const clip = project.clips[sub.id];
+        if (clip) {
+          clip.stale = true;
+          clip.updatedAt = new Date().toISOString();
+        }
+        refreshVideoPrompt(scene, sub);
+        await save();
+      }
+      return;
+    }
+
+    const subAnchorChange = e.target.closest('[data-sub-field="startPhotoIndex"], [data-sub-field="endPhotoIndex"]');
+    if (subAnchorChange) {
+      const entry = findClipEntry(subAnchorChange.dataset.subId);
+      if (entry) {
+        const { scene, sub } = entry;
+        const key = subAnchorChange.dataset.subField;
+        sub[key] = anchorIndex(subAnchorChange.value);
+        const clip = project.clips[sub.id];
+        if (clip) {
+          clip.stale = true;
+          clip.updatedAt = new Date().toISOString();
+        }
+        refreshVideoPrompt(scene, sub);
+        await save();
+        paintStepBodyOnly();
+      }
+      return;
+    }
+
     const clipDurationChange = e.target.closest('[data-clip-field="duration"]');
     if (clipDurationChange) {
-      const scene = findScene(clipDurationChange.dataset.clipId);
-      if (scene) {
-        scene.duration = wholeClipSeconds(clipDurationChange.value, scene.duration || 8);
-        clipDurationChange.value = scene.duration;
-        refreshVideoPrompt(scene);
+      const entry = findClipEntry(clipDurationChange.dataset.clipId);
+      if (entry) {
+        const { scene, sub } = entry;
+        sub.duration = wholeSubclipSeconds(clipDurationChange.value, sub.duration || SUB_CLIP_DEFAULT_SECONDS);
+        clipDurationChange.value = sub.duration;
+        if (sceneSubclips(scene)[0]?.id === sub.id) scene.duration = sub.duration;
+        const clip = project.clips[sub.id];
+        if (clip) {
+          clip.stale = true;
+          clip.updatedAt = new Date().toISOString();
+        }
+        refreshVideoPrompt(scene, sub);
         await save();
+      }
+      return;
+    }
+
+    const clipAnchorChange = e.target.closest('[data-clip-field="startPhotoIndex"], [data-clip-field="endPhotoIndex"]');
+    if (clipAnchorChange) {
+      const entry = findClipEntry(clipAnchorChange.dataset.clipId);
+      if (entry) {
+        const { scene, sub } = entry;
+        const key = clipAnchorChange.dataset.clipField;
+        sub[key] = anchorIndex(clipAnchorChange.value);
+        const clip = project.clips[sub.id];
+        if (clip) {
+          clip.stale = true;
+          clip.updatedAt = new Date().toISOString();
+        }
+        refreshVideoPrompt(scene, sub);
+        await save();
+        paintStepBodyOnly();
       }
       return;
     }
@@ -4121,8 +5188,17 @@ export default async function render(root, params) {
     if (sceneDurationChange) {
       const scene = findScene(sceneDurationChange.dataset.sceneId);
       if (scene) {
-        scene.duration = wholeClipSeconds(sceneDurationChange.value, scene.duration || 8);
-        sceneDurationChange.value = scene.duration;
+        const value = wholeSubclipSeconds(sceneDurationChange.value, scene.duration || SUB_CLIP_DEFAULT_SECONDS);
+        sceneDurationChange.value = value;
+        sceneSubclips(scene).forEach((sub) => {
+          sub.duration = value;
+          const clip = project.clips[sub.id];
+          if (clip) {
+            clip.stale = true;
+            clip.updatedAt = new Date().toISOString();
+          }
+        });
+        scene.duration = value;
         refreshVideoPrompt(scene);
         await save();
       }
@@ -4253,7 +5329,7 @@ export default async function render(root, params) {
       try {
         toast('Preparing audio…', 'info', 1800);
         const { blob, duration, truncated } = await audioFileToWav(file, 30);
-        if (truncated) toast('Audio was trimmed to 30 seconds to match the provider limit.', 'info', 6000);
+        if (truncated) toast('Audio was trimmed to 30 seconds; a sub-clip is capped at 8 seconds, so shorten the narration if needed.', 'info', 6000);
         await storeAudio(sceneId, blob, `narration-${sceneId.slice(0, 6)}.wav`, duration, 'upload');
       } catch (err) {
         toast(err.message, 'err', 7000);

@@ -295,7 +295,9 @@ export function deleteLegacyBrowserData() {
 export const DEFAULT_PREFS = {
   language: 'English',
   sceneCount: 6,
-  duration: 8,
+  // Default whole-second duration for every anchor-paired sub-clip (locked
+  // to 5–8s; see SUB_CLIP_* on the server and project.js).
+  duration: 5,
   tone: 'warm, confident, conversational luxury host',
   presenterMode: true,
   // Hard presenter-visibility override: when false the presenter face never
@@ -315,6 +317,11 @@ export const DEFAULT_PREFS = {
   customCategories: [],
   voiceProvider: 'auto',
   instructionCustom: '',
+  // Multi-property / multi-presenter walkthrough system instruction: either
+  // the built-in default or a saved custom override, with mandatory guardrails
+  // always appended by the server.
+  systemInstructionMode: 'default',
+  systemInstructionCustom: '',
   // Presenter clips get a silent walk-in before the voiceover and a short tail
   // after it, so the edit matches the physical movement through the room.
   walkLead: 1,
@@ -364,9 +371,17 @@ export async function saveProject(project) {
 export function projectStats(project) {
   const scenes = project.script?.scenes || [];
   const clips = project.clips || {};
-  const done = scenes.filter((s) => clips[s.id]?.status === 'completed').length;
-  const failed = scenes.filter((s) => ['failed', 'nsfw'].includes(clips[s.id]?.status)).length;
-  const total = scenes.length;
+  // Each scene is rendered as one or more anchor-paired sub-clips. Legacy
+  // projects without subclips still count as one clip per scene.
+  const beats = [];
+  for (const scene of scenes) {
+    const subs = Array.isArray(scene?.subclips) ? scene.subclips.filter((sub) => sub && typeof sub === 'object') : [];
+    if (subs.length) subs.forEach((sub) => beats.push(clips[sub.id] || clips[scene.id]));
+    else beats.push(clips[scene?.id]);
+  }
+  const done = beats.filter((clip) => clip?.status === 'completed').length;
+  const failed = beats.filter((clip) => ['failed', 'nsfw'].includes(clip?.status)).length;
+  const total = beats.length;
   const percent = total ? Math.round((done / total) * 100) : 0;
   return { total, done, failed, percent };
 }

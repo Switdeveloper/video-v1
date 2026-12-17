@@ -241,7 +241,7 @@ function mediaUrl(ref) {
 // audio is wrapped with a silent walk-in and walk-out and padded to the exact
 // clip length, so the lips start moving only after the presenter enters and the
 // final frame is not cut mid-word.
-function prepareWalkthroughAudio(ref, { leadSeconds = 0, tailSeconds = 0, duration = 0 } = {}) {
+function prepareWalkthroughAudio(ref, { leadSeconds = 0, tailSeconds = 0, duration = 0, maxSeconds = 30 } = {}) {
   const record = store.getMedia(ref) || store.findMediaByPath(ref);
   if (!record?.filename) return null;
   const file = path.join(store.UPLOAD_DIR, record.filename);
@@ -258,6 +258,7 @@ function prepareWalkthroughAudio(ref, { leadSeconds = 0, tailSeconds = 0, durati
     leadSeconds,
     tailSeconds,
     preferredSeconds: duration,
+    maxSeconds,
     integerSeconds: true,
   });
   if (!padded) return null;
@@ -389,6 +390,16 @@ app.get('/api/config', wrap(async (req, res) => {
         styles: [],
         continuity: scriptEngine.CONTINUITY_DIRECTIVE,
         negativePrompt: scriptEngine.DEFAULT_NEGATIVE_PROMPT,
+        systemInstruction: {
+          default: scriptEngine.DEFAULT_SYSTEM_INSTRUCTION,
+          guardrails: scriptEngine.MANDATORY_SYSTEM_GUARDRAILS,
+        },
+        subclips: {
+          minSeconds: scriptEngine.SUB_CLIP_MIN_SECONDS,
+          maxSeconds: scriptEngine.SUB_CLIP_MAX_SECONDS,
+          defaultSeconds: scriptEngine.SUB_CLIP_DEFAULT_SECONDS,
+          roomReferenceLimit: 2,
+        },
       },
       imageAnalysis: {
         model: models.imageAnalysis?.model || 'google/gemini-3.5-flash-lite',
@@ -1079,13 +1090,26 @@ app.post('/api/analyze-images', wrap(async (req, res) => {
 app.post('/api/video', wrap(async (req, res) => {
   const body = req.body || {};
   const models = store.getModels().video;
-  const mode = body.mode === 'reference' ? 'reference' : 'image';
+  const subclip = body.subclip === true || body.subclip === 'true';
+  // Every sub-clip pairs a start and an end anchor. When two distinct room
+  // photos are attached, route b-roll through reference-to-video as well so
+  // the provider receives BOTH anchors (portrait clips already use it).
+  const requestedImages = (Array.isArray(body.images) ? body.images : [])
+    .filter((ref) => typeof ref === 'string' && ref.trim())
+    .map((ref) => ref.trim());
+  const distinctImages = [...new Set(requestedImages)];
+  const anchorPair = subclip && distinctImages.length >= 2;
+  const mode = body.mode === 'reference' || anchorPair ? 'reference' : 'image';
   const audio = body.audio;
   const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 4000) : '';
   // Every clip duration sent to the provider is a whole number of seconds
-  // (rounded up so narration is never shortened), clamped to 4–30s.
+  // (rounded up so narration is never shortened). Sub-clips are locked to the
+  // 5–8s anchor-pair window; legacy clips keep the 4–30s window.
   const requestedDuration = Number(body.duration) || Number(models.duration) || 5;
-  let duration = Math.min(30, Math.max(4, Math.ceil(Math.round(requestedDuration * 100) / 100)));
+  const roundedDuration = Math.ceil(Math.round(requestedDuration * 100) / 100);
+  let duration = subclip
+    ? Math.min(scriptEngine.SUB_CLIP_MAX_SECONDS, Math.max(scriptEngine.SUB_CLIP_MIN_SECONDS, roundedDuration || scriptEngine.SUB_CLIP_DEFAULT_SECONDS))
+    : Math.min(30, Math.max(4, roundedDuration));
   const leadSeconds = Math.min(5, Math.max(0, Number(body.lead) || 0));
   const tailSeconds = Math.min(5, Math.max(0, Number(body.tail) || 0));
   // Rendering resolution: the user's menu choice wins (480p is the default);
@@ -1099,24 +1123,30 @@ app.post('/api/video', wrap(async (req, res) => {
         ? models.referenceEndpoint
         : models.imageEndpoint;
 
-  // Reference mode can receive the presenter portrait plus the room photo. Keep
-  // the primary image first and cap the array at the provider's four references.
-  const imageRefs = (Array.isArray(body.images) ? body.images : [])
-    .filter((ref) => typeof ref === 'string' && ref.trim())
-    .map((ref) => ref.trim());
+  // Reference mode can receive the presenter portrait plus the start/end
+  // anchors. Keep the primary image first and cap the array at the provider's
+  // four references.
+  const imageRefs = [...requestedImages];
   const image = typeof body.image === 'string' && body.image.trim() ? body.image.trim() : imageRefs[0];
   if (image && !imageRefs.includes(image)) imageRefs.unshift(image);
   const references = imageRefs.slice(0, 4);
 
   if (!image) throw httpError(400, 'image is required');
-  if (mode === 'reference' && !audio) throw httpError(400, 'audio is required for lip-sync (reference) mode');
+  // Lip-sync reference clips still require narration; silent b-roll anchor
+  // pairs (subclip + two room anchors, no presenter) do not.
+  const silentAnchorPair = anchorPair && body.presenter !== true;
+  if (mode === 'reference' && !audio && !silentAnchorPair) {
+    throw httpError(400, 'audio is required for lip-sync (reference) mode');
+  }
   if (!/^[a-z0-9][a-z0-9._/-]*$/i.test(endpoint)) throw httpError(400, 'Invalid model endpoint');
 
   // The provider rejects empty prompts; meaningful fallbacks keep b-roll usable.
   const finalPrompt =
     prompt ||
     (mode === 'reference'
-      ? 'The presenter walks naturally through the room shown in the attached reference photo, speaking directly to camera with natural expression and precise lip-sync to the supplied narration audio. Keep their identity exactly consistent with the presenter reference portrait.'
+      ? silentAnchorPair
+        ? 'Empty-room real-estate sub-clip between the two attached anchor photos: begin on the START anchor, one slow forward glide or gentle pan tracking from its geometry into the END anchor perspective, preserve exact architecture, furniture and lighting, no people, no cuts or reversal.'
+        : 'The presenter walks naturally through the room shown in the attached reference photo, speaking directly to camera with natural expression and precise lip-sync to the supplied narration audio. Keep their identity exactly consistent with the presenter reference portrait.'
       : 'Cinematic real-estate shot, smooth camera move, natural light, high-end listing footage.');
 
   function assertLocalMedia(ref, label) {
@@ -1132,10 +1162,17 @@ app.post('/api/video', wrap(async (req, res) => {
   let audioRef = audio;
   let audioTiming = null;
   if (mode === 'reference' && audioRef) {
-    const prepared = prepareWalkthroughAudio(audioRef, { leadSeconds, tailSeconds, duration });
+    const prepared = prepareWalkthroughAudio(audioRef, {
+      leadSeconds,
+      tailSeconds,
+      duration,
+      maxSeconds: subclip ? scriptEngine.SUB_CLIP_MAX_SECONDS : 30,
+    });
     if (prepared) {
       audioRef = prepared.ref;
-      duration = prepared.duration;
+      duration = subclip
+        ? Math.min(scriptEngine.SUB_CLIP_MAX_SECONDS, Math.max(scriptEngine.SUB_CLIP_MIN_SECONDS, prepared.duration))
+        : prepared.duration;
       audioTiming = prepared.timing;
     }
   }
@@ -1151,10 +1188,11 @@ app.post('/api/video', wrap(async (req, res) => {
       mock: true,
       mode,
       endpoint,
+      subclip,
       status: 'queued',
       readyAt: Date.now() + 6000,
       posterUrl: mediaUrl(image),
-      input: { prompt: finalPrompt, duration, resolution, aspectRatio, references, leadSeconds, tailSeconds, audioTiming },
+      input: { prompt: finalPrompt, duration, resolution, aspectRatio, references, leadSeconds, tailSeconds, audioTiming, subclip },
       videoUrl: null,
     });
     return res.status(202).json({ job: publicJob(job), mock: true });
@@ -1167,14 +1205,15 @@ app.post('/api/video', wrap(async (req, res) => {
     mode === 'reference'
       ? {
           image_urls: imageUrls,
-          audio_urls: [audioUrl],
+          ...(audioUrl ? { audio_urls: [audioUrl] } : {}),
           prompt: finalPrompt,
           duration,
           resolution,
           aspect_ratio: aspectRatio,
           bitrate_mode: models.bitrateMode,
-          // Keep the provider's audio track so the generated lip movement is audible.
-          generate_audio: true,
+          // Keep the provider's audio track for lip-sync; silent anchor-pair
+          // b-roll clips render without generated audio.
+          generate_audio: Boolean(audioUrl),
         }
       : {
           image_url: imageUrls[0],
@@ -1192,12 +1231,13 @@ app.post('/api/video', wrap(async (req, res) => {
     mock: false,
     mode,
     endpoint,
+    subclip,
     status: submission.status || 'queued',
     requestId: submission.request_id || null,
     statusUrl: submission.status_url || null,
     cancelUrl: submission.cancel_url || null,
     posterUrl: mediaUrl(image),
-    input: { prompt: finalPrompt, duration, resolution, aspectRatio, references, leadSeconds, tailSeconds, audioTiming },
+    input: { prompt: finalPrompt, duration, resolution, aspectRatio, references, leadSeconds, tailSeconds, audioTiming, subclip },
     videoUrl: null,
   });
   ensurePolling(job.id);

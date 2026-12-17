@@ -667,3 +667,44 @@ p { margin: 0; }
   .modal { border-radius: 14px; }
   .modal-backdrop { padding: 2vh 10px; }
 }
+
+/* ── Anchor-paired sub-clips ──────────────────────────────────────── */
+.plan-scene-subclips { display: flex; flex-wrap: wrap; gap: 5px; padding: 8px 12px 0; }
+.sub-anchor-chip { max-width: 100%; display: inline-flex; align-items: center; gap: 6px; background: var(--surface-2); border: 1px solid var(--line); color: var(--ink-2); font-size: 10.5px; }
+.sub-anchor-chip .truncate { max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sub-anchor-num { width: 16px; height: 16px; border-radius: 5px; background: var(--dark); color: #fff; display: grid; place-content: center; font-size: 9.5px; font-weight: 700; flex: 0 0 auto; }
+
+.sys-guardrails { grid-column: 1 / -1; border: 1px dashed var(--line); border-radius: 8px; padding: 8px 10px; background: var(--surface-2); }
+.sys-guardrails summary { cursor: pointer; font-weight: 600; color: var(--muted); }
+.sys-guardrails-text { margin: 8px 0 0; white-space: pre-wrap; font-family: var(--mono); font-size: 10.5px; line-height: 1.45; color: var(--ink-2); }
+
+.subclip-section { grid-column: 1 / -1; border-top: 1px dashed var(--line); padding-top: 12px; }
+.subclip-section-title { margin: 0; font-size: 13px; font-weight: 650; }
+.subclip-list { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+.subclip-card { border: 1px solid var(--line); border-radius: 11px; background: var(--surface-2); padding: 10px 12px; display: flex; flex-direction: column; gap: 10px; }
+.subclip-card.is-writing { border-color: var(--brand); box-shadow: 0 0 0 1px var(--brand); }
+.subclip-head { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.subclip-index { width: 22px; height: 22px; border-radius: 6px; background: var(--brand); color: #fff; display: grid; place-content: center; font-size: 10.5px; font-weight: 700; flex: 0 0 auto; }
+.subclip-head .spacer { flex: 1; }
+.sub-anchor-label { font-size: 11px; font-weight: 600; color: var(--ink-2); max-width: 280px; }
+.subclip-anchors { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }
+.subclip-anchor { display: flex; flex-direction: column; gap: 4px; min-width: 150px; flex: 1 1 180px; }
+.subclip-anchor .label { font-size: 10.5px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+.subclip-anchor-row { display: flex; align-items: center; gap: 7px; }
+.subclip-anchor-thumb { width: 44px; height: 34px; flex: 0 0 auto; border-radius: 7px; overflow: hidden; border: 1px solid var(--line); background: var(--surface-3); display: grid; place-content: center; color: var(--faint); }
+.subclip-anchor-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.subclip-arrow { font-size: 16px; color: var(--faint); align-self: flex-end; padding-bottom: 8px; }
+.subclip-duration-field { flex: 0 0 auto; min-width: 86px; max-width: 110px; }
+.subclip-duration-input { display: flex; align-items: center; gap: 5px; }
+.subclip-duration-input .input { width: 64px; text-align: center; }
+.subclip-body { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.subclip-body .field { gap: 4px; }
+.subclip-body textarea { font-size: 12px; }
+
+@media (max-width: 680px) {
+  .subclip-body { grid-template-columns: 1fr; }
+  .subclip-anchor { min-width: 100%; }
+  .subclip-arrow { display: none; }
+  .sub-anchor-label { max-width: 100%; }
+  .subclip-head .btn { flex: 1 1 auto; }
+}

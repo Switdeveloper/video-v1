@@ -110,3 +110,44 @@ test('padNarration preserves stereo audio and rejects non-WAV input', () => {
   assert.equal(audio.padNarration(Buffer.from('not a wav file at all')), null);
   assert.equal(audio.padNarration(Buffer.alloc(0)), null);
 });
+
+test('padNarration caps sub-clip padding and speech at maxSeconds', () => {
+  const fit = audio.padNarration(wav(5), {
+    leadSeconds: 1,
+    tailSeconds: 1,
+    preferredSeconds: 8,
+    maxSeconds: 8,
+    integerSeconds: true,
+  });
+  assert.ok(fit);
+  assert.equal(fit.duration, 8, 'sub-clip stays locked at the 8s ceiling');
+  assert.equal(fit.speechSeconds, 5);
+  assert.equal(fit.leadSeconds, 1);
+  assert.equal(fit.tailSeconds, 2, 'spare time becomes tail inside maxSeconds');
+  assert.equal(fit.trimmed, false);
+
+  const exact = audio.padNarration(wav(6), {
+    leadSeconds: 1,
+    tailSeconds: 1,
+    maxSeconds: 8,
+    integerSeconds: true,
+  });
+  assert.ok(exact);
+  assert.equal(exact.duration, 8);
+  assert.equal(exact.speechSeconds, 6);
+  assert.equal(exact.leadSeconds, 1);
+  assert.equal(exact.tailSeconds, 1);
+
+  const over = audio.padNarration(wav(8.4), {
+    leadSeconds: 1,
+    tailSeconds: 1,
+    maxSeconds: 8,
+    integerSeconds: true,
+  });
+  assert.ok(over);
+  assert.equal(over.duration, 8, 'a sub-clip never exceeds 8 seconds');
+  assert.equal(over.trimmed, true);
+  assert.equal(over.speechSeconds, 8);
+  assert.equal(over.leadSeconds, 0);
+  assert.equal(over.tailSeconds, 0);
+});

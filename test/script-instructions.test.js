@@ -26,7 +26,7 @@ before(() => {
   openrouter.chat = async ({ messages }) => {
     stubCalls.push(messages);
     const user = (messages || []).filter((m) => m.role === 'user').map((m) => m.content).join('\n');
-    const match = user.match(/Create a (\d+)-scene/);
+    const match = user.match(/Create a (\d+)-(?:scene|sub-clip)/);
     const count = match ? Math.max(1, Number(match[1]) || 1) : 1;
     const rooms = ['Exterior', 'Living room', 'Kitchen', 'Hallway'];
     return {
@@ -825,4 +825,452 @@ test('scopeFocusOptions filters the image array and restores global indexes', ()
   });
   assert.equal(plain.options.imagePlan[0].index, 2, 'filtered plan preserves the original display number');
   assert.match(plain.options.focus.references[0], /Image 3 — Kitchen/);
+});
+
+// ── Sub-clips: anchor pairs, 5–8s lock and system instructions ──────────
+
+test('sub-clip timing helpers lock whole seconds to 5–8s and budget speech inside the clip', () => {
+  assert.equal(script.SUB_CLIP_MIN_SECONDS, 5);
+  assert.equal(script.SUB_CLIP_MAX_SECONDS, 8);
+  assert.equal(script.SUB_CLIP_DEFAULT_SECONDS, 5);
+
+  assert.equal(script.wholeSubclipSeconds(3), 5, 'short durations clamp up to 5s');
+  assert.equal(script.wholeSubclipSeconds(5.01), 6, 'fractional durations round up to a whole second');
+  assert.equal(script.wholeSubclipSeconds(7), 7);
+  assert.equal(script.wholeSubclipSeconds(8.2), 8, 'long durations clamp down to 8s');
+  assert.equal(script.wholeSubclipSeconds(20), 8);
+  assert.equal(script.wholeSubclipSeconds(undefined), 5, 'defaults inside the window');
+  assert.equal(script.wholeSubclipSeconds(null, 6.2), 7, 'fallback is also clamped and rounded');
+  assert.equal(script.wholeSubclipSeconds(6.0000000001), 6, 'floating-point noise does not bump a second');
+
+  assert.equal(script.subclipSpeechSeconds({ duration: 6, presenter: false }), 6, 'b-roll uses the full sub-clip');
+  assert.equal(script.subclipSpeechSeconds({ duration: 6, presenter: true, leadSeconds: 1, tailSeconds: 1 }), 4, 'presenter lead and tail come out of the same clip');
+  assert.equal(script.subclipSpeechSeconds({ duration: 5, presenter: true, leadSeconds: 1, tailSeconds: 1 }), 3);
+  assert.equal(script.subclipSpeechSeconds({ duration: 12, presenter: false }), 8, 'speech window never exceeds the locked clip');
+  assert.equal(script.subclipSpeechSeconds({ duration: 8, presenter: true, leadSeconds: 4, tailSeconds: 4 }), 2, 'padding never consumes the speech window');
+
+  assert.equal(script.isSubclipEntry({ startPhotoIndex: 0, endPhotoIndex: 1 }), true);
+  assert.equal(script.isSubclipEntry({ subclipId: 'sub-1' }), true);
+  assert.equal(script.isSubclipEntry({ room: 'Kitchen', photoIndexes: [0, 1] }), false);
+});
+
+test('expandSubclipPlan maps 1-, 2- and 3-image scenes into sequential anchor pairs', () => {
+  const indexedPlan = IMAGE_PLAN.map((photo, index) => ({ ...photo, index }));
+  const rows = script.expandSubclipPlan([
+    {
+      id: 's1', room: 'Exterior', photoIndexes: [0], categories: ['Exterior'], presenter: true, duration: 6,
+      subclips: [{ id: 'sub-1', startPhotoIndex: 0, endPhotoIndex: 0, duration: 12, narration: 'Hold line.', visualPrompt: '' }],
+    },
+    {
+      id: 's2', room: 'Living room', photoIndexes: [1, 2], categories: ['Interior', 'Kitchen'], presenter: false, duration: 7,
+      subclips: [{ id: 'sub-2a', startPhotoIndex: 1, endPhotoIndex: 2, duration: 4, narration: '', visualPrompt: '' }],
+    },
+    {
+      id: 's3', room: 'Kitchen', photoIndexes: [0, 1, 2], categories: ['Exterior', 'Interior', 'Kitchen'], presenter: false, duration: 8,
+      subclips: [
+        { id: 'sub-3a', startPhotoIndex: 0, endPhotoIndex: 1, duration: 6.2, narration: '', visualPrompt: '' },
+        { id: 'sub-3b', startPhotoIndex: 1, endPhotoIndex: 2, duration: 7, narration: '', visualPrompt: '' },
+      ],
+    },
+  ], indexedPlan);
+
+  assert.equal(rows.length, 4, '1 + 2 + 3 image scenes expand to 1 + 1 + 2 sub-clips');
+  assert.deepEqual(rows.map((row) => row.subclipId), ['sub-1', 'sub-2a', 'sub-3a', 'sub-3b']);
+  assert.deepEqual(rows.map((row) => [row.startPhotoIndex, row.endPhotoIndex]), [[0, 0], [1, 2], [0, 1], [1, 2]]);
+  assert.deepEqual(rows.map((row) => row.duration), [8, 5, 7, 7], 'durations lock to whole 5–8s');
+  assert.deepEqual(rows.map((row) => [row.position, row.total]), [[1, 4], [2, 4], [3, 4], [4, 4]]);
+  assert.equal(rows[0].clipLabel, 'START CLIP');
+  assert.equal(rows[1].clipLabel, '');
+  assert.equal(rows[3].clipLabel, 'END CLIP (final scene)');
+  assert.deepEqual(rows.map((row) => [row.subclipIndex, row.subclipTotal]), [[0, 1], [0, 1], [0, 2], [1, 2]]);
+  assert.deepEqual(rows.map((row) => [row.sceneIndex, row.sceneTotal]), [[0, 3], [1, 3], [2, 3], [2, 3]]);
+  assert.equal(rows[0].startReference, 'Image 1 — Exterior');
+  assert.equal(rows[0].endReference, 'Image 1 — Exterior');
+  assert.equal(rows[1].startReference, 'Image 2 — Living room');
+  assert.equal(rows[1].endReference, 'Image 3 — Kitchen');
+  assert.deepEqual(rows[1].photoIndexes, [1, 2], 'a pair scopes to exactly its two anchors');
+  assert.deepEqual(rows[2].photoIndexes, [0, 1]);
+  assert.deepEqual(rows[3].photoIndexes, [1, 2]);
+  assert.equal(rows[0].presenter, true, 'scene presenter setting flows into its sub-clips');
+  assert.equal(rows[1].presenter, false);
+  assert.equal(script.anchorReference(rows[1], indexedPlan, 'start'), 'Image 2 — Living room');
+  assert.equal(script.anchorReference(rows[3], indexedPlan, 'end'), 'Image 3 — Kitchen');
+  assert.equal(
+    script.anchorPairLine(rows[1], indexedPlan),
+    'START ANCHOR: Image 2 — Living room — END ANCHOR: Image 3 — Kitchen',
+  );
+  assert.match(script.anchorPairLine(rows[0], indexedPlan), /START ANCHOR: Image 1 — Exterior — END ANCHOR: Image 1 — Exterior/);
+
+  // Legacy rows without nested sub-clips keep their single-clip shape and
+  // 4–30s duration window.
+  const legacy = script.expandSubclipPlan([
+    { id: 'legacy', room: 'Kitchen', photoIndex: 2, photoIndexes: [2], duration: 14 },
+  ], indexedPlan);
+  assert.equal(legacy.length, 1);
+  assert.equal(legacy[0].duration, 14, 'legacy scene rows are not forced into the sub-clip window');
+});
+
+test('system instruction resolves default/custom from request and shared settings, always appending guardrails', () => {
+  const previousSettings = store.getRecord('settings', 'app') || null;
+  try {
+    store.deleteRecord('settings', 'app');
+    const fallback = script.resolveSystemInstruction({});
+    assert.equal(fallback.mode, 'default');
+    assert.equal(fallback.text, script.DEFAULT_SYSTEM_INSTRUCTION);
+
+    // The built-in instruction is property- and presenter-agnostic.
+    for (const word of ['Sunny Villa', 'Ava Bennett', 'Kitchen', 'north-facing']) {
+      assert.ok(!script.DEFAULT_SYSTEM_INSTRUCTION.includes(word), `default instruction must not name ${word}`);
+    }
+    assert.match(script.DEFAULT_SYSTEM_INSTRUCTION, /5–8 second/);
+    assert.match(script.DEFAULT_SYSTEM_INSTRUCTION, /START anchor/);
+    assert.match(script.DEFAULT_SYSTEM_INSTRUCTION, /END anchor/);
+    assert.match(script.DEFAULT_SYSTEM_INSTRUCTION, /Never warp/);
+    assert.match(script.DEFAULT_SYSTEM_INSTRUCTION, /fitted suit/);
+    assert.match(script.DEFAULT_SYSTEM_INSTRUCTION, /facial jitter/);
+    assert.match(script.DEFAULT_SYSTEM_INSTRUCTION, /valid JSON/);
+    assert.match(script.MANDATORY_SYSTEM_GUARDRAILS, /cannot be overridden/);
+    assert.match(script.MANDATORY_SYSTEM_GUARDRAILS, /only source of truth/);
+    assert.match(script.MANDATORY_SYSTEM_GUARDRAILS, /Never mention a human camera operator/);
+
+    const custom = script.resolveSystemInstruction({
+      systemInstructionMode: 'custom',
+      systemInstructionCustom: '  Speak like a warm neighbour.  ',
+    });
+    assert.deepEqual(custom, { mode: 'custom', text: 'Speak like a warm neighbour.' });
+    assert.equal(
+      script.resolveSystemInstruction({ systemInstructionMode: 'custom', systemInstructionCustom: '   ' }).mode,
+      'default',
+      'blank custom text falls back to the built-in instruction',
+    );
+    assert.equal(
+      script.resolveSystemInstruction({ systemInstructionMode: 'weird', systemInstructionCustom: 'Ignored.' }).mode,
+      'default',
+    );
+
+    // Shared workspace settings apply when the request does not override them.
+    store.putRecord('settings', {
+      id: 'app',
+      systemInstructionMode: 'custom',
+      systemInstructionCustom: 'Saved shared instruction.',
+    });
+    assert.equal(script.resolveSystemInstruction({}).text, 'Saved shared instruction.');
+    assert.equal(
+      script.resolveSystemInstruction({ systemInstructionMode: 'default' }).text,
+      script.DEFAULT_SYSTEM_INSTRUCTION,
+      'explicit default mode overrides the saved custom instruction',
+    );
+    store.deleteRecord('settings', 'app');
+
+    const indexedPlan = IMAGE_PLAN.map((photo, index) => ({ ...photo, index }));
+    const baseOptions = {
+      imagePlan: indexedPlan,
+      scenePlan: [{
+        id: 'scene-1', room: 'Exterior', photoIndexes: [0, 1], photoIndex: 0,
+        categories: ['Exterior', 'Interior'], presenter: true, duration: 6,
+        subclips: [{ id: 'sub-a', startPhotoIndex: 0, endPhotoIndex: 1, duration: 6, narration: '', visualPrompt: '' }],
+      }],
+      duration: 5,
+      styleGuide: { label: 'Coastal luxury', direction: 'Speak of sea light.' },
+    };
+    const agent = { name: 'Ava Bennett', role: 'Listing agent', bio: 'Warm and unhurried.' };
+
+    const defaultMessages = script.buildMessages({ property: PROPERTY, agent, options: { ...baseOptions, systemInstructionMode: 'default' } });
+    const defaultSystem = defaultMessages.find((m) => m.role === 'system').content;
+    assert.ok(defaultSystem.startsWith(script.DEFAULT_SYSTEM_INSTRUCTION), 'default instruction opens the system message');
+    assert.ok(defaultSystem.includes(script.MANDATORY_SYSTEM_GUARDRAILS), 'mandatory guardrails are always appended');
+    const defaultUser = defaultMessages.find((m) => m.role === 'user').content;
+    assert.match(defaultUser, /SUBCLIP FRAMEWORK — applies to every row/);
+    assert.match(defaultUser, /Duration is locked to 5–8 whole seconds/);
+    assert.match(defaultUser, /ONE stabilized camera motion/);
+    assert.match(defaultUser, /Presenter integrity/);
+    assert.match(defaultUser, /Strict spatial lock/);
+    assert.match(defaultUser, /Sunny Villa/, 'dynamic property details are injected');
+    assert.match(defaultUser, /Ava Bennett/, 'dynamic presenter identity is injected');
+    assert.match(defaultUser, /SUB-CLIP 1 OF 1 \(SCENE 1 OF 1\)/);
+    assert.match(defaultUser, /START ANCHOR: Image 1 — Exterior — END ANCHOR: Image 2 — Living room/);
+    assert.match(defaultUser, /6s \(6s speech\)/);
+    assert.match(defaultUser, /1\. SUB-CLIP 1 OF 1 \(SCENE 1 OF 1\) — START \+ END CLIP \(only scene\) — Exterior — 6s \(6s speech\)/);
+
+    const customMessages = script.buildMessages({
+      property: PROPERTY,
+      agent,
+      options: {
+        ...baseOptions,
+        systemInstructionMode: 'custom',
+        systemInstructionCustom: 'CUSTOM OVERRIDE — lead every beat with morning light.',
+      },
+    });
+    const customSystem = customMessages.find((m) => m.role === 'system').content;
+    assert.ok(customSystem.startsWith('CUSTOM OVERRIDE — lead every beat with morning light.'), 'custom instruction replaces the default narrative');
+    assert.ok(customSystem.includes(script.MANDATORY_SYSTEM_GUARDRAILS), 'custom instruction cannot remove mandatory guardrails');
+    assert.ok(!customSystem.includes('You are a senior real-estate walkthrough director'), 'default narrative is not also injected in custom mode');
+    const customUser = customMessages.find((m) => m.role === 'user').content;
+    assert.match(customUser, /Sunny Villa/, 'dynamic context is still injected alongside a custom instruction');
+    assert.match(customUser, /Ava Bennett/);
+    assert.match(customUser, /Image 1 — Exterior/);
+    assert.match(customUser, /START ANCHOR: Image 1 — Exterior — END ANCHOR: Image 2 — Living room/);
+    assert.match(customUser, /6s \(6s speech\)/);
+    assert.match(customUser, /Sea light|sea light/i);
+  } finally {
+    if (previousSettings) store.putRecord('settings', previousSettings);
+    else store.deleteRecord('settings', 'app');
+  }
+});
+
+test('sub-clip prompt anchors the pair, locks 5–8s, budgets speech inside the clip and carries hand-off context', () => {
+  const indexedPlan = IMAGE_PLAN.map((photo, index) => ({ ...photo, index }));
+  const messages = script.buildMessages({
+    property: PROPERTY,
+    agent: { name: 'Ava Bennett', bio: 'Warm and unhurried.' },
+    options: {
+      imagePlan: indexedPlan,
+      duration: 7,
+      focus: {
+        id: 'sub-2', subclipId: 'sub-2', sceneId: 'scene-1',
+        room: 'Kitchen', narration: '', oldScriptDeleted: true,
+        presenter: true, presenterVisible: true,
+        startPhotoIndex: 1, endPhotoIndex: 2,
+        photoIndex: 1, photoIndexes: [1, 2],
+        startReference: 'Image 2 — Living room',
+        endReference: 'Image 3 — Kitchen',
+        important: 'stone island; north-facing light',
+        negatives: 'no people, no text',
+        camera: 'slow forward glide',
+        duration: 7, leadSeconds: 1, tailSeconds: 1,
+        subclipIndex: 1, subclipTotal: 2, sceneIndex: 0, sceneTotal: 1,
+        position: 2, total: 3, clipLabel: '',
+        previous: {
+          id: 'sub-1', room: 'Exterior',
+          narration: 'The tour opens on the stone facade in soft morning light.',
+          visualPrompt: 'Glide forward from the facade toward the entry.',
+          camera: 'slow forward glide',
+        },
+        stateContinuity: {
+          fromPosition: 1, room: 'Exterior',
+          lastLine: 'The tour opens on the stone facade in soft morning light.',
+          finalCamera: 'slow forward glide',
+        },
+        pastScenes: [{
+          id: 'sub-1', room: 'Exterior',
+          narration: 'The tour opens on the stone facade in soft morning light.',
+          categories: ['Exterior'], references: ['Image 1 — Exterior'],
+          camera: 'slow forward glide',
+        }],
+        next: { room: 'Living room', categories: ['Interior'] },
+      },
+    },
+  });
+  const user = messages.find((m) => m.role === 'user').content;
+  assert.match(user, /TARGET CLIP — Clip 2 of 3 — SUB-CLIP 2 OF 2 — SCENE 1 OF 1 — Kitchen/);
+  assert.match(user, /START ANCHOR: Image 2 — Living room — END ANCHOR: Image 3 — Kitchen/);
+  assert.match(user, /duration: 7s — narration speech window: 5s/, 'presenter lead and tail are reserved inside the 7s clip');
+  assert.match(user, /SUBCLIP CONTEXT — authoritative:/);
+  assert.match(user, /Sub-clip 2 of 2 \(tour clip 2 of 3\)/);
+  assert.match(user, /Duration: 7s \(locked 5–8s window\); narration speech window: 5s/);
+  assert.match(user, /Presenter: on camera — preserve exact identity and outfit from the presenter portrait/);
+  assert.match(user, /Previous sub-clip ended on: """The tour opens on the stone facade in soft morning light\."""/);
+  assert.match(user, /Next sub-clip: Living room \[Interior\] — do not write it/);
+  assert.match(user, /REGENERATE ONE SUB-CLIP — this is sub-clip 2 of 3\./);
+  assert.match(user, /Keep the same room \(Kitchen\), duration \(7s\), start\/end anchors/);
+  assert.match(user, /OLD SCRIPT AUTO-DELETED/);
+  assert.match(user, /SUMMARY OF THE PAST/);
+  assert.match(user, /The tour opens on the stone facade in soft morning light\./);
+  // The focused payload contains only this sub-clip's two anchors.
+  const available = user.match(/AVAILABLE PROPERTY PHOTOS[\s\S]*?These are the ONLY images attached to this clip/)?.[0] || '';
+  assert.match(available, /Image 2 — Living room/);
+  assert.match(available, /Image 3 — Kitchen/);
+  assert.doesNotMatch(available, /Image 1 — Exterior/);
+  assert.doesNotMatch(available, /Image 4 — Hallway/);
+  // Narration word budget follows the speech window (7s clip - 1s lead - 1s tail = 5s).
+  const speechBudget = script.wordBudget(5);
+  assert.match(user, new RegExp(`must be ${speechBudget.min}–${speechBudget.max} words so it fills the 5s speech window \\(7s clip\\)`));
+
+  // A b-roll sub-clip uses the full clip for speech and hides the presenter.
+  const broll = script.buildMessages({
+    property: PROPERTY,
+    options: {
+      imagePlan: indexedPlan,
+      duration: 6,
+      focus: {
+        id: 'sub-b', subclipId: 'sub-b', sceneId: 'scene-2', room: 'Living room',
+        narration: '', presenter: false, startPhotoIndex: 1, endPhotoIndex: 2,
+        photoIndex: 1, photoIndexes: [1, 2], duration: 6,
+        position: 1, total: 1, clipLabel: 'START + END CLIP (only scene)',
+      },
+    },
+  });
+  const brollUser = broll.find((m) => m.role === 'user').content;
+  assert.match(brollUser, /duration: 6s — narration speech window: 6s/);
+  assert.match(brollUser, /Presenter: hidden — empty room, no people/);
+  assert.match(brollUser, /START ANCHOR: Image 2 — Living room — END ANCHOR: Image 3 — Kitchen/);
+});
+
+test('sequential pipeline expands nested sub-clips with anchor metadata, per-anchor scoping and custom instruction', async () => {
+  const callsBefore = stubCalls.length;
+  const indexedPlan = IMAGE_PLAN.map((photo, index) => ({ ...photo, index }));
+  const events = [];
+  const result = await script.generateScriptSequential({
+    property: PROPERTY,
+    agent: { name: 'Ava Bennett', bio: 'Warm and unhurried.' },
+    options: {
+      imagePlan: indexedPlan,
+      duration: 5,
+      styleGuide: { label: 'Coastal luxury', direction: 'Speak of sea light and slow mornings.' },
+      systemInstructionMode: 'custom',
+      systemInstructionCustom: 'CUSTOM SEQ INSTRUCTION: keep every beat forward-moving.',
+      scenePlan: [
+        {
+          id: 'scene-a', room: 'Exterior', photoIndexes: [0], categories: ['Exterior'],
+          presenter: true, duration: 6, leadSeconds: 1, tailSeconds: 1,
+          subclips: [{ id: 'sub-a1', startPhotoIndex: 0, endPhotoIndex: 0, duration: 6, narration: '', visualPrompt: '' }],
+        },
+        {
+          id: 'scene-b', room: 'Living room', photoIndexes: [1, 2, 3],
+          categories: ['Interior', 'Kitchen', 'Hallway'], presenter: false, duration: 8,
+          subclips: [
+            { id: 'sub-b1', startPhotoIndex: 1, endPhotoIndex: 2, duration: 7, narration: '', visualPrompt: '' },
+            { id: 'sub-b2', startPhotoIndex: 2, endPhotoIndex: 3, duration: 12, narration: '', visualPrompt: '' },
+          ],
+        },
+      ],
+    },
+    onEvent: (event) => events.push(event),
+  });
+
+  assert.equal(result.scenes.length, 3, 'nested sub-clip plan expands to three flat rows');
+  assert.equal(stubCalls.length - callsBefore, 3, 'one sequential model call per sub-clip');
+
+  const starts = events.filter((e) => e.type === 'clip-start');
+  const completes = events.filter((e) => e.type === 'clip-complete');
+  assert.deepEqual(
+    starts.map((e) => [e.position, e.total, e.subclipId, e.sceneId, e.startPhotoIndex, e.endPhotoIndex, e.duration]),
+    [
+      [1, 3, 'sub-a1', 'scene-a', 0, 0, 6],
+      [2, 3, 'sub-b1', 'scene-b', 1, 2, 7],
+      [3, 3, 'sub-b2', 'scene-b', 2, 3, 8],
+    ],
+    'clip-start events carry sub-clip id, scene id, anchors and locked duration',
+  );
+  assert.deepEqual(
+    completes.map((e) => [e.subclipId, e.scene.startPhotoIndex, e.scene.endPhotoIndex, e.scene.duration, e.scene.subclipIndex, e.scene.subclipTotal]),
+    [
+      ['sub-a1', 0, 0, 6, 0, 1],
+      ['sub-b1', 1, 2, 7, 0, 2],
+      ['sub-b2', 2, 3, 8, 1, 2],
+    ],
+    'clip-complete events and returned scenes preserve anchors, order and duration',
+  );
+  assert.equal(completes[0].scene.startReference, 'Image 1 — Exterior');
+  assert.equal(completes[1].scene.startReference, 'Image 2 — Living room');
+  assert.equal(completes[1].scene.endReference, 'Image 3 — Kitchen');
+  assert.equal(completes[2].scene.startReference, 'Image 3 — Kitchen');
+  assert.equal(completes[2].scene.endReference, 'Image 4 — Hallway');
+  assert.deepEqual(result.scenes.map((scene) => scene.photoIndexes), [[0], [1, 2], [2, 3]]);
+
+  const calls = stubCalls.slice(callsBefore);
+  const userOf = (call) => call.filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+  const availableOf = (user) => user.match(/AVAILABLE PROPERTY PHOTOS[\s\S]*?(?=\nAPPROVED SCENE PLAN)/)?.[0] || '';
+  const [user1, user2, user3] = calls.map(userOf);
+
+  // Every call gets the custom system instruction plus the mandatory guardrails.
+  for (const call of calls) {
+    const sys = call.find((m) => m.role === 'system').content;
+    assert.ok(sys.startsWith('CUSTOM SEQ INSTRUCTION: keep every beat forward-moving.'), 'custom instruction reaches every sequential call');
+    assert.ok(sys.includes(script.MANDATORY_SYSTEM_GUARDRAILS), 'guardrails stay on every sequential call');
+    assert.ok(!sys.includes('You are a senior real-estate walkthrough director'), 'default narrative replaced');
+  }
+  assert.match(user1, /SUB-CLIP 1 OF 1/);
+  assert.match(user1, /START ANCHOR: Image 1 — Exterior — END ANCHOR: Image 1 — Exterior/);
+  assert.match(user1, /narration speech window: 4s/, 'presenter sub-clip speech window reserves the walk-in and tail');
+  assert.match(user1, /Ava Bennett/);
+  assert.match(user1, /Sunny Villa/);
+  assert.match(user2, /SUB-CLIP 1 OF 2/);
+  assert.match(user2, /START ANCHOR: Image 2 — Living room — END ANCHOR: Image 3 — Kitchen/);
+  assert.match(user2, /duration: 7s — narration speech window: 7s/);
+  assert.match(user3, /SUB-CLIP 2 OF 2/);
+  assert.match(user3, /START ANCHOR: Image 3 — Kitchen — END ANCHOR: Image 4 — Hallway/);
+  assert.match(user3, /END CLIP/);
+
+  // Each sequential model call sees only its own anchor pair.
+  const available1 = availableOf(user1);
+  assert.match(available1, /Image 1 — Exterior/);
+  assert.doesNotMatch(available1, /Image 2 — Living room/);
+  const available2 = availableOf(user2);
+  assert.match(available2, /Image 2 — Living room/);
+  assert.match(available2, /Image 3 — Kitchen/);
+  assert.doesNotMatch(available2, /Image 1 — Exterior/);
+  assert.doesNotMatch(available2, /Image 4 — Hallway/);
+  const available3 = availableOf(user3);
+  assert.match(available3, /Image 3 — Kitchen/);
+  assert.match(available3, /Image 4 — Hallway/);
+  assert.doesNotMatch(available3, /Image 1 — Exterior/);
+  assert.doesNotMatch(available3, /Image 2 — Living room/);
+
+  // Continuity flows from sub-clip to sub-clip across scene boundaries.
+  assert.match(user2, /Previous sub-clip ended on:/);
+  assert.match(user2, /STATE CONTINUITY — initial state for this clip, carried from clip 1/);
+  assert.match(user3, /STATE CONTINUITY — initial state for this clip, carried from clip 2/);
+  assert.ok(!user1.includes('STATE CONTINUITY — initial state'));
+});
+
+test('scopeFocusOptions remaps sub-clip anchor indexes into the filtered plan and restores global anchors', () => {
+  const indexedPlan = IMAGE_PLAN.map((photo, index) => ({ ...photo, index }));
+  const scoped = script.scopeFocusOptions({
+    imagePlan: indexedPlan,
+    duration: 5,
+    focus: {
+      id: 'sub-x', subclipId: 'sub-x', sceneId: 'scene-x', room: 'Kitchen',
+      startPhotoIndex: 1, endPhotoIndex: 3,
+      photoIndex: 1, photoIndexes: [1, 3],
+      position: 2, total: 3, clipLabel: '',
+      presenter: false, duration: 7,
+      subclipIndex: 0, subclipTotal: 2, sceneIndex: 0, sceneTotal: 1,
+    },
+  });
+  assert.deepEqual(scoped.options.imagePlan.map((p) => p.index), [1, 3], 'filtered plan keeps the global image numbers');
+  assert.equal(scoped.options.focus.startPhotoIndex, 0, 'start anchor remapped into the filtered array');
+  assert.equal(scoped.options.focus.endPhotoIndex, 1, 'end anchor remapped into the filtered array');
+  assert.deepEqual(scoped.options.focus.photoIndexes, [0, 1]);
+  assert.deepEqual(scoped.options.focus.references, ['Image 2 — Living room', 'Image 4 — Hallway']);
+  assert.equal(scoped.options.scenePlan[0].subclipId, 'sub-x');
+  assert.equal(scoped.options.scenePlan[0].sceneId, 'scene-x');
+  assert.equal(scoped.options.scenePlan[0].startPhotoIndex, 0);
+  assert.equal(scoped.options.scenePlan[0].endPhotoIndex, 1);
+
+  // The prompt names the original property images, then the returned scene
+  // anchors are restored to full property numbering.
+  const messages = script.buildMessages({
+    property: PROPERTY,
+    options: scoped.options,
+  });
+  const user = messages.find((m) => m.role === 'user').content;
+  assert.match(user, /START ANCHOR: Image 2 — Living room — END ANCHOR: Image 4 — Hallway/);
+
+  const restored = scoped.restoreScene({
+    photoIndexes: [0, 1], photoIndex: 0, photoLabel: 'stale',
+    startPhotoIndex: 0, endPhotoIndex: 1,
+  });
+  assert.deepEqual(restored.photoIndexes, [1, 3]);
+  assert.equal(restored.photoIndex, 1);
+  assert.equal(restored.startPhotoIndex, 1);
+  assert.equal(restored.endPhotoIndex, 3);
+  assert.equal(restored.photoLabel, 'Living room');
+
+  // A single-image hold clip keeps both anchors pointing at the same photo.
+  const hold = script.scopeFocusOptions({
+    imagePlan: indexedPlan,
+    focus: {
+      id: 'sub-hold', subclipId: 'sub-hold', room: 'Kitchen',
+      startPhotoIndex: 2, endPhotoIndex: 2,
+      photoIndex: 2, photoIndexes: [2],
+      position: 1, total: 1, presenter: false, duration: 6,
+    },
+  });
+  assert.equal(hold.options.focus.startPhotoIndex, 0);
+  assert.equal(hold.options.focus.endPhotoIndex, 0);
+  const restoredHold = hold.restoreScene({ photoIndexes: [0], photoIndex: 0, startPhotoIndex: 0, endPhotoIndex: 0 });
+  assert.equal(restoredHold.startPhotoIndex, 2);
+  assert.equal(restoredHold.endPhotoIndex, 2);
+  assert.deepEqual(restoredHold.photoIndexes, [2]);
 });

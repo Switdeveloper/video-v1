@@ -5,6 +5,42 @@ const openrouter = require('./openrouter');
 
 const DEFAULT_ROOMS = ['Front Exterior', 'Living Room', 'Kitchen', 'Primary Bedroom', 'Bathroom', 'Backyard'];
 
+// Sub-clips are short, anchor-paired beats. The provider can render 4–30s,
+// but every generated sub-clip is locked to 5–8 whole seconds so the camera
+// cannot wander and the presenter stays trackable.
+const SUB_CLIP_MIN_SECONDS = 5;
+const SUB_CLIP_MAX_SECONDS = 8;
+const SUB_CLIP_DEFAULT_SECONDS = 5;
+const SUB_CLIP_ROOM_REFERENCE_LIMIT = 2;
+
+// Built-in system instruction. It is deliberately property- and
+// presenter-agnostic: every property, room, name, outfit and anchor pair is
+// supplied dynamically in the user prompt. A saved custom instruction may
+// replace the narrative/persona text, but the mandatory guardrails below are
+// always appended and can never be overridden.
+const DEFAULT_SYSTEM_INSTRUCTION = `You are a senior real-estate walkthrough director and scriptwriter working across many properties and presenters. Treat every property and presenter as new: use only the supplied property brief, presenter brief, scene plan and sub-clip anchors.
+
+Each request is ONE sub-clip of a longer sequential walkthrough. Write only that sub-clip, inside its requested 5–8 second duration. The tour is built from consecutive start-to-end image pairs: begin on the START anchor, travel continuously, and finish on the END anchor. Do not invent the space between them. Preserve the exact architecture, geometry, furniture, finishes, views and lighting visible in the anchors. Never warp, stretch, bend, duplicate, merge or rearrange rooms, walls, doors, windows, stairs or furniture.
+
+The camera performs one stabilized motion only — a slow forward glide or a gentle pan — that tracks from the geometry of the start image directly into the perspective of the end image. Keep the visual direction brief and focused strictly on the anchor pair. No cuts, no orbit, no whip pan, no reversing and no retracing steps.
+
+If the presenter is visible, preserve their exact appearance and outfit as shown in the presenter portrait, including a fitted suit when that is what the portrait shows. Keep framing consistent and show natural walking and speaking. Never morph their face, change their wardrobe or introduce facial jitter. If the presenter is hidden, write an empty-room b-roll clip with no people.
+
+Write a short spoken beat that fits the duration, continues the previous sub-clip's last line without repeating it, and closes precisely as the camera finishes the transition to the end anchor. Narration must contain no camera directions, timestamps, labels or stage directions. The final sub-clip lands the closing summary and call to action; every other sub-clip hands off cleanly to the next.
+
+Return only valid JSON in the requested shape. The property photos are the only source of truth. No virtual staging, invented decor, on-screen text, logos, watermarks, visible crew, extra people, distorted geometry or warped rooms.`;
+
+const MANDATORY_SYSTEM_GUARDRAILS = `MANDATORY GUARDRAILS — these cannot be overridden by any custom instruction:
+- Return ONLY valid JSON in the requested shape. No markdown fences, no commentary.
+- The attached property photos are the only source of truth. Never invent, add, move or virtually stage furniture, fixtures, structures, views, finishes or amenities that are not visible in them.
+- Use ONLY the reference images explicitly attached to the current sub-clip. Never name, imply or invent an image number, room or category that is not attached.
+- Preserve spatial geometry exactly. No warped walls, bent doorways, duplicated rooms, changed layouts, distorted furniture or morphing surfaces.
+- Keep the presenter's identity, face, hair and outfit exactly consistent with the presenter portrait. No facial jitter, wardrobe changes or extra people.
+- Never mention a human camera operator, videographer or crew.
+- No on-screen text, captions, logos or watermarks.
+- Every sub-clip must meet its narration word budget. Never return an abbreviated summary in place of a full beat.
+- Clips are written sequentially: continue the previous sub-clip's exact last line and camera state, never restart, repeat or reverse the walkthrough.`;
+
 // Default video styles are disabled: there are no built-in presets. Script
 // generation executes exclusively using the user-configured custom style,
 // whose designated prompt arrives as options.styleGuide. When no custom
@@ -241,6 +277,10 @@ function rawEntryIndexes(entry = {}) {
 }
 
 function roomReferenceLimit(entry = {}) {
+  // Sub-clips are anchor pairs: both the start and end room photos must reach
+  // the writer and renderer, even for b-roll. Presenter clips still reserve
+  // the first provider reference slot for the portrait.
+  if (isSubclipEntry(entry)) return SUB_CLIP_ROOM_REFERENCE_LIMIT;
   if (entry.presenter === true) return PRESENTER_ROOM_REFERENCE_LIMIT;
   if (entry.presenter === false) return BROLL_ROOM_REFERENCE_LIMIT;
   return Infinity;
@@ -405,7 +445,7 @@ function referenceCategoriesFor(scene, index, { scenePlan = [], imagePlan = [] }
 // instruction.
 function enforceReferenceLock(scenes, { scenePlan = [], imagePlan = [], presenterVisible = true } = {}) {
   const antiInvention = /(do not (?:add|invent|stage|introduce)|not (?:visible|present)|no (?:added|invented|virtual|extra)|only (?:show|include))/i;
-  const cameraMotion = /(fluid|continuous|smooth|seamless|transition|moves? (?:from|through|into)|walk(?:ing|s)? (?:from|through|into))/i;
+  const cameraMotion = /(camera movement|fluid|continuous|smooth|seamless|glide|dolly|push[- ]?in|tracking shot|moves? (?:from|through|into)|walk(?:ing|s)? (?:from|through|into))/i;
   const humanOperator = /\b(camera ?operator|videographer|cameraman)\b/i;
   return scenes.map((scene, index) => {
     const planned = scenePlan[index] || {};
@@ -445,7 +485,24 @@ function enforceReferenceLock(scenes, { scenePlan = [], imagePlan = [], presente
     if (!antiInvention.test(prompt)) {
       prompt = `${prompt} Do not invent, add, move or virtually stage any furniture, fixture, structure, view or finish that is not visible in the reference photos.`;
     }
-    if (!cameraMotion.test(prompt)) {
+    const subclip = isSubclipEntry(planned) || isSubclipEntry(scene);
+    if (subclip) {
+      const startRef = anchorReference(planned, imagePlan, 'start') || anchorReference(scene, imagePlan, 'start');
+      const endRef = anchorReference(planned, imagePlan, 'end') || anchorReference(scene, imagePlan, 'end');
+      const check = prompt.toLowerCase();
+      const namesBoth = startRef && endRef
+        && check.includes(startRef.toLowerCase())
+        && check.includes(endRef.toLowerCase());
+      if (namesBoth === false && (startRef || endRef)) {
+        prompt = `${prompt} Begin on ${startRef || 'the start anchor'} and finish on ${endRef || startRef || 'the end anchor'}, tracking directly from the start geometry into the end perspective.`;
+      }
+      if (!/(one (?:stabilized|smooth|slow)|single (?:stabilized|smooth|slow)|slow forward glide|gentle pan)/i.test(prompt)) {
+        prompt = `${prompt} Use one slow forward glide or gentle pan only — no cuts, orbit, reversal or retracing steps.`;
+      }
+      if (!/(match|preserve|align).{0,40}(geometry|furniture|lighting|anchor)/i.test(prompt)) {
+        prompt = `${prompt} Keep the geometry, furniture and lighting aligned strictly with the anchor images.`;
+      }
+    } else if (!cameraMotion.test(prompt)) {
       prompt = `${prompt} Use fluid, continuous camera movement that transitions naturally from the previous space.`;
     }
     scene.visualPrompt = clean(prompt, 4000);
@@ -484,6 +541,131 @@ function wholeSeconds(value, fallback = 8) {
   const n = Number(value);
   const seconds = Number.isFinite(n) && n > 0 ? n : Number(fallback) || 8;
   return Math.min(30, Math.max(4, Math.ceil(Math.round(seconds * 100) / 100)));
+}
+
+// Sub-clips are locked to the 5–8s anchor-pair window. Round up so a spoken
+// line is never cut short, then clamp into the window.
+function wholeSubclipSeconds(value, fallback = SUB_CLIP_DEFAULT_SECONDS) {
+  const n = Number(value);
+  const seconds = Number.isFinite(n) && n > 0 ? n : Number(fallback) || SUB_CLIP_DEFAULT_SECONDS;
+  return Math.min(SUB_CLIP_MAX_SECONDS, Math.max(SUB_CLIP_MIN_SECONDS, Math.ceil(Math.round(seconds * 100) / 100)));
+}
+
+function isSubclipEntry(entry = {}) {
+  return Boolean(entry && (entry.subclipId || entry.startPhotoIndex != null || entry.endPhotoIndex != null));
+}
+
+// The spoken window inside a sub-clip. Presenter clips reserve a silent
+// walk-in and a short tail inside the same 5–8s render window; b-roll uses the
+// full duration. The script writer budgets words against this speech window.
+function subclipSpeechSeconds(entry = {}, fallback = SUB_CLIP_DEFAULT_SECONDS) {
+  const clip = wholeSubclipSeconds(entry?.duration, fallback);
+  if (entry?.presenter !== true) return clip;
+  const lead = Math.min(5, Math.max(0, Number(entry.leadSeconds ?? entry.lead) || 0));
+  const tail = Math.min(5, Math.max(0, Number(entry.tailSeconds ?? entry.tail) || 0));
+  const maxPad = Math.max(0, clip - 2);
+  const appliedLead = Math.min(lead, maxPad);
+  const appliedTail = Math.min(tail, Math.max(0, maxPad - appliedLead));
+  return Math.max(2, Math.round((clip - appliedLead - appliedTail) * 10) / 10);
+}
+
+function resolveSystemInstruction(options = {}) {
+  const saved = (() => {
+    try {
+      return store.getRecord('settings', 'app') || {};
+    } catch {
+      return {};
+    }
+  })();
+  const mode = String(options.systemInstructionMode || saved.systemInstructionMode || 'default').toLowerCase() === 'custom'
+    ? 'custom'
+    : 'default';
+  const custom = clean(options.systemInstructionCustom ?? saved.systemInstructionCustom, 8000);
+  if (mode === 'custom' && custom) return { mode: 'custom', text: custom };
+  return { mode: 'default', text: DEFAULT_SYSTEM_INSTRUCTION };
+}
+
+function anchorReference(entry = {}, imagePlan = [], which = 'start') {
+  const explicit = which === 'end' ? entry.endReference : entry.startReference;
+  if (clean(explicit, 160)) return clean(explicit, 160);
+  const raw = which === 'end' ? entry.endPhotoIndex : entry.startPhotoIndex;
+  const index = Number(raw);
+  if (Number.isInteger(index) && imagePlan[index]) return imageDescriptor(imagePlan, index);
+  return '';
+}
+
+function anchorPairLine(entry = {}, imagePlan = []) {
+  if (!isSubclipEntry(entry)) return '';
+  const start = anchorReference(entry, imagePlan, 'start');
+  const end = anchorReference(entry, imagePlan, 'end');
+  if (!start && !end) return '';
+  return `START ANCHOR: ${start || 'the first attached image'} — END ANCHOR: ${end || start || 'the last attached image'}`;
+}
+
+// Expand a scene plan into flat sub-clip rows. Scenes without an explicit
+// subclip array keep their legacy one-clip-per-scene behavior.
+function expandSubclipPlan(rows = [], imagePlan = []) {
+  const out = [];
+  (Array.isArray(rows) ? rows : []).slice(0, 12).forEach((row, sceneIndex) => {
+    if (!row || typeof row !== 'object') return;
+    const subs = Array.isArray(row.subclips) ? row.subclips : [];
+    if (!subs.length) {
+      out.push({
+        ...row,
+        sceneId: row.sceneId || row.id,
+        sceneIndex,
+        sceneTotal: rows.length,
+        subclipIndex: 0,
+        subclipTotal: 1,
+        startPhotoIndex: row.startPhotoIndex ?? row.photoIndex,
+        endPhotoIndex: row.endPhotoIndex ?? row.photoIndex,
+        duration: isSubclipEntry(row) ? wholeSubclipSeconds(row.duration, SUB_CLIP_DEFAULT_SECONDS) : wholeSeconds(row.duration, 8),
+      });
+      return;
+    }
+    subs.forEach((sub, subIndex) => {
+      if (!sub || typeof sub !== 'object') return;
+      const start = Number(sub.startPhotoIndex);
+      const end = Number(sub.endPhotoIndex);
+      const indexes = [...new Set([start, end].filter((n) => Number.isInteger(n) && n >= 0 && imagePlan[n]))];
+      const photoIndexes = indexes.length
+        ? indexes
+        : (Array.isArray(sub.photoIndexes) ? sub.photoIndexes : row.photoIndexes || []);
+      out.push({
+        ...row,
+        ...sub,
+        id: sub.id || `${row.id || `scene-${sceneIndex + 1}`}-sub-${subIndex + 1}`,
+        sceneId: row.id || row.sceneId,
+        sceneIndex,
+        sceneTotal: rows.length,
+        subclipId: sub.id || `${row.id || `scene-${sceneIndex + 1}`}-sub-${subIndex + 1}`,
+        subclipIndex: subIndex,
+        subclipTotal: subs.length,
+        room: sub.room || row.room,
+        photoIndex: photoIndexes[0] ?? sub.photoIndex ?? row.photoIndex ?? null,
+        photoIndexes,
+        startPhotoIndex: Number.isInteger(start) ? start : null,
+        endPhotoIndex: Number.isInteger(end) ? end : null,
+        startReference: clean(sub.startReference, 160) || (Number.isInteger(start) && imagePlan[start] ? imageDescriptor(imagePlan, start) : ''),
+        endReference: clean(sub.endReference, 160) || (Number.isInteger(end) && imagePlan[end] ? imageDescriptor(imagePlan, end) : ''),
+        duration: wholeSubclipSeconds(sub.duration, row.duration || SUB_CLIP_DEFAULT_SECONDS),
+        presenter: sub.presenter !== undefined ? sub.presenter : row.presenter,
+        important: cleanDetails(sub.important, 1200) || row.important || '',
+        negatives: cleanDetails(sub.negatives, 1200) || row.negatives || '',
+        camera: cleanCamera(sub.camera) || row.camera || '',
+      });
+    });
+  });
+  // Flattened clip order drives the tour-wide START/END labels and position
+  // continuity across sub-clips and scenes.
+  return out.map((row, index) => ({
+    ...row,
+    position: index + 1,
+    total: out.length,
+    clipLabel: clipPositionLabel(index, out.length),
+    isStart: index === 0,
+    isEnd: index === out.length - 1,
+  }));
 }
 
 // The prompt asks for roughly 2.4 spoken words per second. A tolerance keeps
@@ -567,17 +749,22 @@ function enforceNarrationLengths(scenes, { property = {}, style = 'walkthrough',
     : String(property.features || '').split(',').map((feature) => clean(feature, 120)).filter(Boolean);
   return scenes.map((scene, index) => {
     const planned = scenePlan[index] || {};
-    // The approved scene plan is authoritative: every scene must fill the
+    // The approved scene plan is authoritative: every beat must fill the
     // duration the user assigned to it, not whatever the model echoed back.
+    // Sub-clips are locked to 5–8s and budget words against their spoken
+    // window (total clip minus the presenter walk-in/tail).
     const plannedSeconds = Number(planned.duration);
-    const seconds = wholeSeconds(
-      (Number.isFinite(plannedSeconds) && plannedSeconds > 0 ? plannedSeconds : 0) ||
-      Number(scene.duration) ||
-      Number(duration) ||
-      8,
-      duration
-    );
-    const budget = wordBudget(seconds);
+    const clipSeconds = isSubclipEntry(planned)
+      ? wholeSubclipSeconds(plannedSeconds > 0 ? plannedSeconds : scene.duration, duration)
+      : wholeSeconds(
+          (Number.isFinite(plannedSeconds) && plannedSeconds > 0 ? plannedSeconds : 0) ||
+          Number(scene.duration) ||
+          Number(duration) ||
+          8,
+          duration
+        );
+    const speechSeconds = isSubclipEntry(planned) ? subclipSpeechSeconds(planned, clipSeconds) : clipSeconds;
+    const budget = wordBudget(speechSeconds);
     let narration = clean(scene.narration, 4000);
     if (countWords(narration) > budget.max) narration = trimNarration(narration, budget.max);
     if (countWords(narration) < budget.min) {
@@ -609,7 +796,7 @@ function enforceNarrationLengths(scenes, { property = {}, style = 'walkthrough',
       }
     }
     scene.narration = narration;
-    scene.duration = wholeSeconds(seconds, duration);
+    scene.duration = clipSeconds;
     return scene;
   });
 }
@@ -737,8 +924,17 @@ function buildMessages({ property, agent, options = {} }) {
   const focusPosition = Math.max(0, Number(focus?.position) || 0);
   const previous = focus?.previous && typeof focus.previous === 'object' ? focus.previous : null;
   const next = focus?.next && typeof focus.next === 'object' ? focus.next : null;
-  const approvedScenePlan = Array.isArray(options.scenePlan) ? options.scenePlan.slice(0, 12) : [];
-  const duration = wholeSeconds(options.duration, 8);
+  const rawScenePlan = Array.isArray(options.scenePlan) ? options.scenePlan.slice(0, 12) : [];
+  // A scene plan may arrive as scene groups with nested sub-clips. Flatten it
+  // once so every downstream block sees the exact anchor-pair beat.
+  const approvedScenePlan = rawScenePlan.some((row) => Array.isArray(row?.subclips) && row.subclips.length)
+    ? expandSubclipPlan(rawScenePlan, imagePlan)
+    : rawScenePlan;
+  const subclipMode = isSubclipEntry(focus) || approvedScenePlan.some((row) => isSubclipEntry(row));
+  const duration = subclipMode
+    ? wholeSubclipSeconds(options.duration, SUB_CLIP_DEFAULT_SECONDS)
+    : wholeSeconds(options.duration, 8);
+  const activeInstruction = resolveSystemInstruction(options);
   const language = clean(options.language, 40) || 'English';
   const tone = clean(options.tone, 200) || 'warm, confident, conversational luxury real-estate host';
   // A user-created style supplies its own designated prompt; it overrides the
@@ -782,7 +978,9 @@ function buildMessages({ property, agent, options = {} }) {
     .filter(Boolean)
     .join('\n');
   const transcript = clean(options.transcript, 12000);
-  const focusBudget = wordBudget(Number(options.focus?.duration) || duration);
+  const focusBudget = wordBudget(
+    isSubclipEntry(focus) ? subclipSpeechSeconds(focus, duration) : (Number(options.focus?.duration) || duration)
+  );
   const globalBudget = wordBudget(duration);
   // The presenter-visibility toggle is a hard override from the UI: when it is
   // off, no scene may put the presenter on camera, whatever any preset or
@@ -832,6 +1030,13 @@ function buildMessages({ property, agent, options = {} }) {
   const focusRefs = focus ? entryReferences(focus, imagePlan) : [];
   const focusCategories = focus ? entryCategories(focus, imagePlan) : [];
   const focusImportant = focus ? scopeDetailsToImages(focus.important, focusAllowedNumbers) : '';
+  const focusDuration = focus
+    ? (isSubclipEntry(focus) ? wholeSubclipSeconds(focus.duration, duration) : wholeSeconds(focus.duration, duration))
+    : duration;
+  const focusAnchorLine = focus ? anchorPairLine(focus, imagePlan) : '';
+  const focusSubclipLine = focus && isSubclipEntry(focus)
+    ? ` — SUB-CLIP ${Number(focus.subclipIndex || 0) + 1} OF ${Number(focus.subclipTotal) || 1} — SCENE ${Number(focus.sceneIndex || 0) + 1} OF ${Number(focus.sceneTotal) || 1}`
+    : '';
   const highPriorityClips = (() => {
     if (focus) {
       const total = Number(focus.total) || scenePlan.length || focusPosition;
@@ -839,7 +1044,7 @@ function buildMessages({ property, agent, options = {} }) {
         || (focus.clipLabel ? clean(focus.clipLabel, 60) : '');
       const room = clean(focus.room, 80) || 'this space';
       return [
-        `TARGET CLIP — Clip ${focusPosition || 1}${total ? ` of ${total}` : ''}${label ? ` — ${label}` : ''} — ${room} — categories: ${focusCategories.join(', ') || 'none'} — references (identify every one individually): ${focusRefs.join('; ') || 'none'}${focusImportant ? ` — must-show details: ${clean(focusImportant, 600)}` : ''}${cleanDetails(focus.negatives, 600) ? ` — negatives: ${cleanDetails(focus.negatives, 600)}` : ''} — duration: ${wholeSeconds(focus.duration, duration)}s`,
+        `TARGET CLIP — Clip ${focusPosition || 1}${total ? ` of ${total}` : ''}${label ? ` — ${label}` : ''}${focusSubclipLine} — ${room} — categories: ${focusCategories.join(', ') || 'none'} — references (identify every one individually): ${focusRefs.join('; ') || 'none'}${focusAnchorLine ? ` — ${focusAnchorLine}` : ''}${focusImportant ? ` — must-show details: ${clean(focusImportant, 600)}` : ''}${cleanDetails(focus.negatives, 600) ? ` — negatives: ${cleanDetails(focus.negatives, 600)}` : ''} — duration: ${focusDuration}s — narration speech window: ${isSubclipEntry(focus) ? subclipSpeechSeconds(focus, focusDuration) : focusDuration}s`,
       ];
     }
     if (scenePlan.length) {
@@ -852,16 +1057,24 @@ function buildMessages({ property, agent, options = {} }) {
           .filter((value) => Number.isInteger(value));
         const important = scopeDetailsToImages(scene.important, sceneAllowedNumbers);
         const prevRoom = index > 0 ? clean(scenePlan[index - 1].room, 80) : '';
+        const sceneDuration = isSubclipEntry(scene)
+          ? wholeSubclipSeconds(scene.duration, duration)
+          : wholeSeconds(scene.duration, duration);
+        const subclipLine = isSubclipEntry(scene)
+          ? `SUB-CLIP ${Number(scene.subclipIndex || 0) + 1} OF ${Number(scene.subclipTotal) || 1} (SCENE ${Number(scene.sceneIndex || 0) + 1} OF ${Number(scene.sceneTotal) || 1})`
+          : '';
         const bits = [
           `Clip ${index + 1} of ${scenePlan.length}`,
+          subclipLine,
           label || '',
           clean(scene.room, 80) || `Scene ${index + 1}`,
           `categories: ${cats.join(', ') || 'none'}`,
           `references: ${refs.join('; ') || 'none'}`,
+          anchorPairLine(scene, imagePlan),
           important ? `must-show details: ${clean(important, 400)}` : '',
           cleanDetails(scene.negatives, 400) ? `negatives: ${cleanDetails(scene.negatives, 400)}` : '',
           prevRoom ? `continues from: ${prevRoom}` : '',
-          `duration: ${wholeSeconds(scene.duration, duration)}s`,
+          `duration: ${sceneDuration}s`,
         ];
         return bits.filter(Boolean).join(' — ');
       });
@@ -871,6 +1084,18 @@ function buildMessages({ property, agent, options = {} }) {
     }
     return [];
   })();
+  const subclipContext = focus && isSubclipEntry(focus)
+    ? [
+        'SUBCLIP CONTEXT — authoritative:',
+        `- Scene ${Number(focus.sceneIndex || 0) + 1} of ${Number(focus.sceneTotal) || 1}: ${clean(focus.room, 80) || 'this space'}`,
+        `- Sub-clip ${Number(focus.subclipIndex || 0) + 1} of ${Number(focus.subclipTotal) || 1} (tour clip ${focusPosition || 1} of ${Number(focus.total) || 1})`,
+        focusAnchorLine ? `- ${focusAnchorLine}` : '',
+        `- Duration: ${focusDuration}s (locked 5–8s window); narration speech window: ${subclipSpeechSeconds(focus, focusDuration)}s`,
+        `- Presenter: ${presenterVisible && focus.presenter !== false ? 'on camera — preserve exact identity and outfit from the presenter portrait' : 'hidden — empty room, no people'}`,
+        stateContinuity?.lastLine ? `- Previous sub-clip ended on: """${stateContinuity.lastLine}"""` : '',
+        next ? `- Next sub-clip: ${clean(next.room, 80) || 'next space'}${entryCategories(next, imagePlan).length ? ` [${entryCategories(next, imagePlan).join(', ')}]` : ''} — do not write it` : '',
+      ].filter(Boolean).join('\n')
+    : '';
   const highPriorityBlock = [
     'HIGH-PRIORITY CONTEXT — HIGHEST PRIORITY (apply this before anything else; if any later or default instruction conflicts with it, this block — and especially the USER INSTRUCTION — wins):',
     [
@@ -880,6 +1105,7 @@ function buildMessages({ property, agent, options = {} }) {
       stageInstruction ? `- User instructions by stage:\n${stageInstruction}` : '',
       !presenterVisible ? '- Presenter visibility is OFF (hard override): no presenter, host or person on camera in any scene.' : '',
     ].filter(Boolean).join('\n'),
+    subclipContext,
     highPriorityClips.length
       ? `EVERY CLIP REFERENCE + CATEGORIES (you must receive and use every reference of each clip — identify each image individually by number and label, reference every category, and never drop, merge or invent references):\n${highPriorityClips.join('\n')}`
       : '',
@@ -896,25 +1122,19 @@ function buildMessages({ property, agent, options = {} }) {
   ].filter(Boolean).join('\n\n');
 
   const system = [
-    'You are a senior real-estate video director and scriptwriter.',
-    'You write spoken walkthrough narration that guides the viewer seamlessly through the property with fluid, continuous camera movement.',
-    'Every script is one continuous, progressive walkthrough — exterior first, then logically through the interior, ending with a strong summary and call to action.',
+    activeInstruction.text,
+    MANDATORY_SYSTEM_GUARDRAILS,
     'HIGHEST PRIORITY: the user instruction and every clip reference + category in the HIGH-PRIORITY CONTEXT block override all defaults. Use every reference of each clip (named individually) and every category, and continue the summary of the past scenes without restarting or repeating them. The last clip is the END clip and must land the summary and call to action.',
-    'Clips are generated sequentially, one after the other: each clip is written knowing the exact narration line and camera movement of the clip before it (the summary of the past), and must hand off cleanly to the clip after it.',
-    'Scenes must flow into one another with natural transitions, one consistent tone, and no fragmented or repetitive descriptions.',
+    'Scenes and sub-clips must flow into one another with natural transitions, one consistent tone, and no fragmented or repetitive descriptions.',
     ...(timestamped
       ? ['This request is a 30-second timestamped director sequence: the camera path, visual action and voiceover must sync to the exact segment order and timestamps.']
       : []),
     ...(!presenterVisible
       ? ['PRESENTER VISIBILITY IS OFF (hard override from the user): the presenter must never appear on camera in any scene. Write detached voiceover narration that describes the spaces without a person walking or speaking on screen, and direct every visual prompt as an empty room with no people whatsoever.']
       : []),
-    'Each scene must meet its word budget. Never return an abbreviated summary when a full scene is requested.',
-    'The property photos are the only source of truth. Never invent rooms, furniture, fixtures, structures, views or finishes that are not visible in them.',
-    'Never mention a human camera operator, videographer or crew in the narration.',
     presenterVisible
       ? REFERENCE_LOCK_RULES
       : REFERENCE_LOCK_RULES.replace(' unless the presenter is on camera', '').replace('no people or animals', 'no people, presenter, host or human figures whatsoever'),
-    'Return ONLY valid JSON. No markdown fences, no commentary.',
   ].join(' ');
 
   // A focused clip only ever sees the exact images attached to its renderer
@@ -936,10 +1156,12 @@ function buildMessages({ property, agent, options = {} }) {
     : '';
 
   const sceneBrief = scenePlan.length
-    ? `APPROVED SCENE PLAN (follow this exactly — one output scene per row):\n${scenePlan
+    ? `APPROVED SCENE PLAN (follow this exactly — one output ${subclipMode ? 'sub-clip' : 'scene'} per row):\n${scenePlan
         .map((scene, index) => {
-          const seconds = wholeSeconds(scene.duration, duration);
-          const budget = wordBudget(seconds);
+          const isSub = isSubclipEntry(scene);
+          const seconds = isSub ? wholeSubclipSeconds(scene.duration, duration) : wholeSeconds(scene.duration, duration);
+          const speechSeconds = isSub ? subclipSpeechSeconds(scene, seconds) : seconds;
+          const budget = wordBudget(speechSeconds);
           const categories = entryCategories(scene, imagePlan);
           const indexes = attachedEntryIndexes(scene);
           const stamp = clean(scene.timestamp, 40)
@@ -964,27 +1186,35 @@ function buildMessages({ property, agent, options = {} }) {
               : scene.presenter === false
                 ? 'b-roll — empty room, no people'
                 : '';
-          return `${index + 1}. ${clipLabel ? `${clipLabel} — ` : ''}${stamp ? `${stamp} — ` : ''}${clean(scene.room, 80) || `Scene ${index + 1}`} — ${seconds}s — ${budget.min}–${budget.max} words${previousRoom ? ` — continues from ${previousRoom}` : ''}${beat ? ` — camera/action beat: ${beat}` : ''}${presenterMode ? ` — presenter: ${presenterMode}` : ''} — attached categories: ${categories
+          const subLabel = isSub
+            ? `SUB-CLIP ${Number(scene.subclipIndex || 0) + 1} OF ${Number(scene.subclipTotal) || 1} (SCENE ${Number(scene.sceneIndex || 0) + 1} OF ${Number(scene.sceneTotal) || 1}) — `
+            : '';
+          const anchorLine = anchorPairLine(scene, imagePlan);
+          return `${index + 1}. ${subLabel}${clipLabel ? `${clipLabel} — ` : ''}${stamp ? `${stamp} — ` : ''}${clean(scene.room, 80) || `Scene ${index + 1}`} — ${seconds}s (${speechSeconds}s speech) — ${budget.min}–${budget.max} words${previousRoom ? ` — continues from ${previousRoom}` : ''}${beat ? ` — camera/action beat: ${beat}` : ''}${presenterMode ? ` — presenter: ${presenterMode}` : ''}${anchorLine ? ` — ${anchorLine}` : ''} — attached categories: ${categories
             .map((label) => clean(label, 60))
             .filter(Boolean)
             .join(', ') || 'none'} — attached reference images (identify every one individually): ${indexes.map((i) => imageDescriptor(imagePlan, i)).filter(Boolean).join('; ') || 'none'}`;
         })
-        .join('\n')}\nWrite each scene for the room shown and set photoIndex to that scene's first attached photo index. Keep the attached scenes, rooms, durations, categories and photo groups exactly as given. Do not merge unrelated room categories into one scene. Name every attached reference image individually by its image number and label in that scene's visualPrompt, and never name an image number that is not listed for that scene. If the attached order differs from a perfect exterior-to-interior flow, use the narration to bridge the spaces so the tour still feels continuous and progressive. The first scene is the START clip: open the tour there. The last scene is the END clip: it must land the summary and call to action. Every scene after the first must continue the story accumulated by the scenes before it — the summary of the past — without restarting or repeating it.` +
+        .join('\n')}\nWrite each row for the room shown and set photoIndex to that row's first attached photo index. Keep the attached scenes/sub-clips, rooms, durations, anchors, categories and photo groups exactly as given. Do not merge unrelated room categories into one row. Name every attached reference image individually by its image number and label in that row's visualPrompt, and never name an image number that is not listed for that row. For every sub-clip, the visualPrompt must begin on the START anchor, perform ONE stabilized camera motion (a slow forward glide or gentle pan) that tracks from the geometry of the start image into the perspective of the end image, and finish on the END anchor — no cuts, no orbit, no reversal or retracing. Keep the visual direction concise and strictly about the anchor pair. If the attached order differs from a perfect exterior-to-interior flow, use the narration to bridge the spaces so the tour still feels continuous and progressive. The first row is the START clip: open the tour there. The last row is the END clip: it must land the summary and call to action. Every row after the first must continue the story accumulated by the rows before it — the summary of the past — without restarting or repeating it.` +
       (timestamped ? '\nThe approved scene plan is the fixed 30-second timestamped sequence. Return exactly these four scenes in this order, keep each timestamp window, and write each scene\'s camera path and visual action to match its beat. Do not add, remove, merge or reorder segments.' : '')
     : '';
 
-  const singleScene = focus ? ' — regenerate exactly one scene' : '';
+  const singleScene = focus
+    ? (isSubclipEntry(focus) ? ' — regenerate exactly one sub-clip' : ' — regenerate exactly one scene')
+    : '';
   const timestampBudgets = scenePlan
     .map((scene, index) => {
-      const budget = wordBudget(Number(scene.duration) || duration);
-      return `scene ${index + 1}${scene.timestamp ? ` (${scene.timestamp})` : ''} ${budget.min}–${budget.max} words`;
+      const secs = isSubclipEntry(scene) ? subclipSpeechSeconds(scene, duration) : (Number(scene.duration) || duration);
+      const budget = wordBudget(secs);
+      return `row ${index + 1}${scene.timestamp ? ` (${scene.timestamp})` : ''} ${budget.min}–${budget.max} words`;
     })
     .join('; ');
+  const focusSpeech = isSubclipEntry(focus) ? subclipSpeechSeconds(focus, focusDuration) : (Number(options.focus?.duration) || duration);
   const lengthRule = focus
-    ? `- This scene must be ${focusBudget.min}–${focusBudget.max} words so it fills ${Number(options.focus?.duration) || duration} seconds of narration. Do not return a one-line summary.`
+    ? `- This ${isSubclipEntry(focus) ? 'sub-clip' : 'scene'} must be ${focusBudget.min}–${focusBudget.max} words so it fills the ${focusSpeech}s speech window (${focusDuration}s clip). Do not return a one-line summary.`
     : timestamped
       ? `- Match the timestamp windows exactly — ${timestampBudgets}. These are hard limits so the voiceover stays in sync with the 30-second camera walkthrough.`
-      : `- Narration must be speakable in about ${duration} seconds at ~2.4 words per second: ${globalBudget.min}–${globalBudget.max} words per scene. This is a hard length requirement — never truncate a scene early and never write a short summary in place of a full scene.`;
+      : `- Narration must be speakable in about ${duration} seconds at ~2.4 words per second: ${globalBudget.min}–${globalBudget.max} words per ${subclipMode ? 'sub-clip' : 'scene'}. This is a hard length requirement — never truncate a beat early and never write a short summary in place of a full beat.`;
 
   const timestampBlock = timestamped
     ? `TIMESTAMPED DIRECTOR SEQUENCE — 30-second window
@@ -994,16 +1224,25 @@ ${scenePlan.map((scene, index) => `${index + 1}. ${scene.timestamp || timestampL
 Each scene is one timestamped beat. The narration must be written so its words fit inside that segment, and the visualPrompt must describe the camera path and visual action for that beat. Do not put timecodes, timestamps or stage directions inside the narration itself.`
     : '';
 
-  const user = `Create a ${sceneCount}-scene video tour script${singleScene}.
+  const user = `Create a ${sceneCount}-${subclipMode ? 'sub-clip' : 'scene'} video tour script${singleScene}.
 
 ${highPriorityBlock}
 
 NARRATIVE DIRECTIVE — this governs the entire script
 ${NARRATIVE_DIRECTIVE}
-The property images have already been analysed; their labels are listed under AVAILABLE PROPERTY PHOTOS. Use the approved scene plan as the canonical scene order and divide the narration across exactly ${sceneCount} sequential scenes.
+The property images have already been analysed; their labels are listed under AVAILABLE PROPERTY PHOTOS. Use the approved ${subclipMode ? 'scene / sub-clip' : 'scene'} plan as the canonical order and divide the narration across exactly ${sceneCount} sequential ${subclipMode ? 'sub-clips (anchor-paired beats)' : 'scenes'}.
 
 VIDEO STYLE — ${styleGuide.label.toUpperCase()}
 ${styleGuide.direction}
+${subclipMode ? `SUBCLIP FRAMEWORK — applies to every row
+- Every sub-clip explicitly pairs a START image with an END image. The camera must begin on the start anchor's geometry and finish on the end anchor's perspective.
+- Duration is locked to 5–8 whole seconds. Never request more or less.
+- Use ONE stabilized camera motion only: a slow forward glide or a gentle pan. No cuts, orbit, whip pan, reversal or retracing.
+- Keep visualPrompt brief, descriptive and strictly focused on the anchor pair.
+- Narration is a short targeted beat timed to close precisely as the camera finishes the transition to the end anchor.
+- Spatial lock: geometry, furniture and lighting must match the anchors exactly. Do not introduce unmentioned elements.
+${presenterVisible ? '- Presenter integrity: preserve the exact appearance and outfit (including a fitted suit when that is what the portrait shows) across every sub-clip. No morphing, wardrobe changes or facial jitter.' : '- Presenter hidden: every sub-clip is an empty room with no people.'}
+- Motion continuity: each sub-clip continues the previous one's linear path. Never reverse or retrace steps.` : ''}
 ${timestampBlock ? `\n${timestampBlock}` : ''}
 
 CONTINUITY DIRECTIVE — applies to the whole tour
@@ -1024,29 +1263,29 @@ REQUIREMENTS
 - Language: ${language}. Tone: ${tone}.
 - ${presenterVisible ? `The presenter speaks in first person, directly to the viewer, like a live walkthrough — not a corporate ad read.
 - Make it interactive and conversational: ask the viewer a question, point things out, use natural transitions ("Now, come with me…", "Notice how…", "Picture yourself…").` : `PRESENTER VISIBILITY IS OFF: write detached, third-person voiceover narration. Never use first-person presenter language ("come with me", "I", "let me show you") and never imply a person is walking through the space — simply describe what the viewer is seeing as the camera moves.`}
-- Every scene after the first must explicitly reference the previous space and describe a fluid, continuous camera movement from it into this one ("moving from the sitting room into the dining room through the wide doorway"), so the whole tour reads as one seamless walk. Never mention a human operator, videographer or crew.
-- Every scene must highlight at least one concrete selling point taken from the property description/specs. Never invent facts, prices, dimensions or amenities that are not provided.
-- Every narration must naturally reference each attached category assigned to that scene as the walkthrough reaches it. Do not list image numbers or filenames in spoken narration.
+- Every row after the first must explicitly reference the previous space and continue a fluid, linear camera movement from it into this one ("moving from the sitting room into the dining room through the wide doorway"), so the whole tour reads as one seamless walk. Never mention a human operator, videographer or crew.
+- Every ${subclipMode ? 'sub-clip' : 'scene'} must highlight at least one concrete selling point taken from the property description/specs. Never invent facts, prices, dimensions or amenities that are not provided.
+- Every narration must naturally reference each attached category assigned to that row as the walkthrough reaches it. Do not list image numbers or filenames in spoken narration.
 - Follow the narrative directive for the walkthrough order: exterior first, then immersive interior spaces, then a closing summary with a clear call to action. Adapt to the rooms that actually exist in the photos and property description.
 - Open with a welcoming exterior establishing shot and close on the strongest final impression — do not end on a random room.
-- Use the analysed photo list below to choose each scene's room. Do not invent rooms that are not present in the photos or property description.
-- Each scene must hand off naturally to the next (a doorway, a sightline, a shared material or a change in mood). Avoid repeating the same adjectives, phrases or selling points across scenes.
-- Strict anchoring: describe only furniture, fixtures, finishes, structures, views and amenities that are actually visible in the attached reference photos. No virtual staging, no imagined decor, no architectural changes, no "AI showroom" look.
+- Use the analysed photo list below to choose each row's room. Do not invent rooms that are not present in the photos or property description.
+- Each row must hand off naturally to the next (a doorway, a sightline, a shared material or a change in mood). Avoid repeating the same adjectives, phrases or selling points across beats.
+- Strict spatial lock: describe only furniture, fixtures, finishes, structures, views and amenities that are actually visible in the attached reference photos. Geometry, furniture and lighting must match the anchors exactly. No virtual staging, no imagined decor, no architectural changes, no "AI showroom" look.
 ${imageBrief}
 ${sceneBrief}
 ${lengthRule}
-- Each scene must fill its full word budget with useful detail, not filler. A 20-second scene needs roughly 48 words, a 10-second scene roughly 24, and a 4-second scene roughly 10.
+- Each beat must fill its full word budget with useful detail, not filler. ${subclipMode ? 'A 5-second sub-clip needs roughly 12 words and an 8-second sub-clip roughly 19 words.' : 'A 20-second scene needs roughly 48 words, a 10-second scene roughly 24, and a 4-second scene roughly 10.'}
 - Do not include stage directions, emojis, scene labels or markdown inside narration.
-- visualPrompt: a cinematic camera direction for an image-to-video model. Name every attached reference image individually by its image number and label (for example, "Image 3 — Kitchen"), and explicitly reference every attached category in this scene. Never name an image number that is not attached to this scene. Describe fluid, continuous camera movement transitioning from the previous room, and keep the same light, layout and spatial continuity. ${presenterVisible ? 'Do not mention a human operator, crew or any people unless the scene is the presenter speaking to camera.' : 'PRESENTER VISIBILITY IS OFF: do not mention a presenter, host, person or people anywhere — every scene is an empty room. Never mention a human operator or crew either.'} Do not add furniture, fixtures, structures, views or finishes that are not visible in the attached reference photos. No virtual staging, on-screen text, captions, logos or watermarks.
-- important: comma- or semicolon-separated must-show details taken only from the attached reference images (for example, "white shaker cabinets; stone island; north-facing window"). These are the concrete features the video agent must preserve. Do not name an image number that is not attached to this scene.
-- negatives: concrete things the video agent must avoid for this scene. Start from the standard guardrail list (no invented furniture or structures, ${presenterVisible ? 'no people unless the presenter is on camera' : 'no people, presenter, host or human figures whatsoever'}, no text/logos/watermarks, no distorted geometry, flicker or morphing) and add any scene-specific exclusions.
-- camera: a short fluid camera-move label (e.g. "continuous glide from hallway into living room").
-- duration: integer seconds between 4 and 30.
+- visualPrompt: a concise cinematic camera direction for an image-to-video model. Name every attached reference image individually by its image number and label (for example, "Image 3 — Kitchen"), and explicitly reference every attached category in this row. Never name an image number that is not attached to this row.${subclipMode ? ' Begin on the START anchor and end on the END anchor. Use ONE stabilized motion only (slow forward glide or gentle pan) that tracks from the start image geometry into the end image perspective. Keep it brief and strictly about the anchor pair. No cuts, orbit, reversal or retracing.' : ' Describe fluid, continuous camera movement transitioning from the previous room, and keep the same light, layout and spatial continuity.'} ${presenterVisible ? 'Do not mention a human operator, crew or any people unless the row is the presenter speaking to camera. Preserve the presenter’s exact appearance and outfit across every sub-clip; no morphing or facial jitter.' : 'PRESENTER VISIBILITY IS OFF: do not mention a presenter, host, person or people anywhere — every row is an empty room. Never mention a human operator or crew either.'} Do not add furniture, fixtures, structures, views or finishes that are not visible in the attached reference photos. No virtual staging, on-screen text, captions, logos or watermarks.
+- important: comma- or semicolon-separated must-show details taken only from the attached reference images (for example, "white shaker cabinets; stone island; north-facing window"). These are the concrete features the video agent must preserve. Do not name an image number that is not attached to this row.
+- negatives: concrete things the video agent must avoid for this row. Start from the standard guardrail list (no invented furniture or structures, ${presenterVisible ? 'no people unless the presenter is on camera' : 'no people, presenter, host or human figures whatsoever'}, no text/logos/watermarks, no distorted geometry, warping, flicker or morphing) and add any row-specific exclusions.
+- camera: a short fluid camera-move label (e.g. "slow forward glide from Image 3 toward Image 4").
+- duration: ${subclipMode ? 'integer seconds locked between 5 and 8' : 'integer seconds between 4 and 30'}.
 
 ${transcript ? `The presenter already recorded this narration. Keep the script aligned to it and reuse its wording where possible:\n"""${transcript}"""` : ''}
-${focus ? `REGENERATE ONE SCENE — this is scene ${focusPosition || '?'}${Number(focus.total) ? ` of ${Number(focus.total)}` : ''}. Keep the same room (${clean(focus.room, 80)}), duration and attached reference images.
+${focus ? `REGENERATE ONE ${isSubclipEntry(focus) ? 'SUB-CLIP' : 'SCENE'} — this is ${isSubclipEntry(focus) ? 'sub-clip' : 'scene'} ${focusPosition || '?'}${Number(focus.total) ? ` of ${Number(focus.total)}` : ''}. Keep the same room (${clean(focus.room, 80)}), duration (${focusDuration}s), ${isSubclipEntry(focus) ? 'start/end anchors' : 'attached reference images'} and presenter setting.${isSubclipEntry(focus) ? ` ${focusAnchorLine}.` : ''}
 ${clean(focus.timestamp, 40) ? `This scene is the ${clean(focus.timestamp, 40)} segment of the 30-second timestamped sequence. Keep its camera path and visual action beat${clean(focus.direction, 300) ? `: ${clean(focus.direction, 300)}` : '.'}` : ''}
-OLD SCRIPT AUTO-DELETED: when Regenerate was clicked the previous narration for this scene was deleted in the studio and is intentionally NOT provided here — do not reproduce it. Write a completely fresh narration for this clip from its attached references, categories, must-show details and the summary of the past above, at the requested length.${focus.note ? ` Director note: ${clean(focus.note, 500)}` : ''}
+OLD SCRIPT AUTO-DELETED: when Regenerate was clicked the previous narration for this ${isSubclipEntry(focus) ? 'sub-clip' : 'scene'} was deleted in the studio and is intentionally NOT provided here — do not reproduce it. Write a completely fresh narration for this clip from its attached anchors, categories, must-show details and the summary of the past above, at the requested length.${focus.note ? ` Director note: ${clean(focus.note, 500)}` : ''}
 THIS CLIP'S REFERENCES + CATEGORIES (highest priority — use every one, identified individually): categories: ${focusCategories.join(', ') || 'none'} — references: ${focusRefs.join('; ') || 'none'}.${focusPosition === 1 || (Number(focus.total) && focusPosition === Number(focus.total)) ? ` This is the ${clipPositionLabel(focusPosition - 1, Number(focus.total) || focusPosition) || 'clip'} of the tour.` : ''}${pastSummary ? `\nSUMMARY OF THE PAST for this regeneration — continue it exactly:\n${pastSummary}` : ''}
 ${focusImportant ? `PRESERVE these important visible details: ${clean(focusImportant, 800)}.` : ''}
 ${clean(focus.negatives, 800) ? `PRESERVE these negative constraints: ${clean(focus.negatives, 800)}.` : ''}
@@ -1071,7 +1310,7 @@ OUTPUT JSON SHAPE
       "important": "must-show details visible in the attached photos",
       "negatives": "elements and artefacts the video agent must avoid",
       "camera": "shot label",
-      "duration": ${duration}
+      "duration": ${focus ? focusDuration : duration}
     }
   ]
 }`;
@@ -1082,7 +1321,7 @@ OUTPUT JSON SHAPE
   ];
 }
 
-function normalizeScenes(payload, { sceneCount = 6, duration = 8, imagePlan = [] } = {}) {
+function normalizeScenes(payload, { sceneCount = 6, duration = 8, imagePlan = [], subclip = false } = {}) {
   const rawScenes = Array.isArray(payload)
     ? payload
     : Array.isArray(payload?.scenes)
@@ -1137,7 +1376,7 @@ function normalizeScenes(payload, { sceneCount = 6, duration = 8, imagePlan = []
           cleanDetails(scene?.negatives ?? scene?.negative ?? scene?.negativePrompt ?? scene?.avoid, 1200) ||
           DEFAULT_NEGATIVE_PROMPT,
         camera: cleanCamera(scene?.camera ?? scene?.shot ?? scene?.cameraMove) || 'slow dolly-in',
-        duration: wholeSeconds(scene?.duration, duration),
+        duration: subclip ? wholeSubclipSeconds(scene?.duration, duration) : wholeSeconds(scene?.duration, duration),
         start,
         end,
         timestamp,
@@ -1216,12 +1455,13 @@ function applyFocus(scenes, focus, imagePlan) {
   scene.room = clean(focus.room, 120) || scene.room;
   if (focus.presenter !== undefined) scene.presenter = Boolean(focus.presenter);
   // Keep the user-approved must-show details and negative guardrails exactly
-  // when regenerating one scene.
+  // when regenerating one scene/sub-clip.
   if (cleanDetails(focus.important, 1200)) scene.important = cleanDetails(focus.important, 1200);
   if (cleanDetails(focus.negatives, 1200)) scene.negatives = cleanDetails(focus.negatives, 1200);
 
   // The regenerated clip keeps the exact reference set attached to its
-  // renderer payload (presenter: first three room photos; b-roll: one).
+  // renderer payload: a sub-clip keeps its two anchors; legacy scenes keep
+  // the old three/one room-photo budget.
   const approved = attachedEntryIndexes(focus)
     .filter((n) => n < Math.max(1, imagePlan.length));
   const photoIndex = approved.length ? approved[0] : Number(focus.photoIndex);
@@ -1236,7 +1476,23 @@ function applyFocus(scenes, focus, imagePlan) {
     scene.photoLabel = clean(imagePlan[scene.photoIndex]?.label || imagePlan[scene.photoIndex]?.category, 80) || scene.photoLabel;
   }
   const focusSeconds = Number(focus.duration);
-  if (Number.isFinite(focusSeconds) && focusSeconds > 0) scene.duration = wholeSeconds(focusSeconds, scene.duration);
+  if (Number.isFinite(focusSeconds) && focusSeconds > 0) {
+    scene.duration = isSubclipEntry(focus)
+      ? wholeSubclipSeconds(focusSeconds, scene.duration)
+      : wholeSeconds(focusSeconds, scene.duration);
+  }
+  if (isSubclipEntry(focus)) {
+    scene.subclipId = clean(focus.subclipId || focus.id, 80) || scene.subclipId;
+    scene.sceneId = clean(focus.sceneId, 80) || scene.sceneId;
+    scene.subclipIndex = Number.isFinite(Number(focus.subclipIndex)) ? Number(focus.subclipIndex) : scene.subclipIndex;
+    scene.subclipTotal = Number.isFinite(Number(focus.subclipTotal)) ? Number(focus.subclipTotal) : scene.subclipTotal;
+    scene.sceneIndex = Number.isFinite(Number(focus.sceneIndex)) ? Number(focus.sceneIndex) : scene.sceneIndex;
+    scene.sceneTotal = Number.isFinite(Number(focus.sceneTotal)) ? Number(focus.sceneTotal) : scene.sceneTotal;
+    scene.startPhotoIndex = Number.isInteger(Number(focus.startPhotoIndex)) ? Number(focus.startPhotoIndex) : scene.startPhotoIndex;
+    scene.endPhotoIndex = Number.isInteger(Number(focus.endPhotoIndex)) ? Number(focus.endPhotoIndex) : scene.endPhotoIndex;
+    scene.startReference = clean(focus.startReference, 160) || scene.startReference;
+    scene.endReference = clean(focus.endReference, 160) || scene.endReference;
+  }
 
   // The timestamped cut keeps each regenerated scene on its original beat,
   // camera path and visual action so the 30-second sequence stays in sync.
@@ -1347,7 +1603,7 @@ function lastSentence(text) {
 }
 
 // The trailing state a finished clip hands to the next one.
-function trailingStateFor(scene = {}, { position = 0, total = 0, categories = [], references = [] } = {}) {
+function trailingStateFor(scene = {}, { position = 0, total = 0, categories = [], references = [], row = {} } = {}) {
   const narration = clean(scene.narration, 2000);
   const finalCamera = cleanCamera(scene.camera) || lastSentence(clean(scene.visualPrompt, 2000));
   return {
@@ -1364,6 +1620,7 @@ function trailingStateFor(scene = {}, { position = 0, total = 0, categories = []
     important: cleanDetails(scene.important, 800),
     negatives: cleanDetails(scene.negatives, 800),
     camera: cleanCamera(scene.camera),
+    ...trailingSubclipMeta(scene, row),
   };
 }
 
@@ -1385,17 +1642,24 @@ function stateToPastEntry(state = {}) {
     camera: state.camera || state.finalCamera,
     important: state.important,
     negatives: state.negatives,
+    ...trailingSubclipMeta(state, state),
   };
 }
 
 function pastSummaryTextFromStates(states = []) {
-  return (Array.isArray(states) ? states : []).map((state, index) => [
-    `Scene ${index + 1} — ${state.room || `Clip ${state.position || index + 1}`}`,
+  return (Array.isArray(states) ? states : []).map((state, index) => {
+    const sceneLabel = Number(state.subclipTotal) > 1
+      ? `Scene ${Number(state.sceneIndex) + 1} · Sub-clip ${Number(state.subclipIndex) + 1} of ${state.subclipTotal}`
+      : `Scene ${index + 1}`;
+    return [
+    `${sceneLabel} — ${state.room || `Clip ${state.position || index + 1}`}`,
+    state.subclipTotal > 1 && state.startReference ? `anchors: ${state.startReference} → ${state.endReference || state.startReference}` : '',
     state.categories?.length ? `categories: ${state.categories.join(', ')}` : '',
     state.references?.length ? `references: ${state.references.join('; ')}` : '',
     state.lastLine ? `last line spoken: """${state.lastLine}"""` : '',
     state.finalCamera ? `final camera: ${state.finalCamera}` : '',
-  ].filter(Boolean).join(' — ')).join('\n');
+  ].filter(Boolean).join(' — ');
+  }).join('\n');
 }
 
 // Approved scene rows for sequential generation. Falls back to grouping the
@@ -1404,7 +1668,23 @@ function sequentialPlanRows(options = {}, imagePlan = []) {
   const rows = (Array.isArray(options.scenePlan) ? options.scenePlan : [])
     .slice(0, 12)
     .filter((row) => row && typeof row === 'object');
-  if (rows.length) return rows;
+  if (rows.length) {
+    // Sub-clip plans expand into one flat row per anchor pair; legacy scene
+    // rows stay as a single clip each.
+    const expanded = rows.some((row) => Array.isArray(row.subclips) && row.subclips.length)
+      ? expandSubclipPlan(rows, imagePlan)
+      : rows.map((row, index) => ({
+          ...row,
+          sceneId: row.sceneId || row.id,
+          sceneIndex: index,
+          sceneTotal: rows.length,
+          subclipIndex: Number.isFinite(Number(row.subclipIndex)) ? Number(row.subclipIndex) : 0,
+          subclipTotal: Number.isFinite(Number(row.subclipTotal)) ? Number(row.subclipTotal) : 1,
+          subclipId: clean(row.subclipId, 80) || undefined,
+          duration: isSubclipEntry(row) ? wholeSubclipSeconds(row.duration, SUB_CLIP_DEFAULT_SECONDS) : wholeSeconds(row.duration, options.duration),
+        }));
+    return expanded;
+  }
   const groups = new Map();
   (Array.isArray(imagePlan) ? imagePlan : []).forEach((photo, index) => {
     const category = clean(photo.category || photo.label || photo.room, 60) || 'Interior';
@@ -1422,11 +1702,39 @@ function sequentialPlanRows(options = {}, imagePlan = []) {
     group.photoIndexes.push(index);
   });
   const count = Math.min(12, Math.max(1, Number(options.sceneCount) || 6));
-  return [...groups.values()].slice(0, count).map((group) => ({
+  return [...groups.values()].slice(0, count).map((group, index, list) => ({
     ...group,
     photoIndex: group.photoIndexes[0] ?? null,
     duration: wholeSeconds(options.duration, 8),
+    sceneId: undefined,
+    sceneIndex: index,
+    sceneTotal: list.length,
+    subclipIndex: 0,
+    subclipTotal: 1,
   }));
+}
+
+// Trailing state for continuity. Keep anchor/sub-clip metadata with the state
+// so the next beat can begin from the exact same camera and narrative line.
+function trailingSubclipMeta(scene = {}, row = {}) {
+  if (!isSubclipEntry(row)) return {};
+  return {
+    subclipId: clean(scene.subclipId || row.subclipId, 80),
+    sceneId: clean(scene.sceneId || row.sceneId, 80),
+    subclipIndex: Number.isFinite(Number(row.subclipIndex)) ? Number(row.subclipIndex) : null,
+    subclipTotal: Number.isFinite(Number(row.subclipTotal)) ? Number(row.subclipTotal) : null,
+    sceneIndex: Number.isFinite(Number(row.sceneIndex)) ? Number(row.sceneIndex) : null,
+    sceneTotal: Number.isFinite(Number(row.sceneTotal)) ? Number(row.sceneTotal) : null,
+    startPhotoIndex: Number.isInteger(Number(row.startPhotoIndex)) ? Number(row.startPhotoIndex) : null,
+    endPhotoIndex: Number.isInteger(Number(row.endPhotoIndex)) ? Number(row.endPhotoIndex) : null,
+    startReference: clean(row.startReference, 160),
+    endReference: clean(row.endReference, 160),
+  };
+}
+
+function applyTrailingSubclipMeta(state = {}, scene = {}, row = {}) {
+  const meta = trailingSubclipMeta(scene, row);
+  return { ...state, ...Object.fromEntries(Object.entries(meta).filter(([, value]) => value != null && value !== '')) };
 }
 
 // Scope a focused (single-clip) request to ONLY that scene's images before
@@ -1473,10 +1781,16 @@ function scopeFocusOptions(options = {}) {
   };
   const mapPast = (list) => (Array.isArray(list) ? list : []).map(toPastEntry).filter(Boolean);
 
+  const mapAnchorIndex = (value) => {
+    const n = Number(value);
+    return Number.isInteger(n) && positionOf.has(n) ? positionOf.get(n) : null;
+  };
   const scopedFocus = {
     ...focus,
     photoIndexes: globalIndexes.map((globalIndex) => positionOf.get(globalIndex)),
     photoIndex: positionOf.get(globalIndexes[0]),
+    startPhotoIndex: mapAnchorIndex(focus.startPhotoIndex),
+    endPhotoIndex: mapAnchorIndex(focus.endPhotoIndex),
     references,
     categories,
     labels,
@@ -1492,8 +1806,21 @@ function scopeFocusOptions(options = {}) {
       : null,
     pastScenes: mapPast(focus.pastScenes),
   };
+  const focusIsSubclip = isSubclipEntry(focus);
   const scopedRow = {
     id: clean(focus.id, 80) || undefined,
+    sceneId: clean(focus.sceneId, 80) || undefined,
+    subclipId: clean(focus.subclipId || focus.id, 80) || undefined,
+    subclipIndex: Number.isFinite(Number(focus.subclipIndex)) ? Number(focus.subclipIndex) : 0,
+    subclipTotal: Number.isFinite(Number(focus.subclipTotal)) ? Number(focus.subclipTotal) : 1,
+    sceneIndex: Number.isFinite(Number(focus.sceneIndex)) ? Number(focus.sceneIndex) : 0,
+    sceneTotal: Number.isFinite(Number(focus.sceneTotal)) ? Number(focus.sceneTotal) : 1,
+    startPhotoIndex: scopedFocus.startPhotoIndex,
+    endPhotoIndex: scopedFocus.endPhotoIndex,
+    startReference: clean(focus.startReference, 160),
+    endReference: clean(focus.endReference, 160),
+    leadSeconds: Number(focus.leadSeconds ?? focus.lead) || 0,
+    tailSeconds: Number(focus.tailSeconds ?? focus.tail) || 0,
     room: clean(focus.room, 120),
     photoIndexes: scopedFocus.photoIndexes,
     photoIndex: scopedFocus.photoIndex,
@@ -1504,7 +1831,9 @@ function scopeFocusOptions(options = {}) {
     negatives: cleanDetails(focus.negatives, 1200),
     camera: cleanCamera(focus.camera),
     presenter: focus.presenter,
-    duration: wholeSeconds(focus.duration, options.duration),
+    duration: focusIsSubclip
+      ? wholeSubclipSeconds(focus.duration, options.duration)
+      : wholeSeconds(focus.duration, options.duration),
     start: focus.start,
     end: focus.end,
     timestamp: clean(focus.timestamp, 40),
@@ -1544,6 +1873,13 @@ function scopeFocusOptions(options = {}) {
           80,
         ) || scene.photoLabel;
       }
+      // Anchor indexes inside the model payload refer to the filtered image
+      // array; restore them to full property numbering.
+      for (const field of ['startPhotoIndex', 'endPhotoIndex']) {
+        if (scene[field] == null) continue;
+        const mapped = globalIndexes[Number(scene[field])];
+        if (Number.isInteger(mapped)) scene[field] = mapped;
+      }
       return scene;
     },
   };
@@ -1559,8 +1895,15 @@ async function generateScript({ property, agent, options = {} }) {
   const scriptModel = clean(options.model, 200) || models.model;
   const imagePlan = Array.isArray(options.imagePlan) ? options.imagePlan.slice(0, 32) : [];
   const focus = options.focus || null;
-  const approvedScenePlan = Array.isArray(options.scenePlan) ? options.scenePlan.slice(0, 12) : [];
-  const duration = wholeSeconds(options.duration, 8);
+  const focusIsSubclip = isSubclipEntry(focus);
+  const rawScenePlan = Array.isArray(options.scenePlan) ? options.scenePlan.slice(0, 12) : [];
+  const approvedScenePlan = rawScenePlan.some((row) => Array.isArray(row?.subclips) && row.subclips.length)
+    ? expandSubclipPlan(rawScenePlan, imagePlan)
+    : rawScenePlan;
+  const subclipMode = focusIsSubclip || approvedScenePlan.some((row) => isSubclipEntry(row));
+  const duration = subclipMode
+    ? wholeSubclipSeconds(options.duration, SUB_CLIP_DEFAULT_SECONDS)
+    : wholeSeconds(options.duration, 8);
   // Default styles are disabled: generation always runs as the user's
   // custom style (options.styleGuide), never a built-in preset.
   const styleKey = 'custom';
@@ -1570,7 +1913,9 @@ async function generateScript({ property, agent, options = {} }) {
   const timestampedPlan = timestamped && !focus ? buildTimestampedPlan(approvedScenePlan, imagePlan) : null;
   const scenePlan = timestampedPlan || approvedScenePlan;
   const sceneCount = scenePlan.length || Math.min(12, Math.max(1, Number(options.sceneCount) || 6));
-  const focusDuration = focus ? wholeSeconds(focus.duration, duration) : duration;
+  const focusDuration = focus
+    ? (focusIsSubclip ? wholeSubclipSeconds(focus.duration, duration) : wholeSeconds(focus.duration, duration))
+    : duration;
 
   // NO MOCK MODE for script generation: there is no local/fake fallback.
   // Every clip is written by the live script model, one clip at a time, and
@@ -1601,13 +1946,30 @@ async function generateScript({ property, agent, options = {} }) {
     if (!usableScenes.length) {
       throw new openrouter.LlmError('The script model returned no usable narration — no mock fallback is substituted. Please try generating again.', 502);
     }
-    let normalized = normalizeScenes(parsed, { sceneCount, duration, imagePlan });
+    let normalized = normalizeScenes(parsed, { sceneCount, duration, imagePlan, subclip: subclipMode });
     if (timestampedPlan) {
       normalized = applyTimestampedPlan(normalized, timestampedPlan, { property, imagePlan });
     }
-    const fitted = applyFocus(normalized, focus, imagePlan).slice(0, focus ? 1 : undefined);
+    let fitted = applyFocus(normalized, focus, imagePlan).slice(0, focus ? 1 : undefined);
+    // Carry the anchor-pair metadata from the approved plan onto each output
+    // so the sequential pipeline and the studio can map every beat by id.
+    fitted = fitted.map((scene, index) => {
+      const row = focus || scenePlan[index] || {};
+      if (!row || !isSubclipEntry(row)) return scene;
+      scene.subclipId = clean(row.subclipId || row.id, 80) || scene.subclipId;
+      scene.sceneId = clean(row.sceneId, 80) || scene.sceneId;
+      scene.subclipIndex = Number.isFinite(Number(row.subclipIndex)) ? Number(row.subclipIndex) : scene.subclipIndex;
+      scene.subclipTotal = Number.isFinite(Number(row.subclipTotal)) ? Number(row.subclipTotal) : scene.subclipTotal;
+      scene.sceneIndex = Number.isFinite(Number(row.sceneIndex)) ? Number(row.sceneIndex) : scene.sceneIndex;
+      scene.sceneTotal = Number.isFinite(Number(row.sceneTotal)) ? Number(row.sceneTotal) : scene.sceneTotal;
+      scene.startPhotoIndex = Number.isInteger(Number(row.startPhotoIndex)) ? Number(row.startPhotoIndex) : scene.startPhotoIndex;
+      scene.endPhotoIndex = Number.isInteger(Number(row.endPhotoIndex)) ? Number(row.endPhotoIndex) : scene.endPhotoIndex;
+      scene.startReference = clean(row.startReference, 160) || scene.startReference;
+      scene.endReference = clean(row.endReference, 160) || scene.endReference;
+      return scene;
+    });
     const locked = enforceReferenceLock(fitted, {
-      scenePlan: focus ? [] : scenePlan,
+      scenePlan: focus ? [focus] : scenePlan,
       imagePlan,
       presenterVisible: options.presenterVisible !== false,
     });
@@ -1619,7 +1981,7 @@ async function generateScript({ property, agent, options = {} }) {
     const scenes = enforceNarrationLengths(locked, {
       property,
       style: styleKey,
-      scenePlan: focus ? [] : scenePlan,
+      scenePlan: focus ? [focus] : scenePlan,
       duration: focus ? focusDuration : duration,
       closing: !focus || isFinalClip,
     });
@@ -1674,10 +2036,31 @@ async function generateScriptSequential({ property, agent, options = {}, onEvent
     const row = rows[index];
     const position = index + 1;
     const isLast = position === total;
+    const isSub = isSubclipEntry(row);
+    const rowDuration = isSub
+      ? wholeSubclipSeconds(row.duration, options.duration)
+      : wholeSeconds(row.duration, options.duration);
+    const rowPresenter = options.presenterVisible !== false && row.presenter === true;
+    const rowLead = rowPresenter
+      ? Math.min(5, Math.max(0, Number(row.leadSeconds ?? row.lead ?? options.walkLead) || 0))
+      : 0;
+    const rowTail = rowPresenter
+      ? Math.min(5, Math.max(0, Number(row.tailSeconds ?? row.tail ?? options.walkTail) || 0))
+      : 0;
+    const rowSubclipId = clean(row.subclipId || row.id, 80) || null;
+    const rowSceneId = clean(row.sceneId || row.id, 80) || null;
+    const rowStart = Number.isInteger(Number(row.startPhotoIndex)) && row.startPhotoIndex !== null
+      ? Number(row.startPhotoIndex)
+      : null;
+    const rowEnd = Number.isInteger(Number(row.endPhotoIndex)) && row.endPhotoIndex !== null
+      ? Number(row.endPhotoIndex)
+      : null;
+    const rowStartRef = anchorReference(row, imagePlanAll, 'start');
+    const rowEndRef = anchorReference(row, imagePlanAll, 'end');
 
-    // Dynamic image filtering for THIS clip: only the exact images attached
-    // to its renderer payload (presenter: first three room photos; b-roll:
-    // one). Every other image from the scene group is stripped here.
+    // Dynamic image filtering for THIS clip: for a sub-clip, only its two
+    // anchor images (presenter portrait is added later by the renderer);
+    // legacy scenes keep the old first-three/one room-photo budget.
     const globalIndexes = attachedEntryIndexes(row).filter((i) => imagePlanAll[i]);
     // Keep each photo's original property-wide number in the filtered plan.
     const filteredImagePlan = globalIndexes.map((i) => {
@@ -1704,7 +2087,17 @@ async function generateScriptSequential({ property, agent, options = {}, onEvent
       message: `Writing clip ${position} of ${total}...`,
       clipLabel,
       room: clean(row.room, 80),
-      sceneId: clean(row.id, 80) || null,
+      sceneId: rowSceneId,
+      subclipId: rowSubclipId,
+      subclipIndex: isSub ? Number(row.subclipIndex) || 0 : 0,
+      subclipTotal: isSub ? Number(row.subclipTotal) || 1 : 1,
+      sceneIndex: Number(row.sceneIndex) || 0,
+      sceneTotal: Number(row.sceneTotal) || rows.length,
+      startPhotoIndex: rowStart,
+      endPhotoIndex: rowEnd,
+      startReference: rowStartRef,
+      endReference: rowEndRef,
+      duration: rowDuration,
     });
 
     // State continuity: clip N-1's trailing state (final camera vector +
@@ -1731,7 +2124,19 @@ async function generateScriptSequential({ property, agent, options = {}, onEvent
       references,
       presenter: row.presenter,
       presenterVisible: options.presenterVisible !== false && row.presenterVisible !== false,
-      duration: wholeSeconds(row.duration, options.duration),
+      duration: rowDuration,
+      leadSeconds: rowLead,
+      tailSeconds: rowTail,
+      subclipId: rowSubclipId || undefined,
+      sceneId: rowSceneId || undefined,
+      subclipIndex: isSub ? Number(row.subclipIndex) || 0 : 0,
+      subclipTotal: isSub ? Number(row.subclipTotal) || 1 : 1,
+      sceneIndex: Number(row.sceneIndex) || 0,
+      sceneTotal: Number(row.sceneTotal) || rows.length,
+      startPhotoIndex: rowStart,
+      endPhotoIndex: rowEnd,
+      startReference: rowStartRef,
+      endReference: rowEndRef,
       start: row.start,
       end: row.end,
       timestamp: clean(row.timestamp, 40),
@@ -1770,6 +2175,16 @@ async function generateScriptSequential({ property, agent, options = {}, onEvent
       total,
       isStart: index === 0,
       isEnd: isLast,
+      subclipId: rowSubclipId || undefined,
+      sceneId: rowSceneId || undefined,
+      subclipIndex: isSub ? Number(row.subclipIndex) || 0 : 0,
+      subclipTotal: isSub ? Number(row.subclipTotal) || 1 : 1,
+      sceneIndex: Number(row.sceneIndex) || 0,
+      sceneTotal: Number(row.sceneTotal) || rows.length,
+      startPhotoIndex: rowStart,
+      endPhotoIndex: rowEnd,
+      startReference: rowStartRef,
+      endReference: rowEndRef,
     };
 
     let result;
@@ -1780,7 +2195,7 @@ async function generateScriptSequential({ property, agent, options = {}, onEvent
         options: {
           ...options,
           sceneCount: 1,
-          duration: wholeSeconds(focus.duration, options.duration),
+          duration: rowDuration,
           sequential: true,
           imagePlan: filteredImagePlan,
           scenePlan: [scopedRow],
@@ -1839,7 +2254,21 @@ async function generateScriptSequential({ property, agent, options = {}, onEvent
     if (result.model) model = result.model;
     scenes.push(scene);
 
-    const state = trailingStateFor(scene, { position, total, categories, references });
+    if (isSub) {
+      scene.subclipId = clean(scene.subclipId || rowSubclipId, 80) || scene.subclipId;
+      scene.sceneId = clean(scene.sceneId || rowSceneId, 80) || scene.sceneId;
+      scene.subclipIndex = Number(scene.subclipIndex) || 0;
+      scene.subclipTotal = Number(scene.subclipTotal) || (Number(row.subclipTotal) || 1);
+      scene.sceneIndex = Number(row.sceneIndex) || 0;
+      scene.sceneTotal = Number(row.sceneTotal) || rows.length;
+      scene.startPhotoIndex = rowStart;
+      scene.endPhotoIndex = rowEnd;
+      scene.startReference = rowStartRef || scene.startReference || '';
+      scene.endReference = rowEndRef || scene.endReference || '';
+      scene.duration = rowDuration;
+    }
+
+    const state = trailingStateFor(scene, { position, total, categories, references, row });
     states.push(state);
 
     // The clip is fully generated and its status event is emitted BEFORE
@@ -1850,6 +2279,13 @@ async function generateScriptSequential({ property, agent, options = {}, onEvent
       total,
       message: `Clip ${position} Complete`,
       clipLabel,
+      sceneId: rowSceneId,
+      subclipId: rowSubclipId,
+      subclipIndex: isSub ? Number(row.subclipIndex) || 0 : 0,
+      subclipTotal: isSub ? Number(row.subclipTotal) || 1 : 1,
+      startPhotoIndex: rowStart,
+      endPhotoIndex: rowEnd,
+      duration: rowDuration,
       scene,
       state: {
         position: state.position,
@@ -1858,6 +2294,12 @@ async function generateScriptSequential({ property, agent, options = {}, onEvent
         finalCamera: state.finalCamera,
         categories: state.categories,
         references: state.references,
+        ...(isSub ? {
+          subclipId: state.subclipId,
+          sceneId: state.sceneId,
+          startPhotoIndex: state.startPhotoIndex,
+          endPhotoIndex: state.endPhotoIndex,
+        } : {}),
       },
     });
   }
@@ -1901,6 +2343,18 @@ module.exports = {
   buildTimestampedPlan,
   TIMESTAMPED_SEGMENTS,
   CONTINUITY_DIRECTIVE,
+  DEFAULT_SYSTEM_INSTRUCTION,
+  MANDATORY_SYSTEM_GUARDRAILS,
+  SUB_CLIP_MIN_SECONDS,
+  SUB_CLIP_MAX_SECONDS,
+  SUB_CLIP_DEFAULT_SECONDS,
+  wholeSubclipSeconds,
+  subclipSpeechSeconds,
+  resolveSystemInstruction,
+  expandSubclipPlan,
+  anchorReference,
+  anchorPairLine,
+  isSubclipEntry,
   DEFAULT_NEGATIVE_PROMPT,
   DEFAULT_ROOMS,
 };
