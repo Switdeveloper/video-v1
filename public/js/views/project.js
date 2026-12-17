@@ -217,7 +217,7 @@ const STAGE_INSTRUCTION_META = {
   export: {
     title: 'Your instructions for export',
     applies: 'exported project',
-    hint: 'Production notes saved with the project and included in the downloaded script.',
+    hint: 'Production notes saved with the project.',
     placeholder: 'e.g. Deliver a 9:16 cut for socials; keep the final tour under 60 seconds.',
   },
 };
@@ -3574,12 +3574,6 @@ export default async function render(root, params) {
             <span class="label">Script AI for this scene</span>
             <input class="input mono" list="script-model-options" data-scene-field="model" data-scene-id="${scene.id}" value="${esc(scene.model || settings.scriptModel || config?.models?.script?.model || '')}" placeholder="${esc(config?.models?.script?.model || 'anthropic/claude-sonnet-5')}" />
           </label>
-          <div class="field">
-            <span class="label">Scene actions</span>
-            <div class="flex wrap" style="gap:6px">
-              <button class="btn btn-sm" data-copy-scene="${scene.id}">${icon('copy')} Copy scene script</button>
-            </div>
-          </div>
         </div>
         <label class="field full">
           <span class="label">Important details <span class="tiny faint">— must appear in every sub-clip of this scene</span></span>
@@ -4076,7 +4070,6 @@ export default async function render(root, params) {
         </div>
         <div class="page-actions">
           <button class="btn" data-download-project>${icon('download')} Project JSON</button>
-          <button class="btn" data-download-script>${icon('list')} Script</button>
         </div>
       </div>
 
@@ -4440,45 +4433,6 @@ export default async function render(root, params) {
     }
   }
 
-  function downloadScript() {
-    const property = currentProperty();
-    const agent = currentAgent();
-    const settings = project.script.settings || {};
-    const sysInfo = systemInstructionInfo();
-    const stageNotes = Object.entries(STAGE_INSTRUCTION_META)
-      .map(([stage, meta]) => {
-        const value = stageInstruction(stage);
-        return value ? `${meta.title}: ${value}` : '';
-      })
-      .filter(Boolean);
-    const lines = [
-      `VITOUR — ${project.title || 'Property tour'}`,
-      property ? `${property.title}${property.address ? ` · ${property.address}` : ''}` : '',
-      agent ? `Presenter: ${agent.name}${agent.role ? ` (${agent.role})` : ''}` : '',
-      property ? `Price: ${property.price || '—'} · ${property.beds || '—'} bd · ${property.baths || '—'} ba · ${property.sqft || '—'} sq ft` : '',
-      `System instruction: ${sysInfo.usingCustom ? 'Custom' : 'Built-in default'}${sysInfo.usingCustom ? ` — ${sysInfo.active.replace(/\s+/g, ' ').slice(0, 300)}` : ''}`,
-      '',
-      ...(stageNotes.length ? ['USER INSTRUCTIONS', ...stageNotes, ''] : []),
-      ...scenes().flatMap((s, i) => {
-        const subs = sceneSubclips(s);
-        return [
-          `SCENE ${i + 1} — ${s.room}${s.timestamp ? ` [${s.timestamp}${s.role ? ` · ${s.role}` : ''}]` : ''}`,
-          s.direction ? `Beat: ${s.direction}` : '',
-          s.important ? `Important: ${s.important}` : '',
-          `Negative: ${sceneNegatives(s)}`,
-          ...subs.flatMap((sub, k) => [
-            `SUB-CLIP ${k + 1}/${subs.length} — ${subclipAnchorPair(s, sub)} (${wholeSubclipSeconds(sub.duration ?? s.duration ?? settings.duration, settings.duration || SUB_CLIP_DEFAULT_SECONDS)}s)`,
-            sub.narration || '',
-            sub.visualPrompt ? `Visual: ${sub.visualPrompt}` : '',
-            '',
-          ]),
-          '',
-        ];
-      }),
-    ].filter((line) => line !== undefined);
-    downloadText(`${safeFileName(project.title)}-script.txt`, lines.join('\n'));
-  }
-
   function downloadProject() {
     downloadText(`${safeFileName(project.title)}.json`, JSON.stringify(project, null, 2), 'application/json');
   }
@@ -4712,33 +4666,6 @@ export default async function render(root, params) {
       return;
     }
 
-    const copyBtn = e.target.closest('[data-copy-scene]');
-    if (copyBtn) {
-      const scene = findScene(copyBtn.dataset.copyScene);
-      if (!scene) return;
-      const subs = sceneSubclips(scene);
-      const text = [
-        scene.room,
-        '',
-        ...subs.flatMap((sub, k) => [
-          `Sub-clip ${k + 1}/${subs.length} — ${subclipAnchorPair(scene, sub)} (${wholeSubclipSeconds(sub.duration ?? scene.duration ?? project.script.settings.duration, project.script.settings.duration)}s)`,
-          sub.narration || '',
-          sub.visualPrompt ? `Visual: ${sub.visualPrompt}` : '',
-          '',
-        ]),
-        scene.important ? `Important: ${scene.important}` : '',
-        `Negative: ${sceneNegatives(scene)}`,
-      ].filter(Boolean).join('\n');
-      try {
-        await navigator.clipboard.writeText(text);
-        toast('Scene script copied.', 'ok');
-      } catch {
-        downloadText(`${safeFileName(scene.room || 'scene')}.txt`, text);
-        toast('Clipboard unavailable; downloaded the scene text instead.', 'info', 5000);
-      }
-      return;
-    }
-
     const regenBtn = e.target.closest('[data-regenerate-subclip], [data-regenerate-scene]');
     if (regenBtn) {
       const id = regenBtn.dataset.regenerateSubclip || regenBtn.dataset.regenerateScene;
@@ -4859,7 +4786,6 @@ export default async function render(root, params) {
     }
 
     if (e.target.closest('[data-stitch]')) return stitchTour();
-    if (e.target.closest('[data-download-script]')) return downloadScript();
     if (e.target.closest('[data-download-project]')) return downloadProject();
   });
 
