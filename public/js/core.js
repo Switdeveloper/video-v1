@@ -371,13 +371,16 @@ export async function saveProject(project) {
 export function projectStats(project) {
   const scenes = project.script?.scenes || [];
   const clips = project.clips || {};
-  // Each scene is rendered as one or more anchor-paired sub-clips. Legacy
-  // projects without subclips still count as one clip per scene.
+  // Each scene is rendered as one or more anchor-paired sub-clips.
+  // Legacy projects without subclips no longer exist (they were migrated to
+  // sub-clips); therefore only the sub-clips of existing scenes contribute to
+  // the beat count below.
   const beats = [];
   for (const scene of scenes) {
     const subs = Array.isArray(scene?.subclips) ? scene.subclips.filter((sub) => sub && typeof sub === 'object') : [];
-    if (subs.length) subs.forEach((sub) => beats.push(clips[sub.id] || clips[scene.id]));
-    else beats.push(clips[scene?.id]);
+    if (subs.length) {
+      subs.forEach((sub) => beats.push(clips[sub.id] || ''));
+    }
   }
   const done = beats.filter((clip) => clip?.status === 'completed').length;
   const failed = beats.filter((clip) => ['failed', 'nsfw'].includes(clip?.status)).length;
