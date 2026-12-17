@@ -3193,13 +3193,18 @@ export default async function render(root, params) {
                   }).join('')}
                 </div>
               </div>
-              <div class="plan-scene-strip ${assigned.length ? '' : 'empty'}" data-plan-drop="${scene.id}">
+              <div class="plan-scene-strip ${assigned.length ? '' : 'empty'}" data-plan-drop="${scene.id}" aria-label="Images in scene ${index + 1} in walkthrough order">
                 ${assigned.length
-                  ? assigned.map((i) => `<div class="plan-thumb ${i === scene.photoIndex ? 'primary' : ''}" draggable="true" data-plan-drag="${scene.id}:${i}" data-photo-index="${i}" title="${esc(propertyPhotoTitle(i))} — drag to another scene">
+                  ? assigned.map((i, pos) => `<div class="plan-thumb ${i === scene.photoIndex ? 'primary' : ''}" draggable="true" data-plan-drag="${scene.id}:${i}" data-plan-photo-drop="${scene.id}:${i}" data-photo-index="${i}" title="${esc(propertyPhotoTitle(i))} — position ${pos + 1} of ${assigned.length}. Drag onto another image to reorder or into another scene.">
+                      <span class="plan-thumb-pos" title="Position ${pos + 1} in this scene">${pos + 1}</span>
                       <img src="${esc(photos[i])}" alt="${esc(propertyPhotoTitle(i))}" loading="lazy" />
                       <span class="plan-thumb-label">${esc(propertyPhotoTitle(i))}</span>
+                      <div class="plan-thumb-move" role="group" aria-label="Reorder ${esc(propertyPhotoTitle(i))}">
+                        <button type="button" class="btn btn-sm btn-icon btn-ghost" data-scene-photo-shift="${scene.id}:${i}:left" ${pos === 0 ? 'disabled' : ''} title="Move earlier" aria-label="Move ${esc(propertyPhotoTitle(i))} earlier">${icon('left')}</button>
+                        <button type="button" class="btn btn-sm btn-icon btn-ghost" data-scene-photo-shift="${scene.id}:${i}:right" ${pos === assigned.length - 1 ? 'disabled' : ''} title="Move later" aria-label="Move ${esc(propertyPhotoTitle(i))} later">${icon('right')}</button>
+                      </div>
                       <button type="button" class="plan-thumb-remove" data-scene-photo-remove="${scene.id}:${i}" title="Remove from scene" aria-label="Remove image ${i + 1}">${icon('x')}</button>
-                      <select class="select select-xs" data-scene-photo-move="${scene.id}:${i}" aria-label="Move image ${i + 1} to another scene">
+                      <select class="select select-xs" data-scene-photo-move="${scene.id}:${i}" aria-label="Move ${esc(propertyPhotoTitle(i))} to another scene">
                         <option value="">Move to…</option>
                         ${list.map((other, otherIndex) => otherIndex === index ? '' : `<option value="${other.id}">Scene ${otherIndex + 1} — ${esc(other.room)}</option>`).join('')}
                         <option value="__remove__">Remove</option>
@@ -3223,7 +3228,7 @@ export default async function render(root, params) {
           <div class="between wrap" style="gap:12px;align-items:flex-start">
             <div>
               <h3 style="margin:0;font-size:16px">Final review</h3>
-              <p class="small muted" style="margin:4px 0 0">${list.length} scene${list.length === 1 ? '' : 's'} · ${subclipCount} sub-clip${subclipCount === 1 ? '' : 's'} (${SUB_CLIP_MIN_SECONDS}–${SUB_CLIP_MAX_SECONDS}s each) · ${esc(style.label)} style · ${esc(voice.label)} · ${photos.length} property image${photos.length === 1 ? '' : 's'} available. Confirm the scene groups and anchor pairs, then generate the script.</p>
+              <p class="small muted" style="margin:4px 0 0">${list.length} scene${list.length === 1 ? '' : 's'} · ${subclipCount} sub-clip${subclipCount === 1 ? '' : 's'} (${SUB_CLIP_MIN_SECONDS}–${SUB_CLIP_MAX_SECONDS}s each) · ${esc(style.label)} style · ${esc(voice.label)} · ${photos.length} property image${photos.length === 1 ? '' : 's'} available. Reorder images with the arrows or by dragging to change the anchor pairs, then confirm the scene groups and generate the script.</p>
             </div>
             <div class="flex wrap" style="gap:8px">
               <button class="btn" data-cancel-review ${state.generatingScript ? 'disabled' : ''}>${icon('left')} Back to editing</button>
@@ -3251,9 +3256,16 @@ export default async function render(root, params) {
                 ${subs.length ? `<div class="plan-scene-subclips">
                   ${subs.map((sub, k) => `<span class="chip sub-anchor-chip" title="${esc(subclipAnchorPair(scene, sub))} · ${wholeSubclipSeconds(sub.duration, settings.duration)}s"><span class="sub-anchor-num">${k + 1}</span><span class="truncate">${esc(subclipAnchorPair(scene, sub))}</span><span class="tiny faint">${esc(wholeSubclipSeconds(sub.duration, settings.duration))}s</span></span>`).join('')}
                 </div>` : ''}
-                <div class="plan-review-thumbs">
+                <div class="plan-review-thumbs" data-plan-drop="${scene.id}" aria-label="Images in scene ${index + 1} in walkthrough order">
                   ${assigned.length
-                    ? assigned.map((i) => `<div class="plan-review-thumb" title="${esc(propertyPhotoTitle(i))}"><img src="${esc(photos[i])}" alt="${esc(propertyPhotoTitle(i))}" loading="lazy" /><span>${esc(propertyPhotoTitle(i))}</span></div>`).join('')
+                    ? assigned.map((i, pos) => `<div class="plan-review-photo" draggable="true" data-plan-drag="${scene.id}:${i}" data-plan-photo-drop="${scene.id}:${i}" data-photo-index="${i}">
+                        <div class="plan-review-thumb" title="${esc(propertyPhotoTitle(i))} — position ${pos + 1} of ${assigned.length}"><img src="${esc(photos[i])}" alt="${esc(propertyPhotoTitle(i))}" loading="lazy" /><span>${esc(propertyPhotoTitle(i))}</span></div>
+                        <div class="plan-review-order">
+                          <span class="plan-review-pos" title="Position ${pos + 1} in this scene">${pos + 1}</span>
+                          <button type="button" class="plan-review-move" data-scene-photo-shift="${scene.id}:${i}:left" ${pos === 0 ? 'disabled' : ''} title="Move earlier" aria-label="Move ${esc(propertyPhotoTitle(i))} earlier">${icon('left')}</button>
+                          <button type="button" class="plan-review-move" data-scene-photo-shift="${scene.id}:${i}:right" ${pos === assigned.length - 1 ? 'disabled' : ''} title="Move later" aria-label="Move ${esc(propertyPhotoTitle(i))} later">${icon('right')}</button>
+                        </div>
+                      </div>`).join('')
                     : '<span class="tiny faint">No reference images</span>'}
                 </div>
               </div>`;
@@ -3459,7 +3471,7 @@ export default async function render(root, params) {
             <div class="between wrap" style="gap:10px;align-items:flex-start">
               <div>
                 <h3 style="margin:0;font-size:15px">Scene image groups</h3>
-                <p class="small muted" style="margin:4px 0 0">Pre-assign exact reference categories per scene so the AI never groups unrelated rooms. Each scene’s approved photos become sequential anchor-paired sub-clips: 1 image → one hold clip, 2 images → one <span class="mono">img1→img2</span> pair, 3 images → <span class="mono">img1→img2</span> and <span class="mono">img2→img3</span>. Toggling a category moves all its photos into that scene and out of the others; drag thumbnails or use the menus to fine-tune. The first sub-clip is labelled <strong>START CLIP</strong> and the last <strong>END CLIP</strong>.</p>
+                <p class="small muted" style="margin:4px 0 0">Pre-assign exact reference categories per scene so the AI never groups unrelated rooms. Each scene’s approved photos become sequential anchor-paired sub-clips: 1 image → one hold clip, 2 images → one <span class="mono">img1→img2</span> pair, 3 images → <span class="mono">img1→img2</span> and <span class="mono">img2→img3</span>. Toggling a category moves all its photos into that scene and out of the others. <strong>Rearrange images freely before generating:</strong> drag a thumbnail onto another image (or into another scene), or use the <span class="mono">←</span> / <span class="mono">→</span> buttons to change its position — position 1 opens the scene and seeds the first anchor pair. The first sub-clip is labelled <strong>START CLIP</strong> and the last <strong>END CLIP</strong>.</p>
               </div>
               <div class="flex wrap" style="gap:8px">
                 <button class="btn btn-sm" data-add-scene>${icon('plus')} Add scene</button>
@@ -3549,10 +3561,10 @@ export default async function render(root, params) {
       </div>
       <div class="scene-body">
         <div class="field full">
-          <span class="label">Approved reference images <span class="tiny faint">— ${presenterRef ? 'presenter portrait is reference 1; ' : ''}tap a thumbnail to make it the first reference (sub-clips rebuild in image order)</span></span>
+          <span class="label">Approved reference images <span class="tiny faint">— ${presenterRef ? 'presenter portrait is reference 1; ' : ''}drag or use ← / → to reorder (sub-clips rebuild in image order; position 1 is the first reference)</span></span>
           ${categories.length ? `<div class="scene-cats">${categories.map((label) => `<span class="scene-cat">${esc(label)}</span>`).join('')}</div>` : ''}
           ${approved.length || presenterRef
-            ? `<div class="scene-gallery" role="group" aria-label="Approved reference images for this scene">
+            ? `<div class="scene-gallery" role="group" aria-label="Approved reference images for this scene" data-plan-drop="${scene.id}">
                 ${presenterRef ? `<div class="scene-gallery-item presenter-ref" title="${esc(presenterRefLabel)} — identity reference sent first to the video agent">
                     <span class="scene-gallery-num">P</span>
                     <img src="${esc(presenterRef.image)}" alt="${esc(presenterRefLabel)}" loading="lazy" />
@@ -3560,11 +3572,18 @@ export default async function render(root, params) {
                   </div>` : ''}
                 ${approved.map((i) => {
                   const selected = i === photoIndex;
-                  return `<button type="button" class="scene-gallery-item approved ${selected ? 'selected' : ''}" data-scene-photo-pick="${scene.id}" data-photo-index="${i}" aria-pressed="${selected}" title="${esc(propertyPhotoTitle(i))}">
-                    <span class="scene-gallery-num">${selected ? '★' : approved.indexOf(i) + 1}</span>
-                    <img src="${esc(photos[i])}" alt="${esc(propertyPhotoTitle(i))}" loading="lazy" />
-                    <span class="scene-gallery-label">${esc(propertyPhotoTitle(i))}</span>
-                  </button>`;
+                  const pos = approved.indexOf(i);
+                  return `<div class="scene-gallery-cell ${selected ? 'selected' : ''}" data-plan-photo-drop="${scene.id}:${i}">
+                    <button type="button" class="scene-gallery-item approved ${selected ? 'selected' : ''}" draggable="true" data-plan-drag="${scene.id}:${i}" data-scene-photo-pick="${scene.id}" data-photo-index="${i}" aria-pressed="${selected}" title="${esc(propertyPhotoTitle(i))} — position ${pos + 1} of ${approved.length}; tap to make the first reference or drag to reorder">
+                      <span class="scene-gallery-num">${selected ? '★' : pos + 1}</span>
+                      <img src="${esc(photos[i])}" alt="${esc(propertyPhotoTitle(i))}" loading="lazy" />
+                      <span class="scene-gallery-label">${esc(propertyPhotoTitle(i))}</span>
+                    </button>
+                    <div class="scene-gallery-move" role="group" aria-label="Reorder ${esc(propertyPhotoTitle(i))}">
+                      <button type="button" class="scene-gallery-move-btn" data-scene-photo-shift="${scene.id}:${i}:left" ${pos === 0 ? 'disabled' : ''} title="Move earlier" aria-label="Move ${esc(propertyPhotoTitle(i))} earlier">${icon('left')}</button>
+                      <button type="button" class="scene-gallery-move-btn" data-scene-photo-shift="${scene.id}:${i}:right" ${pos === approved.length - 1 ? 'disabled' : ''} title="Move later" aria-label="Move ${esc(propertyPhotoTitle(i))} later">${icon('right')}</button>
+                    </div>
+                  </div>`;
                 }).join('')}
               </div>`
             : `<div class="callout warn" style="font-size:11.5px">${icon('image')} No approved images for this scene yet. Assign images in the scene plan above.</div>`}
@@ -4348,6 +4367,35 @@ export default async function render(root, params) {
     await controller.submitOne(sub.id);
   }
 
+  function sceneHasRenderedClips(scene) {
+    return Boolean(scene) && sceneSubclips(scene).some((sub) => project.clips?.[sub.id]);
+  }
+
+  function notifyImageOrderChanged(hadClip) {
+    if (hadClip) {
+      toast('Image order changed. Sub-clips rebuild around the new anchor order; affected rendered clips will need re-rendering.', 'info', 6000);
+    }
+  }
+
+  async function shiftScenePhoto(sceneId, photoIndex, direction) {
+    const scene = findScene(sceneId);
+    const i = Number(photoIndex);
+    if (!scene || !Number.isInteger(i)) return false;
+    const list = scenePhotoList(scene);
+    const from = list.indexOf(i);
+    if (from < 0) return false;
+    const to = direction === 'left' || direction === 'up' ? from - 1 : from + 1;
+    if (to < 0 || to >= list.length) return false;
+    const hadClip = sceneHasRenderedClips(scene);
+    [list[from], list[to]] = [list[to], list[from]];
+    scene.photoIndexes = list;
+    syncScenePrimary(scene);
+    await save();
+    paintStepBodyOnly();
+    notifyImageOrderChanged(hadClip);
+    return true;
+  }
+
   async function removeScenePhoto(sceneId, index) {
     const scene = findScene(sceneId);
     const i = Number(index);
@@ -4358,20 +4406,50 @@ export default async function render(root, params) {
     paintStepBodyOnly();
   }
 
-  async function moveScenePhoto(fromId, index, toId) {
-    if (!fromId || !toId || fromId === toId) return;
+  async function moveScenePhoto(fromId, index, toId, options = {}) {
+    if (!fromId || !toId) return false;
     const from = findScene(fromId);
     const to = findScene(toId);
     const i = Number(index);
-    if (!from || !to || !Number.isInteger(i)) return;
-    const target = scenePhotoList(to);
-    if (!target.includes(i)) target.push(i);
-    from.photoIndexes = scenePhotoList(from).filter((n) => n !== i);
+    if (!from || !to || !Number.isInteger(i)) return false;
+    const fromList = scenePhotoList(from);
+    if (!fromList.includes(i)) return false;
+    const before = options.beforePhotoIndex != null ? Number(options.beforePhotoIndex) : null;
+    const after = options.afterPhotoIndex != null ? Number(options.afterPhotoIndex) : null;
+    const toEnd = Boolean(options.toEnd);
+    if (fromId === toId) {
+      const remaining = fromList.slice();
+      remaining.splice(remaining.indexOf(i), 1);
+      let insertAt;
+      if (before != null && remaining.includes(before)) insertAt = remaining.indexOf(before);
+      else if (after != null && remaining.includes(after)) insertAt = remaining.indexOf(after) + 1;
+      else if (toEnd) insertAt = remaining.length;
+      else return false;
+      remaining.splice(insertAt, 0, i);
+      if (remaining.join(',') === fromList.join(',')) return false;
+      const hadClip = sceneHasRenderedClips(from);
+      from.photoIndexes = remaining;
+      syncScenePrimary(from);
+      await save();
+      paintStepBodyOnly();
+      notifyImageOrderChanged(hadClip);
+      return true;
+    }
+    const hadClip = sceneHasRenderedClips(from) || sceneHasRenderedClips(to);
+    const source = fromList.filter((n) => n !== i);
+    const target = scenePhotoList(to).filter((n) => n !== i);
+    let insertAt = target.length;
+    if (before != null && target.includes(before)) insertAt = target.indexOf(before);
+    else if (after != null && target.includes(after)) insertAt = target.indexOf(after) + 1;
+    target.splice(insertAt, 0, i);
+    from.photoIndexes = source;
     to.photoIndexes = target;
     syncScenePrimary(from);
     syncScenePrimary(to);
     await save();
     paintStepBodyOnly();
+    notifyImageOrderChanged(hadClip);
+    return true;
   }
 
   async function rebuildScenePlan() {
@@ -4640,6 +4718,11 @@ export default async function render(root, params) {
     if (removePhotoBtn) {
       const [sceneId, index] = removePhotoBtn.dataset.scenePhotoRemove.split(':');
       return removeScenePhoto(sceneId, Number(index));
+    }
+    const shiftPhotoBtn = e.target.closest('[data-scene-photo-shift]');
+    if (shiftPhotoBtn) {
+      const [sceneId, index, direction] = shiftPhotoBtn.dataset.scenePhotoShift.split(':');
+      return shiftScenePhoto(sceneId, Number(index), direction);
     }
 
     const copySubBtn = e.target.closest('[data-copy-subclip]');
@@ -5271,9 +5354,34 @@ export default async function render(root, params) {
     }
   });
 
-  // ── Drag & drop for the scene image matrix ──────────────────────────
+  // ── Drag & drop for the scene image matrix, review and scene galleries ──
+  function clearPhotoDropMarks(except = null) {
+    root.querySelectorAll('.drop-target, .drop-before, .drop-after').forEach((el) => {
+      if (el !== except) el.classList.remove('drop-target', 'drop-before', 'drop-after');
+    });
+  }
+
+  function dragPhotoDropTarget(e) {
+    const drag = state.dragPhoto;
+    if (!drag) return null;
+    const thumb = e.target.closest?.('[data-plan-photo-drop]');
+    if (thumb) {
+      const [sceneId, photoIndex] = thumb.dataset.planPhotoDrop.split(':');
+      const targetPhotoIndex = Number(photoIndex);
+      if (sceneId === drag.sceneId && targetPhotoIndex === drag.photoIndex) return null;
+      const rect = thumb.getBoundingClientRect();
+      const after = rect.width > 0 && e.clientX > rect.left + rect.width / 2;
+      return { element: thumb, sceneId, photoIndex: targetPhotoIndex, after, onPhoto: true };
+    }
+    const zone = e.target.closest?.('[data-plan-drop]');
+    if (zone) {
+      return { element: zone, sceneId: zone.dataset.planDrop, photoIndex: null, after: false, onPhoto: false };
+    }
+    return null;
+  }
+
   root.addEventListener('dragstart', (e) => {
-    const item = e.target.closest('[data-plan-drag]');
+    const item = e.target.closest?.('[data-plan-drag]');
     if (!item) return;
     const [sceneId, photoIndex] = item.dataset.planDrag.split(':');
     state.dragPhoto = { sceneId, photoIndex: Number(photoIndex) };
@@ -5285,34 +5393,55 @@ export default async function render(root, params) {
   });
 
   root.addEventListener('dragend', (e) => {
-    const item = e.target.closest('[data-plan-drag]');
+    const item = e.target.closest?.('[data-plan-drag]');
     if (item) item.classList.remove('dragging');
-    root.querySelectorAll('.plan-scene-strip.drop-target').forEach((el) => el.classList.remove('drop-target'));
+    clearPhotoDropMarks();
     state.dragPhoto = null;
   });
 
   root.addEventListener('dragover', (e) => {
-    const drop = e.target.closest('[data-plan-drop]');
-    if (!drop || !state.dragPhoto) return;
+    if (!state.dragPhoto) return;
+    const intent = dragPhotoDropTarget(e);
+    clearPhotoDropMarks(intent?.element || null);
+    if (!intent) return;
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-    root.querySelectorAll('.plan-scene-strip.drop-target').forEach((el) => { if (el !== drop) el.classList.remove('drop-target'); });
-    drop.classList.add('drop-target');
+    intent.element.classList.remove('drop-target', 'drop-before', 'drop-after');
+    if (intent.onPhoto) intent.element.classList.add(intent.after ? 'drop-after' : 'drop-before');
+    else intent.element.classList.add('drop-target');
   });
 
   root.addEventListener('dragleave', (e) => {
-    const drop = e.target.closest('[data-plan-drop]');
-    if (drop && !drop.contains(e.relatedTarget)) drop.classList.remove('drop-target');
+    const zone = e.target.closest?.('[data-plan-photo-drop], [data-plan-drop]');
+    if (zone && !zone.contains(e.relatedTarget)) zone.classList.remove('drop-target', 'drop-before', 'drop-after');
   });
 
   root.addEventListener('drop', async (e) => {
-    const drop = e.target.closest('[data-plan-drop]');
-    if (!drop || !state.dragPhoto) return;
+    const drag = state.dragPhoto;
+    if (!drag) return;
+    const thumb = e.target.closest?.('[data-plan-photo-drop]');
+    const zone = e.target.closest?.('[data-plan-drop]');
+    if (!thumb && !zone) return;
     e.preventDefault();
-    drop.classList.remove('drop-target');
-    const { sceneId, photoIndex } = state.dragPhoto;
+    clearPhotoDropMarks();
     state.dragPhoto = null;
-    await moveScenePhoto(sceneId, photoIndex, drop.dataset.planDrop);
+    root.querySelectorAll('[data-plan-drag].dragging').forEach((el) => el.classList.remove('dragging'));
+    let targetSceneId;
+    const options = {};
+    if (thumb) {
+      const [sceneId, photoIndex] = thumb.dataset.planPhotoDrop.split(':');
+      targetSceneId = sceneId;
+      const targetPhotoIndex = Number(photoIndex);
+      if (targetSceneId === drag.sceneId && targetPhotoIndex === drag.photoIndex) return;
+      const rect = thumb.getBoundingClientRect();
+      const after = rect.width > 0 && e.clientX > rect.left + rect.width / 2;
+      if (after) options.afterPhotoIndex = targetPhotoIndex;
+      else options.beforePhotoIndex = targetPhotoIndex;
+    } else {
+      targetSceneId = zone.dataset.planDrop;
+      if (targetSceneId === drag.sceneId) options.toEnd = true;
+    }
+    await moveScenePhoto(drag.sceneId, drag.photoIndex, targetSceneId, options);
   });
 
   // ── Mount ────────────────────────────────────────────────────────────
