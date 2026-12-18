@@ -3148,7 +3148,7 @@ export default async function render(root, params) {
                   const known = availableLabels().find((opt) => opt.toLowerCase() === String(value).toLowerCase());
                   const selectValue = known || '__custom__';
                   const isKnown = Boolean(known);
-                  return `<div class="category-thumb" data-photo-plan-item="${index}">
+                  return `<div class="category-thumb" data-plan-drag="${index}" data-category-strip="${esc(label)}" data-photo-plan-item="${index}" draggable="true">
                     <div class="category-thumb-media"><img src="${esc(src)}" alt="Property image ${index + 1}" loading="lazy" /><span class="category-thumb-num">${index + 1}</span></div>
                     <select class="select select-sm" data-image-label-select="${index}" aria-label="Category for image ${index + 1}">
                       ${ROOM_LABELS.map((opt) => `<option value="${esc(opt)}" ${opt === selectValue ? 'selected' : ''}>${esc(opt)}</option>`).join('')}
@@ -3948,6 +3948,24 @@ function stepVoice() {
   }
 
   async function moveScenePhoto(fromId, index, toId, options = {}) {
+  async function moveImagePosition(from, to, after) {
+    const order = project.script.settings.imageOrder || [];
+    if (from === to || order.length <= 1) return;
+    const fromIdx = order.indexOf(from);
+    if (fromIdx < 0) return;
+    const without = order.filter((x) => x !== from);
+    let insertAt = without.length;
+    if (after && without.includes(to)) {
+      insertAt = without.indexOf(to) + 1;
+    } else if (!after && without.includes(to)) {
+      insertAt = without.indexOf(to);
+    }
+    without.splice(insertAt, 0, from);
+    project.script.settings.imageOrder = without;
+    await save();
+    paintStepBodyOnly();
+  }
+
     if (!fromId || !toId) return false;
     const from = findScene(fromId);
     const to = findScene(toId);
@@ -4943,6 +4961,15 @@ function stepVoice() {
   function dragPhotoDropTarget(e) {
     const drag = state.dragPhoto;
     if (!drag) return null;
+    if (drag.type === 'image') {
+      const strip = e.target.closest?.('[data-category-strip]');
+      if (strip) {
+        const index = Number(strip.querySelectorAll('.category-thumb').length) - 1;
+        return { element: strip, category: strip.dataset.categoryStrip, after: false, onStrip: true };
+      }
+      const thumb = e.target.closest?.('.category-thumb');
+      if (thumb) return { element: thumb, category: strip?.dataset.categoryStrip || null, after: false, onStrip: true, thumb };
+    }
     const thumb = e.target.closest?.('[data-plan-photo-drop]');
     if (thumb) {
       const [sceneId, photoIndex] = thumb.dataset.planPhotoDrop.split(':');
@@ -4962,8 +4989,12 @@ function stepVoice() {
   root.addEventListener('dragstart', (e) => {
     const item = e.target.closest?.('[data-plan-drag]');
     if (!item) return;
-    const [sceneId, photoIndex] = item.dataset.planDrag.split(':');
-    state.dragPhoto = { sceneId, photoIndex: Number(photoIndex) };
+    const strip = item.closest?.('[data-category-strip]');
+    state.dragPhoto = {
+      type: 'image',
+      sceneId: strip ? strip.dataset.categoryStrip : null,
+      photoIndex: Number(item.dataset.planDrag),
+    };
     item.classList.add('dragging');
     if (e.dataTransfer) {
       e.dataTransfer.effectAllowed = 'move';
@@ -4998,9 +5029,19 @@ function stepVoice() {
   root.addEventListener('drop', async (e) => {
     const drag = state.dragPhoto;
     if (!drag) return;
+    if (drag.type === 'image') {
+      e.preventDefault();
+      clearPhotoDropMarks();
+      state.dragPhoto = null;
+      const targetThumb = e.target.closest?.('.category-thumb');
+      if (!targetThumb) return;
+      const targetIndex = Number(targetThumb.dataset.planDrag);
+      const after = targetThumb.getBoundingClientRect().width > 0 && e.clientX > targetThumb.getBoundingClientRect().left + targetThumb.getBoundingClientRect().width / 2;
+      await moveImagePosition(drag.photoIndex, targetIndex, after);
+      root.querySelectorAll('[data-plan-drag].dragging').forEach((el) => el.classList.remove('dragging'));
+      return;
+    }
     const thumb = e.target.closest?.('[data-plan-photo-drop]');
-    const zone = e.target.closest?.('[data-plan-drop]');
-    if (!thumb && !zone) return;
     e.preventDefault();
     clearPhotoDropMarks();
     state.dragPhoto = null;
