@@ -3228,11 +3228,11 @@ export default async function render(root, params) {
                 </div>
               </div>
               <div class="category-strip" data-category="${esc(label)}" aria-label="${esc(label)} images">
-                ${items.map(({ index, src }) => `<div class="category-thumb" data-photo-plan-item="${index}">
+                ${items.map(({ index, src }, pos) => `<div class="category-thumb" data-photo-plan-item="${index}">
                   <div class="category-thumb-media"><img src="${esc(src)}" alt="Property image ${index + 1}" loading="lazy" /><span class="category-thumb-num">${index + 1}</span></div>
-                  <div class="thumb-move-controls" style="margin:4px 0; text-align:center; display:flex; gap:2px; justify-content:center;">
-                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="up" ${index === items[0].index ? 'disabled' : ''} title="Move up"><span class="iconify" data-icon="mdi:chevron-up" style="font-size:12px"></span></button>
-                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="down" ${index === items[items.length - 1].index ? 'disabled' : ''} title="Move down"><span class="iconify" data-icon="mdi:chevron-down" style="font-size:12px"></span></button>
+                  <div class="thumb-move-controls" style="margin:4px 0; text-align:center; display:flex; gap:4px; justify-content:center;">
+                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="up" ${pos === 0 ? 'disabled' : ''} title="Move up">$\leq$</button>
+                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="down" ${pos === items.length - 1 ? 'disabled' : ''} title="Move down">$\Rightarrow$</button>
                   </div>
                   <select class="select select-sm" data-image-label-select="${index}" aria-label="Category for image ${index + 1}">
                     ${ROOM_LABELS.map((opt) => `<option value="${esc(opt)}" ${opt === propertyPhotoLabel(index) ? 'selected' : ''}>${esc(opt)}</option>`).join('')}
