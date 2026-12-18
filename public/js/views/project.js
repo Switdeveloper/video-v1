@@ -3185,7 +3185,7 @@ export default async function render(root, params) {
       // Handle the case where property is not yet available
       return `<div class="system-instruction-only">
         <h3 style="margin:0 0 8px">System Instruction</h3>
-        <div class="mono small" style="background:#0d1117;border:1px solid #21262d;padding:12px;border-radius:6px;white-space:pre-wrap;max-height:300px;overflow:auto">${esc(sysInfo.active)}</div>
+        <div class="mono small" style="background:#ffffff;border:1px solid #e1e4e8;padding:12px;border-radius:6px;white-space:pre-wrap;max-height:300px;overflow:auto;color:#24292e">${esc(sysInfo.active)}</div>
         <p class="small muted">Property data is still loading. Please wait...</p>
       </div>`;
     }
@@ -3231,8 +3231,8 @@ export default async function render(root, params) {
                 ${items.map(({ index, src }) => `<div class="category-thumb" data-photo-plan-item="${index}">
                   <div class="category-thumb-media"><img src="${esc(src)}" alt="Property image ${index + 1}" loading="lazy" /><span class="category-thumb-num">${index + 1}</span></div>
                   <div class="thumb-move-controls" style="margin:4px 0; text-align:center; display:flex; gap:2px; justify-content:center;">
-                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="up" ${index === items[0] ? 'disabled' : ''} title="Move up"><span class="iconify" data-icon="mdi:chevron-up" style="font-size:12px"></span></button>
-                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="down" ${index === items[items.length - 1] ? 'disabled' : ''} title="Move down"><span class="iconify" data-icon="mdi:chevron-down" style="font-size:12px"></span></button>
+                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="up" ${index === items[0].index ? 'disabled' : ''} title="Move up"><span class="iconify" data-icon="mdi:chevron-up" style="font-size:12px"></span></button>
+                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="down" ${index === items[items.length - 1].index ? 'disabled' : ''} title="Move down"><span class="iconify" data-icon="mdi:chevron-down" style="font-size:12px"></span></button>
                   </div>
                   <select class="select select-sm" data-image-label-select="${index}" aria-label="Category for image ${index + 1}">
                     ${ROOM_LABELS.map((opt) => `<option value="${esc(opt)}" ${opt === propertyPhotoLabel(index) ? 'selected' : ''}>${esc(opt)}</option>`).join('')}
@@ -3251,7 +3251,7 @@ export default async function render(root, params) {
 
     return `<div class="system-instruction-only">
       <h3 style="margin:0 0 8px">System Instruction</h3>
-      <div class="mono small" style="background:#0d1117;border:1px solid #21262d;padding:12px;border-radius:6px;white-space:pre-wrap;max-height:300px;overflow:auto">${esc(sysInfo.active)}</div>
+      <div class="mono small" style="background:#ffffff;border:1px solid #e1e4e8;padding:12px;border-radius:6px;white-space:pre-wrap;max-height:300px;overflow:auto;color:#24292e">${esc(sysInfo.active)}</div>
       ${settings.systemInstructionCustom ? `<p class="tiny muted mt-2">Custom override active</p>` : ''}
       ${categoryArrangementHtml}
     </div>`;
