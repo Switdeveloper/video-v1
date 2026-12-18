@@ -3228,7 +3228,7 @@ export default async function render(root, params) {
                 </div>
               </div>
               <div class="category-strip" data-category="${esc(label)}" aria-label="${esc(label)} images">
-                ${items.map(({ index, src }, pos) => `<div class="category-thumb" data-photo-plan-item="${index}">
+                ${items.map(({ index, src }, pos) => `<div class="category-thumb" data-plan-drag="${index}" data-category-strip="${esc(label)}" data-photo-plan-item="${index}" draggable="true">
                   <div class="category-thumb-media"><img src="${esc(src)}" alt="Property image ${index + 1}" loading="lazy" /><span class="category-thumb-num">${index + 1}</span></div>
                   <div class="thumb-move-controls" style="margin:4px 0; text-align:center; display:flex; gap:4px; justify-content:center;">
                     <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="left" ${pos === 0 ? 'disabled' : ''} title="Move left">${icon('chevron-left')}</button>
