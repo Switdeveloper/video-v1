@@ -3945,7 +3945,6 @@ function stepVoice() {
     paintStepBodyOnly();
   }
 
-  async function moveScenePhoto(fromId, index, toId, options = {}) {
   async function moveImagePosition(from, to, after) {
     const order = project.script.settings.imageOrder || [];
     if (from === to || order.length <= 1) return;
@@ -3964,6 +3963,7 @@ function stepVoice() {
     paintStepBodyOnly();
   }
 
+  async function moveScenePhoto(fromId, index, toId, options = {}) {
     if (!fromId || !toId) return false;
     const from = findScene(fromId);
     const to = findScene(toId);
