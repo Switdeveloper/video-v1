@@ -831,14 +831,14 @@ test('scopeFocusOptions filters the image array and restores global indexes', ()
 
 test('sub-clip timing helpers lock whole seconds to 5–8s and budget speech inside the clip', () => {
   assert.equal(script.SUB_CLIP_MIN_SECONDS, 5);
-  assert.equal(script.SUB_CLIP_MAX_SECONDS, 8);
+  assert.equal(script.SUB_CLIP_MAX_SECONDS, 10);
   assert.equal(script.SUB_CLIP_DEFAULT_SECONDS, 5);
 
   assert.equal(script.wholeSubclipSeconds(3), 5, 'short durations clamp up to 5s');
   assert.equal(script.wholeSubclipSeconds(5.01), 6, 'fractional durations round up to a whole second');
   assert.equal(script.wholeSubclipSeconds(7), 7);
-  assert.equal(script.wholeSubclipSeconds(8.2), 8, 'long durations clamp down to 8s');
-  assert.equal(script.wholeSubclipSeconds(20), 8);
+  assert.equal(script.wholeSubclipSeconds(8.2), 9, 'long durations clamp down to 10s');
+  assert.equal(script.wholeSubclipSeconds(20), 10);
   assert.equal(script.wholeSubclipSeconds(undefined), 5, 'defaults inside the window');
   assert.equal(script.wholeSubclipSeconds(null, 6.2), 7, 'fallback is also clamped and rounded');
   assert.equal(script.wholeSubclipSeconds(6.0000000001), 6, 'floating-point noise does not bump a second');
@@ -846,7 +846,7 @@ test('sub-clip timing helpers lock whole seconds to 5–8s and budget speech ins
   assert.equal(script.subclipSpeechSeconds({ duration: 6, presenter: false }), 6, 'b-roll uses the full sub-clip');
   assert.equal(script.subclipSpeechSeconds({ duration: 6, presenter: true, leadSeconds: 1, tailSeconds: 1 }), 4, 'presenter lead and tail come out of the same clip');
   assert.equal(script.subclipSpeechSeconds({ duration: 5, presenter: true, leadSeconds: 1, tailSeconds: 1 }), 3);
-  assert.equal(script.subclipSpeechSeconds({ duration: 12, presenter: false }), 8, 'speech window never exceeds the locked clip');
+  assert.equal(script.subclipSpeechSeconds({ duration: 12, presenter: false }), 10, 'speech window never exceeds the locked clip');
   assert.equal(script.subclipSpeechSeconds({ duration: 8, presenter: true, leadSeconds: 4, tailSeconds: 4 }), 2, 'padding never consumes the speech window');
 
   assert.equal(script.isSubclipEntry({ startPhotoIndex: 0, endPhotoIndex: 1 }), true);
@@ -877,7 +877,7 @@ test('expandSubclipPlan maps 1-, 2- and 3-image scenes into sequential anchor pa
   assert.equal(rows.length, 4, '1 + 2 + 3 image scenes expand to 1 + 1 + 2 sub-clips');
   assert.deepEqual(rows.map((row) => row.subclipId), ['sub-1', 'sub-2a', 'sub-3a', 'sub-3b']);
   assert.deepEqual(rows.map((row) => [row.startPhotoIndex, row.endPhotoIndex]), [[0, 0], [1, 2], [0, 1], [1, 2]]);
-  assert.deepEqual(rows.map((row) => row.duration), [8, 5, 7, 7], 'durations lock to whole 5–8s');
+  assert.deepEqual(rows.map((row) => row.duration), [10, 5, 7, 7], 'durations lock to whole 5–10s');
   assert.deepEqual(rows.map((row) => [row.position, row.total]), [[1, 4], [2, 4], [3, 4], [4, 4]]);
   assert.equal(rows[0].clipLabel, 'START CLIP');
   assert.equal(rows[1].clipLabel, '');
@@ -919,13 +919,13 @@ test('system instruction resolves default/custom from request and shared setting
     assert.equal(fallback.text, script.DEFAULT_SYSTEM_INSTRUCTION);
 
     // The built-in instruction is property- and presenter-agnostic.
-    for (const word of ['Sunny Villa', 'Ava Bennett', 'Kitchen', 'north-facing']) {
+    for (const word of ['Sunny Villa', 'Ava Bennett', 'north-facing']) {
       assert.ok(!script.DEFAULT_SYSTEM_INSTRUCTION.includes(word), `default instruction must not name ${word}`);
     }
-    assert.match(script.DEFAULT_SYSTEM_INSTRUCTION, /5–8 second/);
-    assert.match(script.DEFAULT_SYSTEM_INSTRUCTION, /START anchor/);
-    assert.match(script.DEFAULT_SYSTEM_INSTRUCTION, /END anchor/);
-    assert.match(script.DEFAULT_SYSTEM_INSTRUCTION, /Never warp/);
+    assert.match(script.DEFAULT_SYSTEM_INSTRUCTION, /8s–10s for narrated/);
+    assert.match(script.DEFAULT_SYSTEM_INSTRUCTION, /exactly 5 seconds/);
+    assert.match(script.DEFAULT_SYSTEM_INSTRUCTION, /Sub-Clip Pairing: \[Start Image\] → \[End Image\]/);
+    assert.match(script.DEFAULT_SYSTEM_INSTRUCTION, /Distorted geometry or warped rooms/);
     assert.match(script.DEFAULT_SYSTEM_INSTRUCTION, /fitted suit/);
     assert.match(script.DEFAULT_SYSTEM_INSTRUCTION, /facial jitter/);
     assert.match(script.DEFAULT_SYSTEM_INSTRUCTION, /valid JSON/);
@@ -1004,7 +1004,7 @@ test('system instruction resolves default/custom from request and shared setting
     const customSystem = customMessages.find((m) => m.role === 'system').content;
     assert.ok(customSystem.startsWith('CUSTOM OVERRIDE — lead every beat with morning light.'), 'custom instruction replaces the default narrative');
     assert.ok(customSystem.includes(script.MANDATORY_SYSTEM_GUARDRAILS), 'custom instruction cannot remove mandatory guardrails');
-    assert.ok(!customSystem.includes('You are a senior real-estate walkthrough director'), 'default narrative is not also injected in custom mode');
+    assert.ok(!customSystem.includes('System Directive: Single-Pass Image-Pair Director & Scriptwriter'), 'default narrative is not also injected in custom mode');
     const customUser = customMessages.find((m) => m.role === 'user').content;
     assert.match(customUser, /Sunny Villa/, 'dynamic context is still injected alongside a custom instruction');
     assert.match(customUser, /Ava Bennett/);
@@ -1148,7 +1148,7 @@ test('sequential pipeline expands nested sub-clips with anchor metadata, per-anc
     [
       [1, 3, 'sub-a1', 'scene-a', 0, 0, 6],
       [2, 3, 'sub-b1', 'scene-b', 1, 2, 7],
-      [3, 3, 'sub-b2', 'scene-b', 2, 3, 8],
+      [3, 3, 'sub-b2', 'scene-b', 2, 3, 10],
     ],
     'clip-start events carry sub-clip id, scene id, anchors and locked duration',
   );
@@ -1157,7 +1157,7 @@ test('sequential pipeline expands nested sub-clips with anchor metadata, per-anc
     [
       ['sub-a1', 0, 0, 6, 0, 1],
       ['sub-b1', 1, 2, 7, 0, 2],
-      ['sub-b2', 2, 3, 8, 1, 2],
+      ['sub-b2', 2, 3, 10, 1, 2],
     ],
     'clip-complete events and returned scenes preserve anchors, order and duration',
   );
@@ -1178,7 +1178,7 @@ test('sequential pipeline expands nested sub-clips with anchor metadata, per-anc
     const sys = call.find((m) => m.role === 'system').content;
     assert.ok(sys.startsWith('CUSTOM SEQ INSTRUCTION: keep every beat forward-moving.'), 'custom instruction reaches every sequential call');
     assert.ok(sys.includes(script.MANDATORY_SYSTEM_GUARDRAILS), 'guardrails stay on every sequential call');
-    assert.ok(!sys.includes('You are a senior real-estate walkthrough director'), 'default narrative replaced');
+    assert.ok(!sys.includes('System Directive: Single-Pass Image-Pair Director & Scriptwriter'), 'default narrative replaced');
   }
   assert.match(user1, /SUB-CLIP 1 OF 1/);
   assert.match(user1, /START ANCHOR: Image 1 — Exterior — END ANCHOR: Image 1 — Exterior/);

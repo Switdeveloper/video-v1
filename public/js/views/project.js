@@ -248,6 +248,17 @@ export default async function render(root, params) {
   }
 
   project.script = project.script || { settings: {}, scenes: [] };
+  project.script.settings = project.script.settings || {};
+  project.script.settings.categoryOrder = Array.isArray(project.script.settings.categoryOrder)
+    ? project.script.settings.categoryOrder.filter((x) => typeof x === 'string' && x.trim())
+    : [];
+  const currentProperty = () => {
+    if (typeof properties === 'undefined') return null;
+    return properties.find((p) => p.id === project.propertyId) || null;
+  };
+  project.script.settings.imageOrder = Array.isArray(project.script.settings.imageOrder)
+    ? project.script.settings.imageOrder.filter((x) => Number.isInteger(Number(x)))
+    : [];
   project.script.scenes = Array.isArray(project.script.scenes) ? project.script.scenes : [];
   project.clips = project.clips || {};
   project.audio = project.audio || {};
@@ -349,7 +360,6 @@ export default async function render(root, params) {
   }
 
   const scenes = () => project.script.scenes || [];
-  const currentProperty = () => properties.find((p) => p.id === project.propertyId) || null;
   const currentAgent = () => agents.find((a) => a.id === project.agentId) || null;
   // Presenter visibility is a hard override: when the toggle is off, no
   // scene renders the presenter — per-scene switches and defaults are
@@ -2779,6 +2789,45 @@ export default async function render(root, params) {
     `;
   }
 
+  function categoryGroupsOrdered() {
+    const property = currentProperty();
+    const photos = property?.photos || [];
+    const rows = ensureImageAnalysisRows(photos);
+    const groups = new Map();
+    photos.forEach((src, index) => {
+      const row = rows[index] || {};
+      const label = row.label || row.category || propertyPhotoLabel(index) || 'Interior';
+      if (!groups.has(label)) groups.set(label, []);
+      groups.get(label).push({ index, src, label, row });
+    })
+    const categoryOrder = project.script.settings.categoryOrder || [];
+    const imageOrder = project.script.settings.imageOrder || [];
+    const imageRank = new Map();
+    imageOrder.forEach((photoIndex, position) => {
+      imageRank.set(Number(photoIndex), position);
+    })
+    const orderMap = new Map();
+    categoryOrder.forEach((label, index) => {
+      const key = String(label).toLowerCase();
+      if (!orderMap.has(key)) orderMap.set(key, index);
+    })
+    const categoryRank = (label) => {
+      const key = String(label).toLowerCase();
+      if (orderMap.has(key)) return orderMap.get(key);
+      return WALKTHROUGH_RANK.get(key) ?? WALKTHROUGH_ORDER.length;
+    }
+    return [...groups.entries()]
+      .sort((a, b) => categoryRank(a[0]) - categoryRank(b[0]))
+      .map(([label, items]) => {
+        items.sort((x, y) => {
+          const rx = imageRank.has(x.index) ? imageRank.get(x.index) : imageOrder.length + x.index;
+          const ry = imageRank.has(y.index) ? imageRank.get(y.index) : imageOrder.length + y.index;
+          return rx - ry;
+        });
+        return [label, items];
+      });
+  }
+
   function categorizedImages() {
     const property = currentProperty();
     const photos = property?.photos || [];
@@ -3127,598 +3176,84 @@ export default async function render(root, params) {
   }
 
   function stepScript() {
-    const settings = project.script.settings;
-    const list = scenes();
-    // No mock mode for scripts: generation always uses the live model.
-    const scriptLive = Boolean(config?.features?.openrouter);
-    const property = currentProperty();
-    const photos = property?.photos || [];
-    const modelOptions = [...new Set([settings.scriptModel || config?.models?.script?.model || '', ...state.scriptModels.map((m) => m.id)])].filter(Boolean);
-    // Show the scene list for the whole sequential run, even before the first
-    // clip lands, so every clip's writing/generated state is visible as it
-    // happens instead of the cards appearing only after clip 1 completes.
-    const entries = allSubclips();
-    const subclipCount = entries.length;
-    const hasScript = Boolean(state.generatingScript) || entries.some((e) => String(e.sub.narration || '').trim());
-    const scriptProgress = state.scriptStatus || 'Preparing the sequential run…';
+    const settings = project.script.settings || {};
     const sysInfo = systemInstructionInfo();
-    const sysMode = sysInfo.mode;
-    const sysCustomDraft = state.systemInstructionDraft !== undefined && state.systemInstructionDraft !== null
-      ? state.systemInstructionDraft
-      : sysInfo.custom;
-    const categoryList = availableCategories();
-    const style = stylePreset();
-    const voice = voiceProviderInfo();
-    const promptGuide = styleGuide();
-    const instructionPrompt = `${promptGuide.direction}\n\n${continuityDirective()}`;
+    
+    // Safety check: ensure we have a valid property
+    const property = currentProperty();
+    if (!property) {
+      // Handle the case where property is not yet available
+      return `<div class="system-instruction-only">
+        <h3 style="margin:0 0 8px">System Instruction</h3>
+        <div class="mono small" style="background:#0d1117;border:1px solid #21262d;padding:12px;border-radius:6px;white-space:pre-wrap;max-height:300px;overflow:auto">${esc(sysInfo.active)}</div>
+        <p class="small muted">Property data is still loading. Please wait...</p>
+      </div>`;
+    }
+    
+    const photos = property?.photos || [];
+    const groups = photos.length ? categoryGroupsOrdered() : [];
 
-    const assignedFor = (scene) => scenePhotoList(scene).filter((i) => photos[i]);
-
-    const matrix = photos.length
-      ? `<div class="plan-matrix">
-          ${list.map((scene, index) => {
-            const assigned = assignedFor(scene);
-            const cats = sceneCategories(assigned);
-            const subs = sceneSubclips(scene);
-            return `<article class="plan-scene" data-plan-scene="${scene.id}">
-              <div class="plan-scene-head">
-                <span class="scene-index">${index + 1}</span>
-                ${clipBadgeHtml(index, list.length)}
-                ${scene.timestamp ? `<span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}
-                <input class="input input-sm" style="max-width:200px" data-scene-field="room" data-scene-id="${scene.id}" value="${esc(scene.room)}" aria-label="Scene ${index + 1} name" />
-                <span style="flex:1"></span>
-                <span class="tiny muted">${assigned.length} reference image${assigned.length === 1 ? '' : 's'} · ${subs.length} sub-clip${subs.length === 1 ? '' : 's'}</span>
-              </div>
-              ${scene.direction ? `<div class="tiny muted" style="margin:2px 0 6px">${esc(scene.direction)}</div>` : ''}
-              <div class="plan-scene-cats">
-                ${cats.length
-                  ? cats.map((label) => `<span class="scene-cat">${esc(label)}</span>`).join('')
-                  : `<span class="tiny faint">No categories yet</span>`}
-              </div>
-              ${subs.length ? `<div class="plan-scene-subclips">
-                ${subs.map((sub, k) => `<span class="chip sub-anchor-chip" title="Sub-clip ${k + 1} of ${subs.length}: ${esc(subclipAnchorPair(scene, sub))} · ${wholeSubclipSeconds(sub.duration, settings.duration)}s">
-                  <span class="sub-anchor-num">${k + 1}</span>
-                  <span class="truncate">${esc(subclipAnchorPair(scene, sub))}</span>
-                  <span class="tiny faint">${esc(wholeSubclipSeconds(sub.duration, settings.duration))}s</span>
-                </span>`).join('')}
-              </div>` : ''}
-              <div class="plan-scene-category-controls">
-                <span class="tiny muted">Reference categories</span>
-                <div class="cat-toggle-list">
-                  ${categoryList.map(({ label, count }) => {
-                    const indexes = categoryPhotoIndexes(label);
-                    const active = indexes.length > 0 && indexes.every((i) => assigned.includes(i));
-                    const partial = !active && indexes.some((i) => assigned.includes(i));
-                    return `<button type="button" class="cat-toggle ${active ? 'on' : ''} ${partial ? 'partial' : ''}" data-scene-category="${scene.id}" data-category-label="${esc(label)}" aria-pressed="${active}" title="${active ? `Remove all ${esc(label)} images from this scene` : `Assign all ${count} ${esc(label)} image${count === 1 ? '' : 's'} to this scene`}">${esc(label)} <span>${count}</span></button>`;
-                  }).join('')}
-                </div>
-              </div>
-              <div class="plan-scene-strip ${assigned.length ? '' : 'empty'}" data-plan-drop="${scene.id}" aria-label="Images in scene ${index + 1} in walkthrough order">
-                ${assigned.length
-                  ? assigned.map((i, pos) => `<div class="plan-thumb ${i === scene.photoIndex ? 'primary' : ''}" draggable="true" data-plan-drag="${scene.id}:${i}" data-plan-photo-drop="${scene.id}:${i}" data-photo-index="${i}" title="${esc(propertyPhotoTitle(i))} — position ${pos + 1} of ${assigned.length}. Drag onto another image to reorder or into another scene.">
-                      <span class="plan-thumb-pos" title="Position ${pos + 1} in this scene">${pos + 1}</span>
-                      <img src="${esc(photos[i])}" alt="${esc(propertyPhotoTitle(i))}" loading="lazy" />
-                      <span class="plan-thumb-label">${esc(propertyPhotoTitle(i))}</span>
-                      <div class="plan-thumb-move" role="group" aria-label="Reorder ${esc(propertyPhotoTitle(i))}">
-                        <button type="button" class="btn btn-sm btn-icon btn-ghost" data-scene-photo-shift="${scene.id}:${i}:left" ${pos === 0 ? 'disabled' : ''} title="Move earlier" aria-label="Move ${esc(propertyPhotoTitle(i))} earlier">${icon('left')}</button>
-                        <button type="button" class="btn btn-sm btn-icon btn-ghost" data-scene-photo-shift="${scene.id}:${i}:right" ${pos === assigned.length - 1 ? 'disabled' : ''} title="Move later" aria-label="Move ${esc(propertyPhotoTitle(i))} later">${icon('right')}</button>
-                      </div>
-                      <button type="button" class="plan-thumb-remove" data-scene-photo-remove="${scene.id}:${i}" title="Remove from scene" aria-label="Remove image ${i + 1}">${icon('x')}</button>
-                      <select class="select select-xs" data-scene-photo-move="${scene.id}:${i}" aria-label="Move ${esc(propertyPhotoTitle(i))} to another scene">
-                        <option value="">Move to…</option>
-                        ${list.map((other, otherIndex) => otherIndex === index ? '' : `<option value="${other.id}">Scene ${otherIndex + 1} — ${esc(other.room)}</option>`).join('')}
-                        <option value="__remove__">Remove</option>
-                      </select>
-                    </div>`).join('')
-                  : `<div class="plan-empty">Drop an image here, or toggle a category above.</div>`}
-              </div>
-              <div class="plan-scene-add">
-                <select class="select select-sm" data-scene-photo-add="${scene.id}" aria-label="Add image to scene ${index + 1}">
-                  <option value="">Add image to this scene…</option>
-                  ${photos.map((_, i) => `<option value="${i}">${esc(propertyPhotoTitle(i))}</option>`).join('')}
-                </select>
-              </div>
-            </article>`;
-          }).join('')}
-        </div>`
-      : `<div class="callout warn">${icon('alert')} This property has no images yet. Add photos in the Property step so scenes can reference them.</div>`;
-
-    const review = state.scriptReview
-      ? `<div class="card card-pad plan-review mt-3">
-          <div class="between wrap" style="gap:12px;align-items:flex-start">
-            <div>
-              <h3 style="margin:0;font-size:16px">Final review</h3>
-              <p class="small muted" style="margin:4px 0 0">${list.length} scene${list.length === 1 ? '' : 's'} · ${subclipCount} sub-clip${subclipCount === 1 ? '' : 's'} (${SUB_CLIP_MIN_SECONDS}–${SUB_CLIP_MAX_SECONDS}s each) · ${esc(style.label)} style · ${esc(voice.label)} · ${photos.length} property image${photos.length === 1 ? '' : 's'} available. Reorder images with the arrows or by dragging to change the anchor pairs, then confirm the scene groups and generate the script.</p>
-            </div>
-            <div class="flex wrap" style="gap:8px">
-              <button class="btn" data-cancel-review ${state.generatingScript ? 'disabled' : ''}>${icon('left')} Back to editing</button>
-              <button class="btn btn-accent" data-gen-script ${state.analyzingImages || state.generatingScript ? 'disabled' : ''}>${state.generatingScript ? `<span class="spinner light"></span> ${esc(scriptProgress)}` : `${icon('sparkles')} Generate script`}</button>
-            </div>
-          </div>
-          <div class="plan-review-grid mt-3">
-            ${list.map((scene, index) => {
-              const assigned = assignedFor(scene);
-              const cats = sceneCategories(assigned);
-              const subs = sceneSubclips(scene);
-              return `<div class="plan-review-row">
-                <div class="flex" style="gap:8px;align-items:center">
-                  <span class="scene-index">${index + 1}</span>
-                  ${clipBadgeHtml(index, list.length)}
-                  ${scene.timestamp ? `<span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}
-                  <strong style="font-size:12.5px">${esc(scene.room)}</strong>
-                  <span class="tiny faint">${assigned.length} image${assigned.length === 1 ? '' : 's'} · ${subs.length} sub-clip${subs.length === 1 ? '' : 's'}</span>
-                </div>
-                <div class="scene-cats">
-                  ${cats.length
-                    ? cats.map((label) => `<span class="scene-cat">${esc(label)}</span>`).join('')
-                    : `<span class="tiny faint">No categories yet</span>`}
-                </div>
-                ${subs.length ? `<div class="plan-scene-subclips">
-                  ${subs.map((sub, k) => `<span class="chip sub-anchor-chip" title="${esc(subclipAnchorPair(scene, sub))} · ${wholeSubclipSeconds(sub.duration, settings.duration)}s"><span class="sub-anchor-num">${k + 1}</span><span class="truncate">${esc(subclipAnchorPair(scene, sub))}</span><span class="tiny faint">${esc(wholeSubclipSeconds(sub.duration, settings.duration))}s</span></span>`).join('')}
-                </div>` : ''}
-                <div class="plan-review-thumbs" data-plan-drop="${scene.id}" aria-label="Images in scene ${index + 1} in walkthrough order">
-                  ${assigned.length
-                    ? assigned.map((i, pos) => `<div class="plan-review-photo" draggable="true" data-plan-drag="${scene.id}:${i}" data-plan-photo-drop="${scene.id}:${i}" data-photo-index="${i}">
-                        <div class="plan-review-thumb" title="${esc(propertyPhotoTitle(i))} — position ${pos + 1} of ${assigned.length}"><img src="${esc(photos[i])}" alt="${esc(propertyPhotoTitle(i))}" loading="lazy" /><span>${esc(propertyPhotoTitle(i))}</span></div>
-                        <div class="plan-review-order">
-                          <span class="plan-review-pos" title="Position ${pos + 1} in this scene">${pos + 1}</span>
-                          <button type="button" class="plan-review-move" data-scene-photo-shift="${scene.id}:${i}:left" ${pos === 0 ? 'disabled' : ''} title="Move earlier" aria-label="Move ${esc(propertyPhotoTitle(i))} earlier">${icon('left')}</button>
-                          <button type="button" class="plan-review-move" data-scene-photo-shift="${scene.id}:${i}:right" ${pos === assigned.length - 1 ? 'disabled' : ''} title="Move later" aria-label="Move ${esc(propertyPhotoTitle(i))} later">${icon('right')}</button>
-                        </div>
-                      </div>`).join('')
-                    : '<span class="tiny faint">No reference images</span>'}
-                </div>
-              </div>`;
-            }).join('')}
-          </div>
-          <div class="callout info mt-3">${icon('info')} Generating auto-deletes the old script first, then writes every anchor-paired sub-clip <strong>one after another</strong> with the live model (no mock): each sub-clip receives its START and END anchors, its own 5–8s timing and the trailing state of the sub-clip before it — its exact last line and camera move — and continues forward without reversing. Each sub-clip animation is written from its own anchor pair. The approved image groups stay attached to their scenes.</div>
-        </div>`
-      : '';
-
-    return `
-      <div class="between wrap" style="align-items:flex-start;gap:14px">
-        <div>
-          <h2 class="wizard-title">Script studio</h2>
-          <p class="wizard-desc" style="margin-bottom:0">Set the global tour configuration, pre-assign the exact reference categories for every scene, then review the plan before generating the script.</p>
-        </div>
-        <div class="flex wrap" style="gap:8px">
-          ${state.scriptReview || hasScript
-            ? ''
-            : `<button class="btn ${list.length ? '' : 'btn-accent'}" data-review-plan ${list.length ? '' : 'disabled'}>${icon('check')} Review plan</button>`}
-        </div>
-      </div>
-
-      ${state.generatingScript
-        ? `<div class="callout info script-progress mt-3" data-script-progress role="status" aria-live="polite" style="display:flex;align-items:center;gap:10px">
-            <span class="spinner"></span>
-            <div>
-              <strong>Writing every sub-clip one after another</strong>
-              <div class="small" style="margin-top:2px">${esc(scriptProgress)}</div>
-            </div>
-          </div>`
-        : ''}
-
-      <div class="card card-pad script-config mt-3">
+    let categoryArrangementHtml = '';
+    if (groups.length) {
+      categoryArrangementHtml = `<div class="card card-pad mt-3">
         <div class="between wrap" style="gap:10px;align-items:flex-start">
           <div>
-            <h3 style="margin:0;font-size:16px">Global configuration</h3>
-            <p class="small muted" style="margin:4px 0 0">These settings apply to every scene and sub-clip in this tour. Multi-image scenes split into sequential 5–8s sub-clips, one per anchor pair (1 image → one hold clip, 2 images → one pair, 3 images → two pairs). Duration controls the narration word budget inside the locked clip length.</p>
-          </div>
-          <div class="flex wrap" style="gap:6px">
-            <span class="chip">${icon('video')} ${esc(style.label)}</span>
-            <span class="chip">${icon('mic')} ${esc(voice.label)}</span>
-            <span class="chip">${esc(settings.resolution)}</span>
+            <h3 style="margin:0;font-size:15px">Reference Images by Category</h3>
+            <p class="small muted" style="margin:4px 0 0">Arrange the order of categories and images within each category for the script sequence.</p>
           </div>
         </div>
-        <div class="config-grid mt-3">
-          <label class="field">
-            <span class="label">Video style</span>
-            <select class="select" data-setting="videoStyle">
-              ${customStyleList().length
-                ? customStyleList().map((item) => `<option value="${esc(item.value)}" ${(settings.videoStyle || '') === item.value ? 'selected' : ''}>${esc(item.label)} (custom)</option>`).join('')
-                : `<option value="" disabled selected>No custom style yet — create one to generate</option>`}
-              <option value="__new__">+ New custom style…</option>
-            </select>
-            <span class="hint">${esc(style.hint)}</span>
-          </label>
-          ${state.showNewStyle
-            ? `<div class="instruction-panel full" data-new-style-form>
-                <div class="instruction-body">
-                  <label class="field full">
-                    <span class="label">Name for your video style</span>
-                    <input class="input" data-new-style-name placeholder="e.g. Coastal luxury" value="${esc(state.newStyleName || '')}" />
-                  </label>
-                  <label class="field full">
-                    <span class="label">Instruction prompt for this style</span>
-                    <textarea class="textarea mono" rows="4" data-new-style-direction placeholder="Write the designated prompt the scriptwriter should follow for this style — persona, tone, structure and must-mentions. Strict cross-scene continuity is always added on top.">${esc(state.newStyleDirection || '')}</textarea>
-                    <span class="hint">Saved to your styles and available in every project. You can edit it any time from the Instruction prompt panel.</span>
-                  </label>
-                  <div class="flex wrap" style="gap:8px">
-                    <button class="btn btn-accent btn-sm" data-save-new-style>${icon('check')} Save new style</button>
-                    <button class="btn btn-sm" data-cancel-new-style>Cancel</button>
-                  </div>
-                </div>
-              </div>`
-            : ''}
-          <label class="field">
-            <span class="label">Rendering resolution</span>
-            <select class="select" data-setting="resolution" title="Render resolution for every clip">
-              ${RESOLUTION_OPTIONS.map((value) => `<option value="${esc(value)}" ${(settings.resolution || DEFAULT_RESOLUTION) === value ? 'selected' : ''}>${esc(value)}</option>`).join('')}
-            </select>
-            <span class="hint">${(settings.resolution || DEFAULT_RESOLUTION) === '480p' ? '480p is the default for faster, lower-cost output. Higher resolutions render slower and cost more.' : 'Higher resolution renders slower and costs more. 480p stays the default for faster output.'}</span>
-          </label>
-          <div class="field">
-            <span class="label">Presenter visibility</span>
-            <label class="switch" title="Show or hide the presenter face in every rendered clip">
-              <input type="checkbox" data-setting="presenterVisible" ${settings.presenterVisible !== false ? 'checked' : ''} />
-              <span class="switch-track"></span>
-              <span class="switch-label tiny">${settings.presenterVisible !== false ? 'Show presenter' : 'Presenter hidden'}</span>
-            </label>
-            <span class="hint">${settings.presenterVisible !== false ? 'The presenter appears in lip-sync scenes (per-scene switches still apply).' : 'Hard override: the presenter face never appears — every clip is b-roll with no portrait sent, whatever the per-scene switches say. The script is written as detached voiceover.'}</span>
+        <div class="category-priority mt-3">
+          <div class="between wrap" style="gap:6px;align-items:baseline">
+            <strong style="font-size:12px">Category Priority</strong>
+            <span class="tiny muted">Drag to reorder categories. Scenes are assigned from left to right in this order.</span>
           </div>
-          <div class="instruction-panel full" data-system-instruction-panel>
-            <details open>
-              <summary>
-                <span class="flex" style="gap:6px;align-items:center">${icon('edit')} System instruction</span>
-                <span class="tiny faint">${sysMode === 'custom' ? (sysInfo.usingCustom ? 'Custom' : 'Custom (empty — using default)') : 'Built-in default'} · guardrails always on</span>
-              </summary>
-              <div class="instruction-body">
-                <label class="field full">
-                  <span class="label">Walkthrough system instruction</span>
-                  <select class="select" data-system-instruction-mode>
-                    <option value="default" ${sysMode === 'default' ? 'selected' : ''}>Built-in default — multi-property &amp; multi-presenter</option>
-                    <option value="custom" ${sysMode === 'custom' ? 'selected' : ''}>Custom instruction</option>
+          <div class="category-priority-list" data-reorder-target="category">
+            ${groups.map(([label], index) => `<span class="priority-chip" data-category="${esc(label)}" draggable="true"><span class="priority-num">${index + 1}</span>${esc(label)}</span>`).join('')}
+          </div>
+        </div>
+        <div class="category-rows mt-3">
+          ${groups.map(([label, items], groupIndex) => `
+            <section class="category-row" data-category-row="${esc(label)}">
+              <div class="category-row-head">
+                <div class="flex" style="gap:8px;align-items:center">
+                  <span class="priority-badge" title="Category priority ${groupIndex + 1}">#${groupIndex + 1}</span>
+                  <span class="category-pill">${esc(label)}</span>
+                  <span class="tiny muted">${items.length} image${items.length === 1 ? '' : 's'}</span>
+                  <button type="button" class="btn btn-sm" data-move-category="${esc(label)}" data-direction="up" ${groupIndex === 0 ? 'disabled' : ''} title="Move category up">${icon('chevron-up')}</button>
+                  <button type="button" class="btn btn-sm" data-move-category="${esc(label)}" data-direction="down" ${groupIndex === groups.length - 1 ? 'disabled' : ''} title="Move category down">${icon('chevron-down')}</button>
+                </div>
+              </div>
+              <div class="category-strip" data-category="${esc(label)}" aria-label="${esc(label)} images">
+                ${items.map(({ index, src }) => `<div class="category-thumb" data-photo-plan-item="${index}">
+                  <div class="category-thumb-media"><img src="${esc(src)}" alt="Property image ${index + 1}" loading="lazy" /><span class="category-thumb-num">${index + 1}</span></div>
+                  <div class="thumb-move-controls" style="margin:4px 0; text-align:center; display:flex; gap:2px; justify-content:center;">
+                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="up" ${index === items[0] ? 'disabled' : ''} title="Move up"><span class="iconify" data-icon="mdi:chevron-up" style="font-size:12px"></span></button>
+                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="down" ${index === items[items.length - 1] ? 'disabled' : ''} title="Move down"><span class="iconify" data-icon="mdi:chevron-down" style="font-size:12px"></span></button>
+                  </div>
+                  <select class="select select-sm" data-image-label-select="${index}" aria-label="Category for image ${index + 1}">
+                    ${ROOM_LABELS.map((opt) => `<option value="${esc(opt)}" ${opt === propertyPhotoLabel(index) ? 'selected' : ''}>${esc(opt)}</option>`).join('')}
+                    ${customCategories.length ? `<optgroup label="Saved categories">${customCategories.map((opt) => `<option value="${esc(opt)}" ${opt === propertyPhotoLabel(index) ? 'selected' : ''}>${esc(opt)}</option>`).join('')}</optgroup>` : ''}
+                    <option value="__custom__" ${!ROOM_LABELS.some(o => o === propertyPhotoLabel(index)) && !customCategories.some(o => o === propertyPhotoLabel(index)) ? 'selected' : ''}>Custom…</option>
                   </select>
-                  <span class="hint">The built-in default works for any property and any presenter: sequential 5–8s anchor-paired sub-clips, one stabilized motion from START to END, spatial lock, presenter integrity and forward-only continuity.</span>
-                </label>
-                ${sysMode === 'custom'
-                  ? `<label class="field full">
-                      <span class="label">Custom system instruction</span>
-                      <textarea class="textarea mono" rows="8" data-system-instruction-custom placeholder="Write your own walkthrough system instruction…">${esc(sysCustomDraft)}</textarea>
-                      <span class="hint">Replaces the built-in narrative instruction. Mandatory guardrails still apply: 5–8s sub-clips, START/END anchor tracking, single stabilized motion, spatial lock, presenter integrity and no reversing or retracing.</span>
-                    </label>
-                    <div class="flex wrap" style="gap:8px">
-                      <button class="btn btn-accent btn-sm" data-save-system-instruction>${icon('check')} Save custom instruction</button>
-                      <button class="btn btn-sm" data-reset-system-instruction>Reset to built-in default</button>
-                    </div>`
-                  : `<div class="field full">
-                      <span class="label">Built-in default instruction <span class="tiny faint">— read-only; choose Custom instruction to override</span></span>
-                      <textarea class="textarea mono" rows="8" readonly data-system-instruction-default>${esc(sysInfo.builtin)}</textarea>
-                    </div>`}
-                <details class="sys-guardrails">
-                  <summary class="tiny">Mandatory guardrails always appended</summary>
-                  <pre class="sys-guardrails-text">${esc(sysInfo.guardrails)}</pre>
-                </details>
+                  <input class="input input-sm ${propertyPhotoLabel(index) === '__custom__' || (!ROOM_LABELS.some(o => o === propertyPhotoLabel(index)) && !customCategories.some(o => o === propertyPhotoLabel(index))) ? '' : 'hidden'}" data-image-label-custom="${index}" value="${esc(propertyPhotoLabel(index))}" placeholder="Custom tag" />
+                </div>`).join('')}
               </div>
-            </details>
+            </section>`).join('')}
           </div>
-          <div class="instruction-panel full">
-            <details open>
-              <summary>
-                <span class="flex" style="gap:6px;align-items:center">${icon('edit')} Instruction prompt</span>
-                <span class="tiny faint">Auto · ${esc(promptGuide.label)}${settings.instructionCustom ? ' · custom rules' : ''}</span>
-              </summary>
-              <div class="instruction-body">
-                <label class="field full">
-                  <span class="label">Designated prompt for ${esc(promptGuide.label)}${activeCustomGuide() ? ' <span class="tiny faint">— yours, editable</span>' : ''}</span>
-                  ${activeCustomGuide()
-                    ? `<textarea class="textarea mono" rows="5" data-custom-style-direction placeholder="Write the instruction prompt for this style…">${esc(promptGuide.direction)}</textarea>
-                       <span class="hint">This custom prompt is saved with your style and sent with every script generation. Strict cross-scene narrative continuity is added on top.</span>`
-                    : `<textarea class="textarea mono" rows="5" readonly data-instruction-prompt placeholder="Create a custom style above to set its designated prompt…">${esc(instructionPrompt.trim())}</textarea>
-                       <span class="hint">Default styles are disabled: create or select a custom style and its designated prompt will appear here and run exclusively with every generation. Only strict cross-scene continuity is added on top.</span>`}
-                </label>
-                ${activeCustomGuide()
-                  ? `<div class="flex wrap" style="gap:8px">
-                      <button class="btn btn-sm btn-danger" data-delete-custom-style>${icon('trash')} Delete this custom style</button>
-                    </div>`
-                  : ''}
-                <label class="field full">
-                  <span class="label">How you want the script written — your custom instruction</span>
-                  <textarea class="textarea" rows="4" data-setting="instructionCustom" placeholder="e.g. Open with the garden, keep each scene under 30 words, use first-person storytelling, and end with “Book your private viewing today.”">${esc(settings.instructionCustom || '')}</textarea>
-                  <span class="hint">Optional. Your instruction is added to the designated style prompt, continuity directive and every other stage note, then applied to every generated scene.</span>
-                </label>
-              </div>
-            </details>
-          </div>
-          <label class="field">
-            <span class="label">Number of scenes</span>
-            ${
-              (settings.videoStyle || '') === 'timestamped'
-                ? `<div class="locked-field" title="The timestamped sequence always uses the fixed four-segment 30-second cut">
-                     ${icon('lock')} <span class="mono">4 scenes</span>
-                     <span class="tiny faint">fixed</span>
-                   </div>
-                   <span class="hint">0:00–0:08 arrival · 0:08–0:18 slow pan · 0:18–0:25 adjoining flow · 0:25–0:30 hallway exit.</span>`
-                : `<input class="input" type="number" min="1" max="12" value="${esc(settings.sceneCount)}" data-setting="sceneCount" />
-                   <span class="hint">1–12 scenes.</span>`
-            }
-          </label>
-          <label class="field">
-            <span class="label">Sub-clip duration (5–8s)</span>
-            ${
-              (settings.videoStyle || '') === 'timestamped'
-                ? `<div class="locked-field" title="Timestamped beats set the length of each narration">
-                     ${icon('lock')} <span class="mono">${TIMESTAMPED_BEATS.map((b) => `${wholeSubclipSeconds(b.end - b.start, SUB_CLIP_DEFAULT_SECONDS)}s`).join(' · ')}</span>
-                     <span class="tiny faint">fixed</span>
-                   </div>
-                   <span class="hint">Each segment’s narration is fitted inside its 5–8s sub-clip window.</span>`
-                : `<input class="input" type="number" min="${SUB_CLIP_MIN_SECONDS}" max="${SUB_CLIP_MAX_SECONDS}" step="1" value="${esc(wholeSubclipSeconds(settings.duration, SUB_CLIP_DEFAULT_SECONDS))}" data-setting="duration" />
-                   <span class="hint">Whole seconds, locked to ${SUB_CLIP_MIN_SECONDS}–${SUB_CLIP_MAX_SECONDS}s per sub-clip (default ${SUB_CLIP_DEFAULT_SECONDS}s). Each narration is fitted to ~${Math.round(wholeSubclipSeconds(settings.duration, SUB_CLIP_DEFAULT_SECONDS) * 2.4)} words; presenter lead/tail are carved inside this window.</span>`
-            }
-          </label>
-          <label class="field">
-            <span class="label">Language</span>
-            <input class="input" value="${esc(settings.language)}" data-setting="language" />
-          </label>
-          <label class="field">
-            <span class="label">Tone</span>
-            <input class="input" value="${esc(settings.tone)}" data-setting="tone" />
-          </label>
-          <label class="field full">
-            <span class="label">Script AI model</span>
-            <input class="input mono" list="script-model-options" data-setting="scriptModel" value="${esc(settings.scriptModel || config?.models?.script?.model || '')}" placeholder="${esc(config?.models?.script?.model || 'anthropic/claude-sonnet-5')}" />
-            <datalist id="script-model-options">${modelOptions.map((id) => `<option value="${esc(id)}"></option>`).join('')}</datalist>
-            <span class="hint">Used for script generation. Leave blank to use the admin default.</span>
-          </label>
-        </div>
-      </div>
+        `;
+    } else {
+      categoryArrangementHtml = `<div class="card card-pad mt-3 empty" style="padding:28px 16px"><div class="empty-icon">${icon('image')}</div><h3>No images to arrange</h3><p>Add property photos first, then analyze them to create categories.</p></div>`;
+    }
 
-      ${scriptLive ? '' : `<div class="callout warn mt-2">${icon('alert')} Script generation needs a live OpenRouter model — mock mode is disabled, so no fake narration will be substituted. Add an OpenRouter API key in the admin console first. You can still edit everything manually.</div>`}
-
-      ${state.scriptReview
-        ? review
-        : `<div class="card card-pad mt-3">
-            <div class="between wrap" style="gap:10px;align-items:flex-start">
-              <div>
-                <h3 style="margin:0;font-size:15px">Scene image groups</h3>
-                <p class="small muted" style="margin:4px 0 0">Pre-assign exact reference categories per scene so the AI never groups unrelated rooms. Each scene’s approved photos become sequential anchor-paired sub-clips: 1 image → one hold clip, 2 images → one <span class="mono">img1→img2</span> pair, 3 images → <span class="mono">img1→img2</span> and <span class="mono">img2→img3</span>. Toggling a category moves all its photos into that scene and out of the others. <strong>Rearrange images freely before generating:</strong> drag a thumbnail onto another image (or into another scene), or use the <span class="mono">←</span> / <span class="mono">→</span> buttons to change its position — position 1 opens the scene and seeds the first anchor pair. The first sub-clip is labelled <strong>START CLIP</strong> and the last <strong>END CLIP</strong>.</p>
-              </div>
-              <div class="flex wrap" style="gap:8px">
-                <button class="btn btn-sm" data-add-scene>${icon('plus')} Add scene</button>
-                <button class="btn btn-sm" data-rebuild-plan>${icon('refresh')} Auto-assign again</button>
-              </div>
-            </div>
-            ${list.length ? matrix : `<div class="empty mt-3" style="padding:26px 16px">
-              <div class="empty-icon">${icon('edit')}</div>
-              <h3>No scenes yet</h3>
-              <p>Set the number of scenes above and VITOUR will create the scene groups for you.</p>
-              <button class="btn btn-accent" data-rebuild-plan>${icon('sparkles')} Create scene plan</button>
-            </div>`}
-          </div>`}
-
-      ${!state.scriptReview && list.length
-        ? `<div class="between wrap mt-3" style="gap:10px;align-items:center">
-            <span class="tiny faint">Generating auto-deletes the old script first, then writes every anchor-paired sub-clip one after another with the live model — each next sub-clip gets the START/END anchors, 5–8s lock and the trailing state (last line + camera) of the sub-clip before it. The approved image groups stay attached to their scenes.</span>
-            <button class="btn btn-accent" data-gen-all-script ${state.analyzingImages || state.generatingScript ? 'disabled' : ''}>${state.generatingScript ? `<span class="spinner light"></span> ${esc(scriptProgress)}` : `${icon('sparkles')} Generate all script`}</button>
-          </div>`
-        : ''}
-
-      ${hasScript
-        ? `<div class="between wrap mt-4" style="align-items:flex-end;gap:10px">
-            <div>
-              <h3 style="margin:0;font-size:16px">${state.generatingScript ? 'Writing the script…' : 'Generated script'}</h3>
-              <p class="small muted" style="margin:4px 0 0">${state.generatingScript ? 'Sub-clips are written one after another by the backend — each appears here the moment it is complete.' : 'Edit each sub-clip’s anchors, 5–8s duration, visual write-up and narration below.'}</p>
-            </div>
-            <span class="tiny faint">${state.generatingScript ? 'Sequential generation' : 'Edits save automatically'}</span>
-          </div>
-          <div class="scene-list mt-2">
-            ${list.map((scene, index) => sceneCard(scene, index)).join('')}
-          </div>`
-        : `<div class="empty mt-3">
-            <div class="empty-icon">${icon('file')}</div>
-            <h3>Script output appears here</h3>
-            <p>Review the scene groups and anchor pairs, then generate the script. Every sub-clip will show its START/END anchors, 5–8s duration, visual direction and narration.</p>
-          </div>`}
-    `;
+    return `<div class="system-instruction-only">
+      <h3 style="margin:0 0 8px">System Instruction</h3>
+      <div class="mono small" style="background:#0d1117;border:1px solid #21262d;padding:12px;border-radius:6px;white-space:pre-wrap;max-height:300px;overflow:auto">${esc(sysInfo.active)}</div>
+      ${settings.systemInstructionCustom ? `<p class="tiny muted mt-2">Custom override active</p>` : ''}
+      ${categoryArrangementHtml}
+    </div>`;
   }
 
-  function sceneCard(scene, index) {
-    const settings = project.script.settings;
-    const property = currentProperty();
-    const photos = property?.photos || [];
-    const subs = sceneSubclips(scene);
-    const entries = allSubclips();
-    const presenter = sceneIsPresenter(scene);
-    const agent = currentAgent();
-    const presenterRef = presenter && agent?.image ? agent : null;
-    const presenterRefLabel = presenterRef ? `Presenter ref — ${agent.name || 'Presenter'}` : '';
-    const approved = scenePhotoList(scene).filter((i) => photos[i]);
-    const categories = sceneCategories(approved);
-    const photoIndex = propertyPhotoIndex(scene, index);
-    const modelOptions = [...new Set([scene.model || settings.scriptModel || config?.models?.script?.model || '', ...state.scriptModels.map((m) => m.id)])].filter(Boolean);
-    const sceneEntries = entries.filter((e) => e.scene.id === scene.id);
-    const writingEntry = state.generatingScript
-      ? sceneEntries.find((e) => (state.writingSubclip ? e.id === state.writingSubclip : state.writingClip === e.flatIndex + 1)) || null
-      : null;
-    const queuedCount = state.generatingScript
-      ? sceneEntries.filter((e) => !String(e.sub.narration || '').trim() && !(writingEntry && writingEntry.id === e.id)).length
-      : 0;
-    const firstTiming = subs[0] ? walkTiming(scene, subs[0]) : walkTiming(scene);
-
-    return `<article class="scene-card${writingEntry ? ' is-writing' : ''}" data-scene-card="${scene.id}">
-      <div class="scene-head">
-        <span class="scene-index">${index + 1}</span>
-        ${clipBadgeHtml(index, scenes().length)}
-        <span class="chip">${icon('film')} ${subs.length} sub-clip${subs.length === 1 ? '' : 's'}</span>
-        ${writingEntry
-          ? `<span class="chip clip-seq-chip" data-scene-writing="${writingEntry.flatIndex + 1}">${icon('sparkles')} Writing sub-clip ${writingEntry.flatIndex + 1} of ${writingEntry.flatTotal}…</span>`
-          : queuedCount
-            ? `<span class="chip clip-seq-chip" data-scene-queued="${index + 1}">${icon('clock')} ${queuedCount} queued</span>`
-            : ''}
-        ${scene.timestamp ? `<span class="chip timestamp-chip" title="Timestamped segment of the 30-second directorial sequence">${icon('clock')} ${esc(scene.timestamp)}${scene.role ? ` · ${esc(scene.role)}` : ''}</span>` : ''}
-        <input class="input" style="max-width:180px;padding:5px 9px;font-weight:650;font-size:12.5px" value="${esc(scene.room)}" data-scene-field="room" data-scene-id="${scene.id}" aria-label="Room name" />
-        <span class="spacer"></span>
-        <label class="switch" title="${presenterVisibilityOn() ? 'Render this scene’s sub-clips as talking-head lip-sync shots' : 'Presenter visibility is off — every sub-clip renders as b-roll'}">
-          <input type="checkbox" data-scene-field="presenter" data-scene-id="${scene.id}" ${presenter ? 'checked' : ''} ${presenterVisibilityOn() ? '' : 'disabled'} />
-          <span class="switch-track"></span>
-          <span class="switch-label tiny">${presenter ? 'Lip-sync' : 'B-roll'}</span>
-        </label>
-        <div class="flex" style="gap:2px">
-          <button class="btn btn-sm btn-icon btn-ghost" data-move-scene="${scene.id}:up" ${index === 0 ? 'disabled' : ''} title="Move up">${icon('up')}</button>
-          <button class="btn btn-sm btn-icon btn-ghost" data-move-scene="${scene.id}:down" ${index === scenes().length - 1 ? 'disabled' : ''} title="Move down">${icon('down')}</button>
-          <button class="btn btn-sm btn-icon btn-ghost" data-del-scene="${scene.id}" title="Delete scene" style="color:var(--err)">${icon('trash')}</button>
-        </div>
-      </div>
-      <div class="scene-body">
-        <div class="field full">
-          <span class="label">Approved reference images <span class="tiny faint">— ${presenterRef ? 'presenter portrait is reference 1; ' : ''}drag or use ← / → to reorder (sub-clips rebuild in image order; position 1 is the first reference)</span></span>
-          ${categories.length ? `<div class="scene-cats">${categories.map((label) => `<span class="scene-cat">${esc(label)}</span>`).join('')}</div>` : ''}
-          ${approved.length || presenterRef
-            ? `<div class="scene-gallery" role="group" aria-label="Approved reference images for this scene" data-plan-drop="${scene.id}">
-                ${presenterRef ? `<div class="scene-gallery-item presenter-ref" title="${esc(presenterRefLabel)} — identity reference sent first to the video agent">
-                    <span class="scene-gallery-num">P</span>
-                    <img src="${esc(presenterRef.image)}" alt="${esc(presenterRefLabel)}" loading="lazy" />
-                    <span class="scene-gallery-label">${esc(presenterRefLabel)}</span>
-                  </div>` : ''}
-                ${approved.map((i) => {
-                  const selected = i === photoIndex;
-                  const pos = approved.indexOf(i);
-                  return `<div class="scene-gallery-cell ${selected ? 'selected' : ''}" data-plan-photo-drop="${scene.id}:${i}">
-                    <button type="button" class="scene-gallery-item approved ${selected ? 'selected' : ''}" draggable="true" data-plan-drag="${scene.id}:${i}" data-scene-photo-pick="${scene.id}" data-photo-index="${i}" aria-pressed="${selected}" title="${esc(propertyPhotoTitle(i))} — position ${pos + 1} of ${approved.length}; tap to make the first reference or drag to reorder">
-                      <span class="scene-gallery-num">${selected ? '★' : pos + 1}</span>
-                      <img src="${esc(photos[i])}" alt="${esc(propertyPhotoTitle(i))}" loading="lazy" />
-                      <span class="scene-gallery-label">${esc(propertyPhotoTitle(i))}</span>
-                    </button>
-                    <div class="scene-gallery-move" role="group" aria-label="Reorder ${esc(propertyPhotoTitle(i))}">
-                      <button type="button" class="scene-gallery-move-btn" data-scene-photo-shift="${scene.id}:${i}:left" ${pos === 0 ? 'disabled' : ''} title="Move earlier" aria-label="Move ${esc(propertyPhotoTitle(i))} earlier">${icon('left')}</button>
-                      <button type="button" class="scene-gallery-move-btn" data-scene-photo-shift="${scene.id}:${i}:right" ${pos === approved.length - 1 ? 'disabled' : ''} title="Move later" aria-label="Move ${esc(propertyPhotoTitle(i))} later">${icon('right')}</button>
-                    </div>
-                  </div>`;
-                }).join('')}
-              </div>`
-            : `<div class="callout warn" style="font-size:11.5px">${icon('image')} No approved images for this scene yet. Assign images in the scene plan above.</div>`}
-        </div>
-        <div class="scene-tools">
-          <label class="field">
-            <span class="label">Script AI for this scene</span>
-            <input class="input mono" list="script-model-options" data-scene-field="model" data-scene-id="${scene.id}" value="${esc(scene.model || settings.scriptModel || config?.models?.script?.model || '')}" placeholder="${esc(config?.models?.script?.model || 'anthropic/claude-sonnet-5')}" />
-          </label>
-        </div>
-        <label class="field full">
-          <span class="label">Important details <span class="tiny faint">— must appear in every sub-clip of this scene</span></span>
-          <textarea class="textarea" rows="2" data-scene-field="important" data-scene-id="${scene.id}" placeholder="White shaker cabinets; stone island; north-facing window…">${esc(scene.important || '')}</textarea>
-        </label>
-        <label class="field full">
-          <span class="label">Negative prompt <span class="tiny faint">— elements the video agent must avoid</span></span>
-          <textarea class="textarea mono" rows="2" data-scene-field="negatives" data-scene-id="${scene.id}" placeholder="No invented furniture, no people, no text…">${esc(sceneNegatives(scene))}</textarea>
-        </label>
-        <div class="scene-tools">
-          <label class="field">
-            <span class="label">Camera move <span class="tiny faint">— one stabilized motion per sub-clip</span></span>
-            <input class="input" value="${esc(scene.camera || '')}" data-scene-field="camera" data-scene-id="${scene.id}" placeholder="slow forward glide" />
-          </label>
-          <div class="field">
-            <span class="label">Sub-clip pacing</span>
-            <div class="locked-field" title="Every anchor-paired sub-clip is locked to 5–8 whole seconds">
-              ${icon('lock')} <span class="mono">${SUB_CLIP_MIN_SECONDS}–${SUB_CLIP_MAX_SECONDS}s per sub-clip</span>
-              <span class="tiny faint">${firstTiming.presenter ? `${firstTiming.lead}s lead · ${firstTiming.tail}s tail inside clip` : 'whole-second clip'}</span>
-            </div>
-          </div>
-        </div>
-        ${scene.timestamp || scene.direction
-          ? `<label class="field full">
-              <span class="label">Directorial beat <span class="tiny faint">— camera path, visual action${scene.timestamp ? ` for ${esc(scene.timestamp)}` : ''}</span></span>
-              <textarea class="textarea" rows="2" data-scene-field="direction" data-scene-id="${scene.id}" placeholder="Anchor frame on the arrival category; slow pan into the next category…">${esc(scene.direction || '')}</textarea>
-            </label>`
-          : ''}
-        <div class="subclip-section">
-          <div class="between wrap" style="gap:8px;align-items:flex-start">
-            <div>
-              <h4 class="subclip-section-title">Sub-clips <span class="tiny faint">— sequential anchor pairs (${SUB_CLIP_MIN_SECONDS}–${SUB_CLIP_MAX_SECONDS}s each)</span></h4>
-              <p class="tiny muted" style="margin:2px 0 0">Each sub-clip owns its START/END images, duration, visual write-up and narration. A 1-image scene is one hold clip; 2 images = one pair; 3 images = two pairs (img1→img2, img2→img3).</p>
-            </div>
-          </div>
-          <div class="subclip-list">
-            ${subs.map((sub, k) => {
-              const entry = entries.find((e) => e.id === sub.id) || sceneEntries[k];
-              const flatIndex = entry ? entry.flatIndex : k;
-              const flatTotal = entry ? entry.flatTotal : subs.length;
-              const writingNow = state.generatingScript && (
-                state.writingSubclip ? state.writingSubclip === sub.id : state.writingClip === flatIndex + 1
-              );
-              const queued = state.generatingScript && !writingNow && !String(sub.narration || '').trim();
-              const badge = subclipWordBadge(scene, sub);
-              const refs = subclipAnchorRefs(scene, sub);
-              const startIdx = anchorIndex(sub.startPhotoIndex);
-              const endIdx = anchorIndex(sub.endPhotoIndex);
-              const startPhoto = startIdx != null ? photos[startIdx] : null;
-              const endPhoto = endIdx != null ? photos[endIdx] : null;
-              const optionList = [...new Set([
-                ...approved,
-                ...[startIdx, endIdx].filter((i) => i != null && i >= 0 && photos[i]),
-              ])];
-              const subPresenter = subclipIsPresenter(scene, sub);
-              return `<section class="subclip-card${writingNow ? ' is-writing' : ''}" data-subclip-card="${sub.id}" data-scene-id="${scene.id}">
-                <div class="subclip-head">
-                  <span class="subclip-index">${k + 1}</span>
-                  <span class="tiny muted">Sub-clip ${k + 1} of ${subs.length}</span>
-                  ${clipBadgeHtml(flatIndex, flatTotal)}
-                  ${writingNow
-                    ? `<span class="chip clip-seq-chip" data-subclip-writing="${sub.id}">${icon('sparkles')} Writing sub-clip ${flatIndex + 1} of ${flatTotal}…</span>`
-                    : queued
-                      ? `<span class="chip clip-seq-chip" data-subclip-queued="${sub.id}">${icon('clock')} Queued · ${flatIndex + 1} of ${flatTotal}</span>`
-                      : ''}
-                  <span class="sub-anchor-label truncate" title="${esc(subclipAnchorPair(scene, sub))}">${esc(refs.start || 'No start')} → ${esc(refs.end || 'No end')}</span>
-                  <span class="spacer"></span>
-                  <button class="btn btn-sm" data-copy-subclip="${sub.id}" title="Copy this sub-clip’s narration and visual direction">${icon('copy')} Copy</button>
-                  <button class="btn btn-sm" data-regenerate-subclip="${sub.id}" ${state.generatingScript ? 'disabled' : ''} title="Deletes this sub-clip’s old script first, then writes a fresh one from its START/END anchors and scene context — other sub-clips are untouched">${icon('refresh')} Regenerate sub-clip</button>
-                </div>
-                <div class="subclip-anchors">
-                  <div class="subclip-anchor">
-                    <span class="label">Start image</span>
-                    <div class="subclip-anchor-row">
-                      <div class="subclip-anchor-thumb">${startPhoto ? `<img src="${esc(startPhoto)}" alt="${esc(refs.start || 'Start anchor')}" loading="lazy" />` : icon('image')}</div>
-                      <select class="select select-sm" data-sub-field="startPhotoIndex" data-sub-id="${sub.id}" data-scene-id="${scene.id}" aria-label="Start image for sub-clip ${k + 1}" ${optionList.length ? '' : 'disabled'}>
-                        ${optionList.length
-                          ? optionList.map((i) => `<option value="${i}" ${anchorIndex(sub.startPhotoIndex) === i ? 'selected' : ''}>${esc(propertyPhotoTitle(i))}</option>`).join('')
-                          : '<option value="">No approved images</option>'}
-                      </select>
-                    </div>
-                  </div>
-                  <span class="subclip-arrow" aria-hidden="true">→</span>
-                  <div class="subclip-anchor">
-                    <span class="label">End image</span>
-                    <div class="subclip-anchor-row">
-                      <div class="subclip-anchor-thumb">${endPhoto ? `<img src="${esc(endPhoto)}" alt="${esc(refs.end || 'End anchor')}" loading="lazy" />` : icon('image')}</div>
-                      <select class="select select-sm" data-sub-field="endPhotoIndex" data-sub-id="${sub.id}" data-scene-id="${scene.id}" aria-label="End image for sub-clip ${k + 1}" ${optionList.length ? '' : 'disabled'}>
-                        ${optionList.length
-                          ? optionList.map((i) => `<option value="${i}" ${anchorIndex(sub.endPhotoIndex) === i ? 'selected' : ''}>${esc(propertyPhotoTitle(i))}</option>`).join('')
-                          : '<option value="">No approved images</option>'}
-                      </select>
-                    </div>
-                  </div>
-                  <label class="field subclip-duration-field">
-                    <span class="label">Duration</span>
-                    <div class="subclip-duration-input">
-                      <input class="input input-sm" type="number" min="${SUB_CLIP_MIN_SECONDS}" max="${SUB_CLIP_MAX_SECONDS}" step="1" value="${esc(wholeSubclipSeconds(sub.duration ?? scene.duration ?? settings.duration, settings.duration))}" data-sub-field="duration" data-sub-id="${sub.id}" data-scene-id="${scene.id}" aria-label="Sub-clip duration in seconds" />
-                      <span class="tiny faint">s</span>
-                    </div>
-                  </label>
-                </div>
-                <div class="subclip-body">
-                  <label class="field full">
-                    <span class="label">Visual write-up <span class="tiny faint">— brief, focused strictly on the START → END transition</span></span>
-                    <textarea class="textarea" rows="2" data-sub-field="visualPrompt" data-sub-id="${sub.id}" data-scene-id="${scene.id}" placeholder="${esc(startIdx === endIdx ? 'Hold on the anchor image; subtle breathing movement only…' : 'Slow forward glide from the start view into the end view, keeping geometry and light unchanged…')}">${esc(sub.visualPrompt || '')}</textarea>
-                  </label>
-                  <label class="field full">
-                    <span class="label">Narration <span class="words ${badge.over ? 'warn' : ''}" data-sub-words="${sub.id}">${esc(badge.text)}</span></span>
-                    <textarea class="textarea" rows="3" data-sub-field="narration" data-sub-id="${sub.id}" data-scene-id="${scene.id}" placeholder="${subPresenter ? 'What the presenter says in this sub-clip, closing as the camera lands on the end image…' : 'Short voiceover line timed to close as the camera lands on the end image…'}">${esc(sub.narration || '')}</textarea>
-                  </label>
-                </div>
-                <details class="video-agent-prompt">
-                  <summary>${icon('sparkles')} Full prompt sent to the video agent for this sub-clip</summary>
-                  <textarea class="textarea mono" rows="6" readonly data-video-prompt="${sub.id}">${esc(videoPromptFor(scene, sub))}</textarea>
-                  <span class="hint">Includes only this sub-clip’s START/END anchors${subPresenter ? ' + presenter portrait' : ''}, one stabilized motion, spatial lock, presenter ${subPresenter ? 'integrity, ' : ''}5–8s timing, continuity hand-off and negative constraints.</span>
-                </details>
-              </section>`;
-            }).join('') || `<div class="callout warn" style="font-size:11.5px">${icon('image')} Approve at least one reference image to create sub-clips.</div>`}
-          </div>
-        </div>
-      </div>
-    </article>`;
-  }
-
-  function stepVoice() {
+function stepVoice() {
     const entries = allSubclips();
     const presenterMode = presenterVisibilityOn() && project.script.settings.presenterMode !== false;
     const ready = entries.filter((e) => project.audio[e.id]?.url).length;
@@ -4612,6 +4147,44 @@ export default async function render(root, params) {
       if (!Number.isInteger(index) || index < 0) return;
       const input = root.querySelector(`[data-image-label-custom="${index}"]`);
       await saveImageCategory(input?.value || propertyPhotoLabel(index), { applyToIndex: index });
+      return;
+    }
+
+    const moveImageBtn = e.target.closest('[data-move-image]');
+    if (moveImageBtn) {
+      const photoIndex = Number(moveImageBtn.dataset.moveImage);
+      const direction = moveImageBtn.dataset.direction;
+      // Swap this image with its neighbor in the user-defined order.
+      const currentOrder = project.script.settings.imageOrder || [];
+      const idx = currentOrder.indexOf(photoIndex);
+      if (idx < 0) return;
+      let targetIdx;
+      if (direction === 'up') targetIdx = idx > 0 ? idx - 1 : idx;
+      else targetIdx = idx < currentOrder.length - 1 ? idx + 1 : idx;
+      if (targetIdx === idx) return; // nothing to move
+      [currentOrder[idx], currentOrder[targetIdx]] = [currentOrder[targetIdx], currentOrder[idx]];
+      project.script.settings.imageOrder = currentOrder;
+      await save();
+      paintStepBodyOnly();
+      toast(`Image ${photoIndex + 1} moved to ${direction === 'up' ? 'previous' : 'next'} position in image order.`, 'ok');
+      return;
+    }
+
+    const moveCategoryBtn = e.target.closest('[data-move-category]');
+    if (moveCategoryBtn) {
+      const label = moveCategoryBtn.dataset.moveCategory;
+      const direction = moveCategoryBtn.dataset.direction;
+      const currentGroups = categoryGroupsOrdered();
+      const labels = currentGroups.map(([l]) => l);
+      const from = labels.indexOf(label);
+      if (from < 0) return;
+      const to = direction === 'up' ? from - 1 : from + 1;
+      if (to < 0 || to >= labels.length) return;
+      [labels[from], labels[to]] = [labels[to], labels[from]];
+      project.script.settings.categoryOrder = labels;
+      await save();
+      paintStepBodyOnly();
+      toast(`Category "${label}" moved ${direction === 'up' ? 'up' : 'down'}.`, 'ok');
       return;
     }
 

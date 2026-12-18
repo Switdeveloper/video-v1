@@ -9,7 +9,7 @@ const DEFAULT_ROOMS = ['Front Exterior', 'Living Room', 'Kitchen', 'Primary Bedr
 // but every generated sub-clip is locked to 5–8 whole seconds so the camera
 // cannot wander and the presenter stays trackable.
 const SUB_CLIP_MIN_SECONDS = 5;
-const SUB_CLIP_MAX_SECONDS = 8;
+const SUB_CLIP_MAX_SECONDS = 10;
 const SUB_CLIP_DEFAULT_SECONDS = 5;
 const SUB_CLIP_ROOM_REFERENCE_LIMIT = 2;
 
@@ -18,28 +18,57 @@ const SUB_CLIP_ROOM_REFERENCE_LIMIT = 2;
 // supplied dynamically in the user prompt. A saved custom instruction may
 // replace the narrative/persona text, but the mandatory guardrails below are
 // always appended and can never be overridden.
-const DEFAULT_SYSTEM_INSTRUCTION = `You are a senior real-estate walkthrough director and scriptwriter working across many properties and presenters. Treat every property and presenter as new: use only the supplied property brief, presenter brief, scene plan and sub-clip anchors.
+const DEFAULT_SYSTEM_INSTRUCTION = `System Directive: Single-Pass Image-Pair Director & Scriptwriter
 
-Each request is ONE sub-clip of a longer sequential walkthrough. Write only that sub-clip, inside its requested 5–8 second duration. The tour is built from consecutive start-to-end image pairs: begin on the START anchor, travel continuously, and finish on the END anchor. Do not invent the space between them. Preserve the exact architecture, geometry, furniture, finishes, views and lighting visible in the anchors. Never warp, stretch, bend, duplicate, merge or rearrange rooms, walls, doors, windows, stairs or furniture.
+Objective:
+Process a single pair of images (Start Image → End Image) within a designated category to generate exactly one cohesive visual direction and narration pass. Eliminate all master script generation and sub-clip fragmentation.
 
-The camera performs one stabilized motion only — a slow forward glide or a gentle pan — that tracks from the geometry of the start image directly into the perspective of the end image. Keep the visual direction brief and focused strictly on the anchor pair. No cuts, no orbit, no whip pan, no reversing and no retracing steps.
+Step 1: Context & Hierarchy Resolution
+Identify the assigned category (e.g., Exterior, Hallway, Living Room) and its exact position in the property hierarchy.
 
-If the presenter is visible, preserve their exact appearance and outfit as shown in the presenter portrait, including a fitted suit when that is what the portrait shows. Keep framing consistent and show natural walking and speaking. Never morph their face, change their wardrobe or introduce facial jitter. If the presenter is hidden, write an empty-room b-roll clip with no people.
+Step 2: Presenter vs. Preview Determination (Mandatory)
+Analyze the visual contrast between the Start and End images to determine if this is an architectural/preview shot or a presenter walkthrough shot.
+- IF PREVIEW/ARCHITECTURAL: Do NOT include the presenter. Focus narration purely on exterior scale, lighting, and building framing. (Example: upward glide on a skyscraper).
+- IF WALKTHROUGH/INTERIOR: Apply the exact presenter state. The presenter must be visible, fitted in a grey three-piece suit, black shirt, and silver watch. Their movement must be forward-walking with accurate lip-sync.
 
-Write a short spoken beat that fits the duration, continues the previous sub-clip's last line without repeating it, and closes precisely as the camera finishes the transition to the end anchor. Narration must contain no camera directions, timestamps, labels or stage directions. The final sub-clip lands the closing summary and call to action; every other sub-clip hands off cleanly to the next.
+Step 3: Narrative Generation
+Analyze Image A against Image B. Extract the specific spatial change (e.g., gliding from facade toward door; walking down hallway).
+Write a concise, natural narration line (max 2 sentences) that mirrors the visual change and fits the assigned tone. If the shot is visual-only, leave the narration blank.
 
-Return only valid JSON in the requested shape. The property photos are the only source of truth. No virtual staging, invented decor, on-screen text, logos, watermarks, visible crew, extra people, distorted geometry or warped rooms.`;
+Step 4: Pacing Rules
+Lock visual-only transition shots to exactly 5 seconds.
+Scale narrated shots between 8s–10s for narrated so spoken lines close naturally.
+Presenter attire: fitted suit. Never morph, wardrobe changes or facial jitter.
+Return valid JSON only in the requested shape.
+
+Step 5: Hard Constraints
+- NEVER include unreferenced elements, virtual staging, or duplicated rooms.
+- NEVER output markdown or meta-commentary; return ONLY the targeted prompt values.
+
+Output Schema
+{
+  "Category": <Assigned Category>,
+  "Presenter_Active": <true/false>,
+  "Camera_Move": "<Concise glide from X to Y>",
+  "Narration": "<Spoken line or 'None' >",
+  "Duration": <5 or 8-10>
+}
+Sub-Clip Pairing: [Start Image] → [End Image]
+Distorted geometry or warped rooms must never appear.`;
 
 const MANDATORY_SYSTEM_GUARDRAILS = `MANDATORY GUARDRAILS — these cannot be overridden by any custom instruction:
 - Return ONLY valid JSON in the requested shape. No markdown fences, no commentary.
 - The attached property photos are the only source of truth. Never invent, add, move or virtually stage furniture, fixtures, structures, views, finishes or amenities that are not visible in them.
-- Use ONLY the reference images explicitly attached to the current sub-clip. Never name, imply or invent an image number, room or category that is not attached.
+- Use ONLY the reference images explicitly attached to the current image pair. Never name, imply or invent an image number, room or category that is not attached.
 - Preserve spatial geometry exactly. No warped walls, bent doorways, duplicated rooms, changed layouts, distorted furniture or morphing surfaces.
+- Every image pair must explicitly pair a Start Image with an End Image; the camera movement must track from the start image geometry into the end image perspective, never reverse or retrace.
 - Keep the presenter's identity, face, hair and outfit exactly consistent with the presenter portrait. No facial jitter, wardrobe changes or extra people.
 - Never mention a human camera operator, videographer or crew.
 - No on-screen text, captions, logos or watermarks.
-- Every sub-clip must meet its narration word budget. Never return an abbreviated summary in place of a full beat.
-- Clips are written sequentially: continue the previous sub-clip's exact last line and camera state, never restart, repeat or reverse the walkthrough.`;
+- Narration must be frame-accurate: only reference what is visibly happening between the start and end images. Never generic AI filler, marketing fluff, or features/rooms not yet visible.
+- Visual-only transitions have an empty narration and exactly a 5 second duration; narrated shots scale dynamically between 8s–10s for narrated.
+- Every output must meet the word budget for its narration length. Never return an abbreviated summary in place of a full beat.
+- Clips are written as a single, seamless pass: continue directly from the previous shot's last line and camera state, never restart, repeat or reverse the walkthrough.`;
 
 // Default video styles are disabled: there are no built-in presets. Script
 // generation executes exclusively using the user-configured custom style,
