@@ -582,6 +582,10 @@ const ICONS = {
   zap: '<path d="M13 2 4 14h6l-1 8 9-12h-6z"/>',
   star: '<path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2l1.1-6.2L3 9.6l6.2-.9z"/>',
   dot: '<circle cx="12" cy="12" r="3"/>',
+  chevron-up: '<path d="m6 14 6-6 6 6"/>',
+  chevron-down: '<path d="m6 10 6 6 6-6"/>',
+  chevron-left: '<path d="m14 14l-6-6l6-6"/>',
+  chevron-right: '<path d="m14 10l-6 6l6 6"/>',
   music: '<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>',
   globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.5 4 5.7 4 9s-1.5 6.5-4 9c-2.5-2.5-4-5.7-4-9s1.5-6.5 4-9z"/>',
 };

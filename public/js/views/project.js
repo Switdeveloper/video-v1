@@ -3231,8 +3231,10 @@ export default async function render(root, params) {
                 ${items.map(({ index, src }, pos) => `<div class="category-thumb" data-photo-plan-item="${index}">
                   <div class="category-thumb-media"><img src="${esc(src)}" alt="Property image ${index + 1}" loading="lazy" /><span class="category-thumb-num">${index + 1}</span></div>
                   <div class="thumb-move-controls" style="margin:4px 0; text-align:center; display:flex; gap:4px; justify-content:center;">
-                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="up" ${pos === 0 ? 'disabled' : ''} title="Move up">$\leq$</button>
-                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="down" ${pos === items.length - 1 ? 'disabled' : ''} title="Move down">$\Rightarrow$</button>
+                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="left" ${pos === 0 ? 'disabled' : ''} title="Move left">${icon('chevron-left')}</button>
+                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="right" ${pos === items.length - 1 ? 'disabled' : ''} title="Move right">${icon('chevron-right')}</button>
+                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="up" ${pos === 0 ? 'disabled' : ''} title="Move up">${icon('chevron-up')}</button>
+                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="down" ${pos === items.length - 1 ? 'disabled' : ''} title="Move down">${icon('chevron-down')}</button>
                   </div>
                   <select class="select select-sm" data-image-label-select="${index}" aria-label="Category for image ${index + 1}">
                     ${ROOM_LABELS.map((opt) => `<option value="${esc(opt)}" ${opt === propertyPhotoLabel(index) ? 'selected' : ''}>${esc(opt)}</option>`).join('')}
@@ -4163,14 +4165,14 @@ function stepVoice() {
       const idx = currentOrder.indexOf(photoIndex);
       if (idx < 0) return;
       let targetIdx;
-      if (direction === 'up') targetIdx = idx > 0 ? idx - 1 : idx;
+      if (direction === 'left' || direction === 'up') targetIdx = idx > 0 ? idx - 1 : idx;
       else targetIdx = idx < currentOrder.length - 1 ? idx + 1 : idx;
       if (targetIdx === idx) return; // nothing to move
       [currentOrder[idx], currentOrder[targetIdx]] = [currentOrder[targetIdx], currentOrder[idx]];
       project.script.settings.imageOrder = currentOrder;
       await save();
       paintStepBodyOnly();
-      toast(`Image ${photoIndex + 1} moved to ${direction === 'up' ? 'previous' : 'next'} position in image order.`, 'ok');
+      toast(`Image ${photoIndex + 1} moved to ${direction === 'left' || direction === 'up' ? 'previous' : 'next'} position in image order.`, 'ok');
       return;
     }
 
