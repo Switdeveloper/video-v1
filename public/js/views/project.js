@@ -3191,6 +3191,10 @@ export default async function render(root, params) {
     }
     
     const photos = property?.photos || [];
+    // Initialize per-image ordering so users can rearrange images within categories
+    if (!project.script.settings.imageOrder || !Array.isArray(project.script.settings.imageOrder)) {
+      project.script.settings.imageOrder = Array.from({ length: photos.length }, (_, i) => i);
+    }
     const groups = photos.length ? categoryGroupsOrdered() : [];
 
     let categoryArrangementHtml = '';
