@@ -960,6 +960,38 @@ test('system instruction resolves default/custom from request and shared setting
       script.DEFAULT_SYSTEM_INSTRUCTION,
       'explicit default mode overrides the saved custom instruction',
     );
+
+    // System Prompt Manager: the selected saved prompt in the shared library
+    // overrides the built-in instruction even when no custom text is sent in
+    // the request, while an explicit request custom prompt still wins.
+    store.putRecord('settings', {
+      id: 'app',
+      systemInstructionMode: 'custom',
+      systemPromptId: 'prompt-manager-b',
+      systemPrompts: [
+        { id: 'prompt-manager-a', name: 'First prompt', prompt: 'FIRST SAVED PROMPT.' },
+        { id: 'prompt-manager-b', name: 'Selected prompt', prompt: 'SELECTED SAVED PROMPT — lead with warm light.' },
+      ],
+      systemInstructionCustom: '',
+    });
+    assert.equal(
+      script.resolveSystemInstruction({}).text,
+      'SELECTED SAVED PROMPT — lead with warm light.',
+      'selected prompt from the shared library overrides the default',
+    );
+    assert.equal(
+      script.resolveSystemInstruction({
+        systemInstructionMode: 'custom',
+        systemInstructionCustom: 'REQUEST OVERRIDE — move slowly.',
+      }).text,
+      'REQUEST OVERRIDE — move slowly.',
+      'explicit request custom text takes precedence over the saved prompt',
+    );
+    assert.equal(
+      script.resolveSystemInstruction({ systemInstructionMode: 'default' }).mode,
+      'default',
+      'default mode still bypasses saved custom prompts',
+    );
     store.deleteRecord('settings', 'app');
 
     const indexedPlan = IMAGE_PLAN.map((photo, index) => ({ ...photo, index }));

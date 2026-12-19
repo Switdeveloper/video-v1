@@ -598,6 +598,19 @@ function subclipSpeechSeconds(entry = {}, fallback = SUB_CLIP_DEFAULT_SECONDS) {
   return Math.max(2, Math.round((clip - appliedLead - appliedTail) * 10) / 10);
 }
 
+function savedSystemInstructionText(saved = {}, customOverride) {
+  if (customOverride !== undefined && customOverride !== null) {
+    return clean(customOverride, 8000);
+  }
+  const selectedId = String(saved.systemPromptId || '').trim();
+  if (selectedId && Array.isArray(saved.systemPrompts)) {
+    const selected = saved.systemPrompts.find((item) => item && String(item.id || '').trim() === selectedId);
+    const prompt = clean(selected?.prompt ?? selected?.text, 8000);
+    if (prompt) return prompt;
+  }
+  return clean(saved.systemInstructionCustom, 8000);
+}
+
 function resolveSystemInstruction(options = {}) {
   const saved = (() => {
     try {
@@ -609,7 +622,7 @@ function resolveSystemInstruction(options = {}) {
   const mode = String(options.systemInstructionMode || saved.systemInstructionMode || 'default').toLowerCase() === 'custom'
     ? 'custom'
     : 'default';
-  const custom = clean(options.systemInstructionCustom ?? saved.systemInstructionCustom, 8000);
+  const custom = savedSystemInstructionText(saved, options.systemInstructionCustom);
   if (mode === 'custom' && custom) return { mode: 'custom', text: custom };
   return { mode: 'default', text: DEFAULT_SYSTEM_INSTRUCTION };
 }

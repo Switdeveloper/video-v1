@@ -117,6 +117,41 @@ function normaliseCustomCategories(raw) {
   }
   return out;
 }
+
+const SYSTEM_PROMPT_MAX_LENGTH = 8000;
+const SYSTEM_PROMPT_NAME_MAX_LENGTH = 80;
+
+function cleanSystemPromptText(value) {
+  return String(value == null ? '' : value).trim().slice(0, SYSTEM_PROMPT_MAX_LENGTH);
+}
+
+function cleanSystemPromptName(value) {
+  return String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, SYSTEM_PROMPT_NAME_MAX_LENGTH);
+}
+
+// Saved custom system prompts are shared workspace settings (like custom
+// styles/categories). A legacy single custom instruction is migrated into a
+// saved prompt so it stays editable and selectable in the manager.
+function normaliseSystemPrompts(raw, legacyText = '') {
+  const seenIds = new Set();
+  const out = [];
+  for (const item of Array.isArray(raw) ? raw : []) {
+    const id = String(item?.id || '').trim().slice(0, 120);
+    const name = cleanSystemPromptName(item?.name);
+    const prompt = cleanSystemPromptText(item?.prompt ?? item?.text);
+    if (!id || !name || !prompt || seenIds.has(id)) continue;
+    seenIds.add(id);
+    out.push({ id, name, prompt });
+  }
+  const legacy = cleanSystemPromptText(legacyText);
+  if (legacy && !out.some((item) => item.prompt === legacy)) {
+    let id = 'saved-custom';
+    let n = 2;
+    while (seenIds.has(id)) id = `saved-custom-${n++}`;
+    out.push({ id, name: 'Custom prompt', prompt: legacy });
+  }
+  return out;
+}
 // Canonical walkthrough order for fresh scene plans: establish outside, move
 // through the shared living spaces, then private rooms and finally outdoor living.
 const WALKTHROUGH_ORDER = [
@@ -299,6 +334,11 @@ export default async function render(root, params) {
   project.script.settings.instructionCustom = project.script.settings.instructionCustom || '';
   // Video Settings section: optional plan overrides, selected OpenRouter
   // model and render resolution. Blank optional fields fall back to defaults.
+  const rawSceneCount = project.script.settings.sceneCount;
+  project.script.settings.sceneCount =
+    rawSceneCount == null || rawSceneCount === '' || !Number.isFinite(Number(rawSceneCount))
+      ? null
+      : clamp(Math.round(Number(rawSceneCount)), 1, 12);
   project.script.settings.imagesPerScene = optionalWholeNumber(
     project.script.settings.imagesPerScene,
     1,
@@ -310,13 +350,23 @@ export default async function render(root, params) {
     TOTAL_DURATION_MAX
   );
   project.script.settings.scriptModel = String(project.script.settings.scriptModel || '').trim();
-  // System instruction: built-in default or a shared custom override. The
-  // shared workspace setting wins (like custom categories/styles) so switching
-  // it in one project applies to every project; mandatory guardrails are always
-  // appended by the server.
-  project.script.settings.systemInstructionMode =
-    prefs.systemInstructionMode === 'custom' ? 'custom' : 'default';
-  project.script.settings.systemInstructionCustom = String(prefs.systemInstructionCustom || '');
+  // System Prompt Manager: shared saved custom prompts and the selected one.
+  // The selected prompt overrides the built-in instruction for every OpenRouter
+  // request; mandatory guardrails are always appended by the server.
+  const promptLibrary = normaliseSystemPrompts(prefs.systemPrompts, prefs.systemInstructionCustom);
+  let selectedPrompt = null;
+  if (prefs.systemInstructionMode === 'custom') {
+    const requestedPromptId = String(prefs.systemPromptId || '').trim();
+    selectedPrompt = promptLibrary.find((item) => item.id === requestedPromptId) || null;
+    if (!selectedPrompt) {
+      const legacyText = cleanSystemPromptText(prefs.systemInstructionCustom);
+      selectedPrompt = promptLibrary.find((item) => item.prompt === legacyText) || promptLibrary[0] || null;
+    }
+  }
+  project.script.settings.systemPrompts = promptLibrary;
+  project.script.settings.systemPromptId = selectedPrompt ? selectedPrompt.id : '';
+  project.script.settings.systemInstructionMode = selectedPrompt ? 'custom' : 'default';
+  project.script.settings.systemInstructionCustom = selectedPrompt ? selectedPrompt.prompt : '';
   // Sub-clip durations are whole seconds locked to the 5–8s anchor-pair window.
   project.script.settings.duration = wholeSubclipSeconds(project.script.settings.duration, SUB_CLIP_DEFAULT_SECONDS);
   project.script.scenes.forEach((scene) => {
@@ -371,6 +421,10 @@ export default async function render(root, params) {
     scriptStatus: '',
     systemInstructionTimer: null,
     systemInstructionDraft: String(project.script.settings.systemInstructionCustom || ''),
+    showSystemPromptForm: false,
+    editingSystemPromptId: null,
+    systemPromptName: '',
+    systemPromptDraft: '',
   };
 
   project.imageAnalysis = project.imageAnalysis && typeof project.imageAnalysis === 'object' ? project.imageAnalysis : null;
@@ -1174,7 +1228,9 @@ export default async function render(root, params) {
     const settings = project.script.settings || {};
     const builtin = config?.models?.script?.systemInstruction?.default || DEFAULT_SYSTEM_INSTRUCTION_FALLBACK;
     const guardrails = config?.models?.script?.systemInstruction?.guardrails || MANDATORY_GUARDRAILS_FALLBACK;
-    const custom = String(settings.systemInstructionCustom || '').trim();
+    const prompts = Array.isArray(settings.systemPrompts) ? settings.systemPrompts : [];
+    const selectedPrompt = prompts.find((item) => item && item.id === settings.systemPromptId) || null;
+    const custom = String(settings.systemInstructionCustom || selectedPrompt?.prompt || '').trim();
     const mode = settings.systemInstructionMode === 'custom' ? 'custom' : 'default';
     const usingCustom = mode === 'custom' && Boolean(custom);
     return {
@@ -1183,6 +1239,8 @@ export default async function render(root, params) {
       guardrails,
       custom,
       usingCustom,
+      promptName: usingCustom ? String(selectedPrompt?.name || 'Custom prompt') : 'Built-in default',
+      selectedPromptId: usingCustom && selectedPrompt ? selectedPrompt.id : '',
       active: usingCustom ? custom : builtin,
       limits: config?.models?.script?.subclips || {
         minSeconds: SUB_CLIP_MIN_SECONDS,
@@ -2889,7 +2947,14 @@ export default async function render(root, params) {
     const property = currentProperty();
     const photos = property?.photos || [];
     ensureImageAnalysisRows(photos);
-    const total = clamp(Number(count) || Number(project.script.settings.sceneCount) || 6, 1, 12);
+    const requestedCount = count == null || count === '' ? null : Number(count);
+    const total = clamp(
+      Number.isFinite(requestedCount) && requestedCount > 0
+        ? Math.round(requestedCount)
+        : effectiveSceneCount(photos),
+      1,
+      12
+    );
     const secs = wholeSubclipSeconds(duration || project.script.settings.duration, SUB_CLIP_DEFAULT_SECONDS);
     const existing = scenes();
     const labelsFor = photos.map((_, index) => propertyPhotoLabel(index));
@@ -3045,7 +3110,9 @@ export default async function render(root, params) {
     });
 
     project.script.scenes = next;
-    project.script.settings.sceneCount = total;
+    // Keep Number of Scenes blank when it is in automatic mode so the count
+    // keeps deriving from total images ÷ images per scene.
+    if (!isAutoSceneCount()) project.script.settings.sceneCount = total;
     project.script.settings.duration = secs;
     return next;
   }
@@ -3054,7 +3121,7 @@ export default async function render(root, params) {
     const property = currentProperty();
     const photos = property?.photos || [];
     const timestamped = (project.script.settings.videoStyle || '') === 'timestamped';
-    const desired = timestamped ? 4 : clamp(Number(project.script.settings.sceneCount) || 6, 1, 12);
+    const desired = timestamped ? 4 : effectiveSceneCount(photos);
     const list = scenes();
     const needs = force
       || !list.length
@@ -3225,9 +3292,126 @@ export default async function render(root, params) {
     return order;
   }
 
+  function isAutoSceneCount() {
+    const raw = project.script.settings?.sceneCount;
+    return raw == null || raw === '' || !Number.isFinite(Number(raw)) || Number(raw) <= 0;
+  }
+
+  // Effective scene count: an explicit Number of Scenes wins. When it is
+  // blank, derive the scene count by dividing the total reference images by
+  // Number of Images per Scene (ceiling so every image fits), clamped to the
+  // pipeline's 1–12 scene range.
+  function effectiveSceneCount(photos = currentProperty()?.photos || []) {
+    if (!isAutoSceneCount()) {
+      return clamp(Math.round(Number(project.script.settings.sceneCount)), 1, 12);
+    }
+    const pairMode = Number(project.script.settings?.imagesPerScene);
+    const imageCount = Array.isArray(photos) ? photos.length : 0;
+    if (imageCount > 0 && Number.isFinite(pairMode) && pairMode > 0) {
+      return clamp(Math.ceil(imageCount / Math.max(1, Math.round(pairMode))), 1, 12);
+    }
+    return 6;
+  }
+
+  async function persistSystemPromptState(prompts, selectedId = '') {
+    const cleanList = normaliseSystemPrompts(prompts);
+    const chosen = cleanList.find((item) => item.id === String(selectedId || '').trim()) || null;
+    const activeText = chosen ? chosen.prompt : '';
+    project.script.settings.systemPrompts = cleanList;
+    project.script.settings.systemPromptId = chosen ? chosen.id : '';
+    project.script.settings.systemInstructionMode = chosen ? 'custom' : 'default';
+    project.script.settings.systemInstructionCustom = activeText;
+    state.systemInstructionDraft = activeText;
+    await save();
+    await saveAppSettings({
+      systemPrompts: cleanList,
+      systemPromptId: chosen ? chosen.id : '',
+      systemInstructionMode: chosen ? 'custom' : 'default',
+      systemInstructionCustom: activeText,
+    });
+  }
+
+  function systemPromptList() {
+    const settings = project.script.settings || {};
+    return normaliseSystemPrompts(settings.systemPrompts, settings.systemInstructionCustom);
+  }
+
+  function systemPromptManagerHtml() {
+    const settings = project.script.settings || {};
+    const sysInfo = systemInstructionInfo();
+    const prompts = systemPromptList();
+    const selectedId = sysInfo.selectedPromptId || '';
+    const editingId = state.editingSystemPromptId || '';
+    const showForm = Boolean(state.showSystemPromptForm || editingId);
+    const editing = editingId ? prompts.find((item) => item.id === editingId) || null : null;
+    const promptRows = prompts.map((item) => {
+      const active = selectedId === item.id;
+      return `<div class="system-prompt-row ${active ? 'active' : ''}" data-system-prompt-row="${esc(item.id)}">
+        <div class="system-prompt-row-head">
+          <div class="flex" style="gap:6px;align-items:center;flex-wrap:wrap">
+            <strong style="font-size:12.5px">${esc(item.name)}</strong>
+            ${active ? '<span class="badge completed">Active override</span>' : ''}
+          </div>
+          <div class="flex" style="gap:6px;flex-wrap:wrap">
+            <button type="button" class="btn btn-sm ${active ? '' : 'btn-accent'}" data-select-system-prompt="${esc(item.id)}" ${active ? 'disabled' : ''}>${active ? `${icon('check')} Selected` : 'Select'}</button>
+            <button type="button" class="btn btn-sm" data-edit-system-prompt="${esc(item.id)}">${icon('edit')} Edit</button>
+            <button type="button" class="btn btn-sm btn-icon btn-danger" data-delete-system-prompt="${esc(item.id)}" title="Delete prompt">${icon('trash')}</button>
+          </div>
+        </div>
+        <p class="system-prompt-preview">${esc(item.prompt)}</p>
+      </div>`;
+    }).join('');
+    return `<div class="card card-pad mt-3 system-prompt-manager" data-system-prompt-manager>
+      <div class="between wrap" style="gap:10px;align-items:flex-start">
+        <div>
+          <h3 style="margin:0;font-size:15px">System Prompt Manager</h3>
+          <p class="small muted" style="margin:4px 0 0">Save, edit and select custom system prompts. The selected prompt overrides the built-in System Instruction before every OpenRouter request; mandatory guardrails are still appended by the server.</p>
+        </div>
+        <button type="button" class="btn btn-sm btn-accent" data-new-system-prompt>${icon('plus')} New prompt</button>
+      </div>
+      <div class="system-prompt-list mt-3">
+        <div class="system-prompt-row ${selectedId ? '' : 'active'}">
+          <div class="system-prompt-row-head">
+            <div class="flex" style="gap:6px;align-items:center;flex-wrap:wrap">
+              <strong style="font-size:12.5px">Built-in default</strong>
+              ${selectedId ? '' : '<span class="badge completed">Active</span>'}
+            </div>
+            <button type="button" class="btn btn-sm ${selectedId ? 'btn-accent' : ''}" data-select-system-prompt="" ${selectedId ? '' : 'disabled'}>${selectedId ? 'Use default' : `${icon('check')} Active`}</button>
+          </div>
+          <p class="system-prompt-preview">${esc(sysInfo.builtin)}</p>
+        </div>
+        ${promptRows}
+        ${prompts.length ? '' : '<p class="tiny muted" style="margin:2px 0 0">No custom prompts saved yet. Choose “New prompt” to create one.</p>'}
+      </div>
+      ${showForm ? `<div class="system-prompt-editor mt-3">
+        <div class="between wrap" style="gap:8px">
+          <strong style="font-size:12.5px">${editing ? `Edit “${esc(editing.name)}”` : 'New custom system prompt'}</strong>
+          <button type="button" class="btn btn-sm" data-cancel-system-prompt>Cancel</button>
+        </div>
+        <div class="config-grid mt-2">
+          <label class="field full">
+            <span class="label">Prompt name</span>
+            <input class="input" data-system-prompt-name maxlength="${SYSTEM_PROMPT_NAME_MAX_LENGTH}" placeholder="e.g. Warm walkthrough host" value="${esc(state.systemPromptName)}" />
+          </label>
+          <label class="field full">
+            <span class="label">Custom system prompt</span>
+            <textarea class="textarea mono" data-system-prompt-draft maxlength="${SYSTEM_PROMPT_MAX_LENGTH}" placeholder="Write the custom system instruction sent to OpenRouter…">${esc(state.systemPromptDraft)}</textarea>
+            <span class="hint">Overrides the default system instruction narrative. Mandatory guardrails are appended automatically by the server and cannot be removed.</span>
+          </label>
+        </div>
+        <div class="flex mt-2" style="gap:8px">
+          <button type="button" class="btn btn-accent" data-save-system-prompt>${icon('check')} ${editing ? 'Save changes' : 'Save & select prompt'}</button>
+        </div>
+      </div>` : ''}
+    </div>`;
+  }
+
   function videoSettingsCard() {
     const settings = project.script.settings || {};
     const presenterOn = presenterVisibilityOn();
+    const photos = currentProperty()?.photos || [];
+    const autoScene = isAutoSceneCount();
+    const effectiveScenes = effectiveSceneCount(photos);
     const models = Array.isArray(state.scriptModels) ? state.scriptModels : [];
     const modelById = new Map();
     for (const model of models) {
@@ -3247,11 +3431,17 @@ export default async function render(root, params) {
       .map(([id, name]) => `<option value="${esc(id)}" ${id === selectedModel ? 'selected' : ''}>${esc(name)}${id === defaultModel ? ' (default)' : ''}</option>`)
       .join('');
     const resolution = RESOLUTION_OPTIONS.includes(settings.resolution) ? settings.resolution : DEFAULT_RESOLUTION;
-    const sceneCount = settings.sceneCount == null || settings.sceneCount === '' ? '' : settings.sceneCount;
+    const sceneCount = autoScene ? '' : settings.sceneCount;
     const clipSeconds = settings.duration == null || settings.duration === '' ? '' : settings.duration;
     const perScene = settings.imagesPerScene == null || settings.imagesPerScene === '' ? '' : settings.imagesPerScene;
     const totalDuration = settings.totalDuration == null || settings.totalDuration === '' ? '' : settings.totalDuration;
-    const computedTotal = (Number(sceneCount) || 6) * (Number(clipSeconds) || SUB_CLIP_DEFAULT_SECONDS);
+    const computedTotal = effectiveScenes * (Number(clipSeconds) || SUB_CLIP_DEFAULT_SECONDS);
+    const imageCount = photos.length;
+    const autoSceneHint = autoScene
+      ? (Number(perScene) > 0
+        ? `Auto: ${imageCount} reference image${imageCount === 1 ? '' : 's'} ÷ ${Number(perScene)} image${Number(perScene) === 1 ? '' : 's'} per scene = ${effectiveScenes} scene${effectiveScenes === 1 ? '' : 's'}.`
+        : `Blank: set Number of Images per Scene to derive the count from the ${imageCount} reference image${imageCount === 1 ? '' : 's'} (fallback 6).`)
+      : 'How many scenes / sub-clips to divide the tour into (1–12).';
     return `<div class="card card-pad video-settings-card">
       <div class="between wrap" style="gap:10px;align-items:flex-start">
         <div>
@@ -3262,13 +3452,13 @@ export default async function render(root, params) {
       <div class="config-grid mt-3">
         <label class="field">
           <span class="label">Number of Scenes</span>
-          <input class="input" type="number" min="1" max="12" step="1" placeholder="Auto" value="${esc(sceneCount)}" data-setting="sceneCount" />
-          <span class="hint">How many scenes / sub-clips to divide the tour into (1–12).</span>
+          <input class="input" type="number" min="1" max="12" step="1" placeholder="Auto (${effectiveScenes})" value="${esc(sceneCount)}" data-setting="sceneCount" />
+          <span class="hint">${esc(autoSceneHint)}</span>
         </label>
         <label class="field">
           <span class="label">Number of Images per Scene</span>
           <input class="input" type="number" min="1" max="${IMAGES_PER_SCENE_MAX}" step="1" placeholder="Auto" value="${esc(perScene)}" data-setting="imagesPerScene" />
-          <span class="hint">Optional reference-image count per scene; blank keeps automatic allocation.</span>
+          <span class="hint">When Number of Scenes is blank, scene count = total reference images ÷ this value (rounded up).</span>
         </label>
         <label class="field">
           <span class="label">Seconds per Clip</span>
@@ -3321,10 +3511,14 @@ export default async function render(root, params) {
       return `<div class="system-instruction-only">
         ${videoSettingsCard()}
         <div class="mt-3">
-          <h3 style="margin:0 0 8px">System Instruction</h3>
+          <div class="between wrap" style="gap:8px;align-items:center">
+            <h3 style="margin:0 0 8px">System Instruction</h3>
+            <span class="badge ${sysInfo.usingCustom ? 'completed' : 'draft'}">${sysInfo.usingCustom ? `Custom: ${esc(sysInfo.promptName)}` : 'Built-in default'}</span>
+          </div>
           <div class="mono small" style="background:#ffffff;border:1px solid #e1e4e8;padding:12px;border-radius:6px;white-space:pre-wrap;max-height:300px;overflow:auto;color:#24292e">${esc(sysInfo.active)}</div>
           <p class="small muted">Property data is still loading. Please wait...</p>
         </div>
+        ${systemPromptManagerHtml()}
       </div>`;
     }
     
@@ -3388,10 +3582,14 @@ export default async function render(root, params) {
     return `<div class="system-instruction-only">
       ${videoSettingsCard()}
       <div class="mt-3">
-        <h3 style="margin:0 0 8px">System Instruction</h3>
+        <div class="between wrap" style="gap:8px;align-items:center">
+          <h3 style="margin:0 0 8px">System Instruction</h3>
+          <span class="badge ${sysInfo.usingCustom ? 'completed' : 'draft'}">${sysInfo.usingCustom ? `Custom: ${esc(sysInfo.promptName)}` : 'Built-in default'}</span>
+        </div>
         <div class="mono small" style="background:#ffffff;border:1px solid #e1e4e8;padding:12px;border-radius:6px;white-space:pre-wrap;max-height:300px;overflow:auto;color:#24292e">${esc(sysInfo.active)}</div>
-        ${settings.systemInstructionCustom ? `<p class="tiny muted mt-2">Custom override active</p>` : ''}
+        ${sysInfo.usingCustom ? `<p class="tiny muted mt-2">Custom override active — “${esc(sysInfo.promptName)}”. Mandatory guardrails remain enforced.</p>` : ''}
       </div>
+      ${systemPromptManagerHtml()}
       ${categoryArrangementHtml}
     </div>`;
   }
@@ -4263,6 +4461,143 @@ function stepVoice() {
       return;
     }
 
+    if (e.target.closest('[data-new-system-prompt]')) {
+      state.showSystemPromptForm = true;
+      state.editingSystemPromptId = null;
+      state.systemPromptName = '';
+      state.systemPromptDraft = '';
+      paintStepBodyOnly();
+      root.querySelector('[data-system-prompt-name]')?.focus();
+      return;
+    }
+
+    const editSystemPromptBtn = e.target.closest('[data-edit-system-prompt]');
+    if (editSystemPromptBtn) {
+      const id = editSystemPromptBtn.dataset.editSystemPrompt || '';
+      const prompt = systemPromptList().find((item) => item.id === id);
+      if (!prompt) return toast('That saved system prompt no longer exists.', 'err');
+      state.showSystemPromptForm = true;
+      state.editingSystemPromptId = prompt.id;
+      state.systemPromptName = prompt.name;
+      state.systemPromptDraft = prompt.prompt;
+      paintStepBodyOnly();
+      root.querySelector('[data-system-prompt-draft]')?.focus();
+      return;
+    }
+
+    if (e.target.closest('[data-cancel-system-prompt]')) {
+      state.showSystemPromptForm = false;
+      state.editingSystemPromptId = null;
+      state.systemPromptName = '';
+      state.systemPromptDraft = '';
+      paintStepBodyOnly();
+      return;
+    }
+
+    if (e.target.closest('[data-save-system-prompt]')) {
+      const nameInput = root.querySelector('[data-system-prompt-name]');
+      const draftInput = root.querySelector('[data-system-prompt-draft]');
+      const name = cleanSystemPromptName(nameInput ? nameInput.value : state.systemPromptName);
+      const text = cleanSystemPromptText(draftInput ? draftInput.value : state.systemPromptDraft);
+      if (!name) {
+        toast('Give this system prompt a name before saving.', 'warn', 5000);
+        nameInput?.focus();
+        return;
+      }
+      if (!text) {
+        toast('Write the custom system prompt text before saving.', 'warn', 5000);
+        draftInput?.focus();
+        return;
+      }
+      const prompts = systemPromptList();
+      const editingId = state.editingSystemPromptId || '';
+      const currentlySelectedId = project.script.settings.systemInstructionMode === 'custom'
+        ? String(project.script.settings.systemPromptId || '')
+        : '';
+      let saved = null;
+      if (editingId) {
+        const index = prompts.findIndex((item) => item.id === editingId);
+        if (index >= 0) {
+          saved = { ...prompts[index], name, prompt: text };
+          prompts[index] = saved;
+        }
+      }
+      const isNew = !saved;
+      if (!saved) {
+        saved = { id: `prompt-${uid()}`, name, prompt: text };
+        prompts.push(saved);
+      }
+      const nextSelectedId = isNew || currentlySelectedId === saved.id ? saved.id : currentlySelectedId;
+      await persistSystemPromptState(prompts, nextSelectedId);
+      state.showSystemPromptForm = false;
+      state.editingSystemPromptId = null;
+      state.systemPromptName = '';
+      state.systemPromptDraft = '';
+      paintStepBodyOnly();
+      toast(
+        nextSelectedId === saved.id
+          ? `Custom system prompt “${saved.name}” saved and selected — it overrides the default for OpenRouter requests.`
+          : `Custom system prompt “${saved.name}” saved.`,
+        'ok'
+      );
+      return;
+    }
+
+    const selectSystemPromptBtn = e.target.closest('[data-select-system-prompt]');
+    if (selectSystemPromptBtn) {
+      const id = selectSystemPromptBtn.dataset.selectSystemPrompt || '';
+      const prompts = systemPromptList();
+      if (id && !prompts.some((item) => item.id === id)) return;
+      await persistSystemPromptState(prompts, id);
+      state.showSystemPromptForm = false;
+      state.editingSystemPromptId = null;
+      state.systemPromptName = '';
+      state.systemPromptDraft = '';
+      paintStepBodyOnly();
+      const chosen = prompts.find((item) => item.id === id);
+      toast(
+        chosen
+          ? `Custom system prompt “${chosen.name}” selected — it overrides the default system instruction for OpenRouter requests.`
+          : 'Built-in default system instruction active.',
+        'ok'
+      );
+      return;
+    }
+
+    const deleteSystemPromptBtn = e.target.closest('[data-delete-system-prompt]');
+    if (deleteSystemPromptBtn) {
+      const id = deleteSystemPromptBtn.dataset.deleteSystemPrompt || '';
+      const prompts = systemPromptList();
+      const target = prompts.find((item) => item.id === id);
+      if (!target) return;
+      const confirmed = await confirmDialog({
+        title: 'Delete custom system prompt',
+        message: `Delete “${target.name}”? This cannot be undone.`,
+        confirmLabel: 'Delete prompt',
+        danger: true,
+      });
+      if (!confirmed) return;
+      const wasSelected = project.script.settings.systemInstructionMode === 'custom'
+        && String(project.script.settings.systemPromptId || '') === id;
+      const currentSelectedId = wasSelected ? '' : String(project.script.settings.systemPromptId || '');
+      const next = prompts.filter((item) => item.id !== id);
+      await persistSystemPromptState(next, currentSelectedId);
+      if (state.editingSystemPromptId === id) {
+        state.showSystemPromptForm = false;
+        state.editingSystemPromptId = null;
+        state.systemPromptName = '';
+        state.systemPromptDraft = '';
+      }
+      paintStepBodyOnly();
+      toast(
+        wasSelected
+          ? `Deleted “${target.name}”. Built-in default system instruction is active.`
+          : `Deleted “${target.name}”.`,
+        'ok'
+      );
+      return;
+    }
+
     if (e.target.closest('[data-save-system-instruction]')) {
       const area = root.querySelector('[data-system-instruction-custom]');
       const value = String(area ? area.value : state.systemInstructionDraft || '').trim();
@@ -4658,6 +4993,18 @@ function stepVoice() {
       return;
     }
 
+    const systemPromptNameInput = e.target.closest('[data-system-prompt-name]');
+    if (systemPromptNameInput) {
+      state.systemPromptName = systemPromptNameInput.value;
+      return;
+    }
+
+    const systemPromptDraftInput = e.target.closest('[data-system-prompt-draft]');
+    if (systemPromptDraftInput) {
+      state.systemPromptDraft = systemPromptDraftInput.value;
+      return;
+    }
+
     const stageInstructionInput = e.target.closest('[data-stage-instruction]');
     if (stageInstructionInput) {
       const stage = stageInstructionInput.dataset.stageInstruction;
@@ -4676,20 +5023,20 @@ function stepVoice() {
       // The select pickers and presenter-visibility switch are handled on
       // change (they repaint dependent UI); never persist raw values here.
       if (['videoStyle', 'presenterVisible', 'resolution', 'scriptModel'].includes(key)) return;
-      if (key === 'imagesPerScene' || key === 'totalDuration') {
+      if (key === 'sceneCount' || key === 'imagesPerScene' || key === 'totalDuration') {
         const raw = String(setting.value ?? '').trim();
         if (raw === '') {
           project.script.settings[key] = null;
         } else {
           const n = Number(raw);
           if (!Number.isFinite(n)) return;
-          project.script.settings[key] = Math.max(0, Math.round(n));
+          if (key === 'sceneCount') project.script.settings[key] = clamp(Math.round(n), 1, 12);
+          else project.script.settings[key] = Math.max(0, Math.round(n));
         }
         saveSoon();
         return;
       }
-      if (['sceneCount', 'duration', 'walkLead', 'walkTail'].includes(key)) value = Number(value);
-      if (key === 'sceneCount') value = clamp(value, 1, 12);
+      if (['duration', 'walkLead', 'walkTail'].includes(key)) value = Number(value);
       if (key === 'duration') {
         value = wholeSubclipSeconds(value, SUB_CLIP_DEFAULT_SECONDS);
         if (setting.value !== '' && !Number.isInteger(Number(setting.value))) setting.value = value;
@@ -4828,12 +5175,20 @@ function stepVoice() {
   root.addEventListener('change', async (e) => {
     const sceneCountChange = e.target.closest('[data-setting="sceneCount"]');
     if (sceneCountChange) {
-      const value = clamp(Number(sceneCountChange.value) || 6, 1, 12);
+      const raw = String(sceneCountChange.value ?? '').trim();
+      const value = raw === '' ? null : clamp(Number(raw) || 6, 1, 12);
       project.script.settings.sceneCount = value;
       buildScenePlan({ count: value, duration: project.script.settings.duration, preserveText: true });
       state.scriptReview = false;
       await save();
       paint();
+      if (value == null) {
+        toast(
+          `Number of Scenes left blank — scene count derived automatically: ${project.script.scenes.length}.`,
+          'info',
+          5000
+        );
+      }
       return;
     }
 
@@ -4864,6 +5219,10 @@ function stepVoice() {
       const value = raw === '' ? null : optionalWholeNumber(raw, min, max);
       project.script.settings[key] = value;
       optionalSettingChange.value = value == null ? '' : String(value);
+      if (key === 'imagesPerScene' && isAutoSceneCount()) {
+        buildScenePlan({ duration: project.script.settings.duration, preserveText: true });
+        state.scriptReview = false;
+      }
       await save();
       paintStepBodyOnly();
       return;

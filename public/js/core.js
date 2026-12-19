@@ -328,6 +328,10 @@ export const DEFAULT_PREFS = {
   // always appended by the server.
   systemInstructionMode: 'default',
   systemInstructionCustom: '',
+  // System Prompt Manager library shared across projects. The selected prompt
+  // (systemPromptId) overrides the built-in instruction when mode is custom.
+  systemPrompts: [],
+  systemPromptId: '',
   // Presenter clips get a silent walk-in before the voiceover and a short tail
   // after it, so the edit matches the physical movement through the room.
   walkLead: 1,
