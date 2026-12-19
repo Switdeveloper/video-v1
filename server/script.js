@@ -644,6 +644,44 @@ function anchorPairLine(entry = {}, imagePlan = []) {
   return `START ANCHOR: ${start || 'the first attached image'} — END ANCHOR: ${end || start || 'the last attached image'}`;
 }
 
+// A positive-or-zero anchor index; null/blank values never coerce to image 0.
+function anchorNumber(raw) {
+  if (raw == null || raw === '') return null;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : null;
+}
+
+// Normalize a scene's ordered image references (numeric, unique, valid in the
+// supplied image plan) without changing their order.
+function normalizedImageIndexes(list = [], imagePlan = []) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    const n = anchorNumber(raw);
+    if (n == null || seen.has(n)) continue;
+    if (Array.isArray(imagePlan) && imagePlan.length && !imagePlan[n]) continue;
+    seen.add(n);
+    out.push(n);
+  }
+  return out;
+}
+
+// Partition one scene's ordered image array into mutually exclusive START/END
+// anchor pairs: [a,b], [c,d], … A leftover single image becomes a one-image
+// hold pair [e,e]. No image is used by two pairs and pairs never cross scene
+// boundaries.
+function exclusiveAnchorPairs(indexes = []) {
+  const unique = normalizedImageIndexes(indexes);
+  if (!unique.length) return [];
+  const pairs = [];
+  for (let i = 0; i < unique.length; i += 2) {
+    const start = unique[i];
+    const end = i + 1 < unique.length ? unique[i + 1] : start;
+    pairs.push([start, end]);
+  }
+  return pairs;
+}
+
 // Expand a scene plan into flat sub-clip rows. Scenes without an explicit
 // subclip array keep their legacy one-clip-per-scene behavior.
 function expandSubclipPlan(rows = [], imagePlan = []) {
@@ -665,31 +703,73 @@ function expandSubclipPlan(rows = [], imagePlan = []) {
       });
       return;
     }
-    subs.forEach((sub, subIndex) => {
-      if (!sub || typeof sub !== 'object') return;
-      const start = Number(sub.startPhotoIndex);
-      const end = Number(sub.endPhotoIndex);
-      const indexes = [...new Set([start, end].filter((n) => Number.isInteger(n) && n >= 0 && imagePlan[n]))];
+    // The scene's assigned image array is authoritative. Derive its
+    // mutually exclusive anchor pairs and align the client's sub-clip rows
+    // to those exact pairs, preserving matching/positional sub-clip content
+    // while dropping any overlapping legacy pairs.
+    let rowIndexes = normalizedImageIndexes(row.photoIndexes, imagePlan);
+    if (!rowIndexes.length) {
+      const seen = new Set();
+      subs.forEach((sub) => {
+        [sub?.startPhotoIndex, sub?.endPhotoIndex].forEach((raw) => {
+          const n = anchorNumber(raw);
+          if (n == null || seen.has(n)) return;
+          if (Array.isArray(imagePlan) && imagePlan.length && !imagePlan[n]) return;
+          seen.add(n);
+          rowIndexes.push(n);
+        });
+      });
+    }
+    const plannedPairs = rowIndexes.length ? exclusiveAnchorPairs(rowIndexes) : null;
+    const used = new Set();
+    const entries = plannedPairs
+      ? plannedPairs.map(([start, end], pairIndex) => {
+          let match = subs.find((sub) => sub && typeof sub === 'object'
+            && !used.has(sub)
+            && anchorNumber(sub.startPhotoIndex) === start
+            && anchorNumber(sub.endPhotoIndex) === end) || null;
+          if (!match && subs.length === plannedPairs.length && subs[pairIndex] && typeof subs[pairIndex] === 'object' && !used.has(subs[pairIndex])) {
+            // Same pair count at the same slot: keep the sub-clip's content
+            // and id while re-anchoring it to the exclusive pair.
+            match = subs[pairIndex];
+          }
+          if (match) used.add(match);
+          return { source: match || {}, start, end };
+        })
+      : subs.map((sub) => ({
+          source: sub && typeof sub === 'object' ? sub : {},
+          start: anchorNumber(sub?.startPhotoIndex),
+          end: anchorNumber(sub?.endPhotoIndex),
+        }));
+
+    entries.forEach((entry, subIndex) => {
+      const sub = entry.source;
+      const start = entry.start;
+      const end = entry.end;
+      const startValid = Number.isInteger(start) && start >= 0 && (!imagePlan.length || Boolean(imagePlan[start]));
+      const endValid = Number.isInteger(end) && end >= 0 && (!imagePlan.length || Boolean(imagePlan[end]));
+      const indexes = normalizedImageIndexes([start, end], imagePlan);
       const photoIndexes = indexes.length
         ? indexes
         : (Array.isArray(sub.photoIndexes) ? sub.photoIndexes : row.photoIndexes || []);
+      const fallbackId = `${row.id || `scene-${sceneIndex + 1}`}-sub-${subIndex + 1}`;
       out.push({
         ...row,
         ...sub,
-        id: sub.id || `${row.id || `scene-${sceneIndex + 1}`}-sub-${subIndex + 1}`,
+        id: sub.id || fallbackId,
         sceneId: row.id || row.sceneId,
         sceneIndex,
         sceneTotal: rows.length,
-        subclipId: sub.id || `${row.id || `scene-${sceneIndex + 1}`}-sub-${subIndex + 1}`,
+        subclipId: sub.id || fallbackId,
         subclipIndex: subIndex,
-        subclipTotal: subs.length,
+        subclipTotal: entries.length,
         room: sub.room || row.room,
         photoIndex: photoIndexes[0] ?? sub.photoIndex ?? row.photoIndex ?? null,
         photoIndexes,
-        startPhotoIndex: Number.isInteger(start) ? start : null,
-        endPhotoIndex: Number.isInteger(end) ? end : null,
-        startReference: clean(sub.startReference, 160) || (Number.isInteger(start) && imagePlan[start] ? imageDescriptor(imagePlan, start) : ''),
-        endReference: clean(sub.endReference, 160) || (Number.isInteger(end) && imagePlan[end] ? imageDescriptor(imagePlan, end) : ''),
+        startPhotoIndex: startValid ? start : null,
+        endPhotoIndex: endValid ? end : null,
+        startReference: startValid && imagePlan[start] ? imageDescriptor(imagePlan, start) : (clean(sub.startReference, 160) || ''),
+        endReference: endValid && imagePlan[end] ? imageDescriptor(imagePlan, end) : (clean(sub.endReference, 160) || ''),
         duration: wholeSubclipSeconds(sub.duration, row.duration || SUB_CLIP_DEFAULT_SECONDS),
         presenter: sub.presenter !== undefined ? sub.presenter : row.presenter,
         important: cleanDetails(sub.important, 1200) || row.important || '',
@@ -2394,6 +2474,7 @@ module.exports = {
   subclipSpeechSeconds,
   resolveSystemInstruction,
   expandSubclipPlan,
+  exclusiveAnchorPairs,
   anchorReference,
   anchorPairLine,
   isSubclipEntry,

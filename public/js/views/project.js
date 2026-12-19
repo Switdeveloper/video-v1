@@ -26,6 +26,11 @@ import {
 } from '../core.js';
 import { propertyModal, agentModal } from '../forms.js';
 import { VoiceRecorder, audioFileToWav, microphoneStatus } from '../voice.js';
+import {
+  subclipPairsForPhotos,
+  orderedScenePhotoGroups,
+  anchorPairsAreMutuallyExclusive,
+} from '../anchor-plan.js';
 
 const STEPS = [
   { n: 1, name: 'Property', icon: 'home', key: 'property' },
@@ -68,6 +73,10 @@ const SUB_CLIP_MIN_SECONDS = 5;
 const SUB_CLIP_MAX_SECONDS = 10;
 const SUB_CLIP_DEFAULT_SECONDS = 5;
 const IMAGES_PER_SCENE_MAX = 20;
+// Bump when the automatic scene-grouping algorithm changes. Saved plans from
+// older versions are migrated once, then manual scene edits in the assignment
+// matrix are preserved on later loads.
+const SCENE_PLAN_VERSION = 2;
 const TOTAL_DURATION_MAX = 600;
 
 function wholeSubclipSeconds(value, fallback = SUB_CLIP_DEFAULT_SECONDS) {
@@ -469,17 +478,14 @@ export default async function render(root, params) {
 
   // ── Anchor-paired sub-clip model ─────────────────────────────────────
   // Each scene owns one or more sequential sub-clips derived from its
-  // reference images: 1 image → one hold clip, N images → N−1 pairs
-  // (img1→img2, img2→img3, …). Every sub-clip has explicit start/end anchors,
-  // a 5–8s whole-second duration and its own narration/visual direction.
-  // Important details, negatives, camera, presenter and model stay scene-wide
-  // so editing them once applies to every sub-clip in that scene.
-  function subclipPairsForPhotos(list) {
-    const unique = [...new Set((Array.isArray(list) ? list : []).map(Number).filter((n) => Number.isInteger(n) && n >= 0))];
-    if (!unique.length) return [[null, null]];
-    if (unique.length === 1) return [[unique[0], unique[0]]];
-    return unique.slice(0, -1).map((start, index) => [start, unique[index + 1]]);
-  }
+  // reference images in mutually exclusive pairs: 1 image → one hold clip,
+  // 2 images → [img1 → img2], 3 images → [img1 → img2] + [img3 → img3],
+  // 4 images → [img1 → img2] + [img3 → img4]. No image is reused by two
+  // pairs and pairs never cross scene boundaries. Every sub-clip has
+  // explicit start/end anchors, a 5–10s whole-second duration and its own
+  // narration/visual direction. Important details, negatives, camera,
+  // presenter and model stay scene-wide so editing them once applies to
+  // every sub-clip in that scene.
 
   function makeSubclip(scene, startPhotoIndex, endPhotoIndex) {
     const settings = project.script.settings || {};
@@ -594,25 +600,30 @@ export default async function render(root, params) {
     if (!scene || typeof scene !== 'object') return scene;
     const settings = project.script.settings || {};
     const existing = (Array.isArray(scene.subclips) ? scene.subclips : []).filter((s) => s && typeof s === 'object');
+    const photos = currentProperty()?.photos || [];
+    const list = [...new Set(scenePhotoList(scene).filter((i) => !photos.length || photos[i] != null))];
+    const source = list.length ? list : (scene.photoIndex != null ? [Number(scene.photoIndex)] : []);
+    const expectedPairs = subclipPairsForPhotos(source);
     if (existing.length) {
       scene.subclips = existing.map((s) => normalizeSubclip(scene, s));
-      const photos = currentProperty()?.photos || [];
-      const approved = new Set(scenePhotoList(scene));
-      const valid = scene.subclips.every((s) => {
-        const start = anchorIndex(s.startPhotoIndex);
-        const end = anchorIndex(s.endPhotoIndex);
-        return start != null && end != null
-          && approved.has(start) && approved.has(end)
-          && (!photos.length || (photos[start] != null && photos[end] != null));
-      });
-      if (!valid) syncSceneSubclips(scene);
+      const approved = new Set(source);
+      const anchors = scene.subclips.map((s) => [anchorIndex(s.startPhotoIndex), anchorIndex(s.endPhotoIndex)]);
+      const valid = scene.subclips.length === expectedPairs.length
+        && anchorPairsAreMutuallyExclusive(anchors)
+        && scene.subclips.every((s, index) => {
+          const start = anchors[index][0];
+          const end = anchors[index][1];
+          if (!source.length) return start === null && end === null;
+          return start != null && end != null
+            && approved.has(start) && approved.has(end)
+            && (!photos.length || (photos[start] != null && photos[end] != null));
+        });
+      if (!valid) syncSceneSubclips(scene, { forceSequential: true });
       migrateLegacyClipKeys(scene);
       syncSceneNarration(scene);
       return scene;
     }
-    const list = scenePhotoList(scene);
-    const source = list.length ? list : (scene.photoIndex != null ? [Number(scene.photoIndex)] : []);
-    const pairs = subclipPairsForPhotos(source);
+    const pairs = expectedPairs;
     const legacyNarration = String(scene.narration || '');
     const legacyVisual = String(scene.visualPrompt || '');
     const legacyDuration = wholeSubclipSeconds(scene.duration ?? settings.duration, settings.duration || SUB_CLIP_DEFAULT_SECONDS);
@@ -1663,6 +1674,7 @@ export default async function render(root, params) {
     state.newCategoryName = '';
     if (applyToIndex != null && Number.isInteger(Number(applyToIndex))) {
       setImageLabel(Number(applyToIndex), label, 'manual');
+      refreshScenePlanAfterOrderChange();
     }
     await save();
     paintStepBodyOnly();
@@ -2949,6 +2961,54 @@ export default async function render(root, params) {
     await analyzePropertyImages({ force });
   }
 
+  // Ordered image indexes for scene allocation: category priority order,
+  // then image order inside each category, with any ungrouped photos at the
+  // end so every property image is placed exactly once.
+  function orderedPhotoIndexes() {
+    const photos = currentProperty()?.photos || [];
+    const ordered = [];
+    const seen = new Set();
+    if (photos.length) {
+      categoryGroupsOrdered().forEach(([, items]) => {
+        items.forEach(({ index }) => {
+          if (photos[index] == null || seen.has(index)) return;
+          seen.add(index);
+          ordered.push(index);
+        });
+      });
+    }
+    photos.forEach((_, index) => {
+      if (seen.has(index)) return;
+      seen.add(index);
+      ordered.push(index);
+    });
+    return ordered;
+  }
+
+  function expectedScenePhotoGroups(photos = currentProperty()?.photos || []) {
+    const auto = isAutoSceneCount();
+    const total = auto
+      ? effectiveSceneCount(photos)
+      : clamp(Math.round(Number(project.script.settings.sceneCount)), 1, 12);
+    return orderedScenePhotoGroups(orderedPhotoIndexes(), total, {
+      imagesPerScene: project.script.settings.imagesPerScene,
+      autoCount: auto,
+    });
+  }
+
+  // Re-derive the sequential scene groups when the user reorders categories,
+  // images or labels on the Script step. Matching anchor pairs keep their
+  // text and rendered clips; new pair boundaries are created cleanly.
+  function refreshScenePlanAfterOrderChange() {
+    if (state.step !== 4 || !scenes().length) return;
+    buildScenePlan({
+      count: project.script.settings.sceneCount,
+      duration: project.script.settings.duration,
+      preserveText: true,
+    });
+    state.scriptReview = false;
+  }
+
   function buildScenePlan({ count, duration, preserveText = true } = {}) {
     const property = currentProperty();
     const photos = property?.photos || [];
@@ -3020,102 +3080,117 @@ export default async function render(root, params) {
         return scene;
       });
       project.script.scenes = next;
-      project.script.settings.sceneCount = 4;
+      // Forced four-beat cut: only set an explicit scene count; keep an
+      // automatic blank Number of Scenes blank for other styles.
+      if (!isAutoSceneCount()) project.script.settings.sceneCount = 4;
       // The global "seconds per scene" setting stays the fallback for other
       // styles; timestamped beats carry their own durations.
       return next;
     }
 
-    // Balanced category allocation: divide the distinct categories evenly
-    // across the scenes (per-scene categories = available_categories /
-    // total_scenes, differing by at most one) and assign each scene exactly
-    // that subset, so every clip gets equal visual coverage and the first
-    // scene is never front-loaded. Categories keep walkthrough order
-    // (exterior → living spaces → private rooms → outdoor living), so the
-    // chunks still flow as one continuous tour.
-    const distinctLabels = [];
-    const seenLabels = new Set();
-    labelsFor.forEach((label) => {
-      const key = String(label || '').toLowerCase();
-      if (!seenLabels.has(key)) { seenLabels.add(key); distinctLabels.push(label); }
+    // Sequential image allocation: split the ordered image list into
+    // contiguous, non-overlapping slices per scene (Number of Images per
+    // Scene when set, otherwise balanced across the scene count). Each scene
+    // therefore owns a strictly exclusive image array and its anchor pairs
+    // stay inside that array.
+    const groups = orderedScenePhotoGroups(orderedPhotoIndexes(), total, {
+      imagesPerScene: project.script.settings.imagesPerScene,
+      autoCount: isAutoSceneCount(),
     });
-    const rankOf = (label) => WALKTHROUGH_RANK.get(String(label || '').toLowerCase()) ?? WALKTHROUGH_ORDER.length;
-    distinctLabels.sort((a, b) => rankOf(a) - rankOf(b));
 
-    const categoryTotal = distinctLabels.length;
-    const baseCount = Math.floor(categoryTotal / total);
-    const remainder = categoryTotal % total;
-    // Remainder categories go to the LAST scenes, never front-loading scene 1.
-    const counts = Array.from({ length: total }, (_, i) => baseCount + (i >= total - remainder ? 1 : 0));
-    const sceneCategorySets = [];
-    let cursor = 0;
-    for (let i = 0; i < total; i++) {
-      sceneCategorySets.push(new Set(distinctLabels.slice(cursor, cursor + counts[i]).map((label) => String(label).toLowerCase())));
-      cursor += counts[i];
-    }
-
-    // Each photo joins the single scene whose subset owns its category.
-    const groups = Array.from({ length: total }, () => []);
-    photos.forEach((_, index) => {
-      const key = String(labelsFor[index] || '').toLowerCase();
-      const owner = sceneCategorySets.findIndex((set) => set.has(key));
-      if (owner >= 0) groups[owner].push(index);
+    // Index prior sub-clips by their exact anchor pair so narration, visual
+    // direction, IDs, audio and rendered clips follow the same anchor pair
+    // even when scene boundaries shift, while removed/overlapping pairs are
+    // cleaned up below.
+    const priorSubclips = [];
+    existing.forEach((oldScene) => {
+      (Array.isArray(oldScene?.subclips) ? oldScene.subclips : []).forEach((oldSub) => {
+        if (!oldSub || typeof oldSub !== 'object') return;
+        priorSubclips.push({
+          scene: oldScene,
+          sub: oldSub,
+          start: anchorIndex(oldSub.startPhotoIndex),
+          end: anchorIndex(oldSub.endPhotoIndex),
+        });
+      });
     });
-    // Safety net: a photo matching no subset (label drift) joins the
-    // least-loaded scene rather than being dropped.
-    const placed = new Set(groups.flat());
-    photos.forEach((_, index) => {
-      if (placed.has(index)) return;
-      const target = groups.reduce((best, group, i) => (group.length < groups[best].length ? i : best), 0);
-      groups[target].push(index);
-      placed.add(index);
-    });
-    // Keep a manually chosen primary photo first when it still fits the
-    // scene's balanced subset.
-    groups.forEach((group, i) => {
-      const prev = existing[i] || {};
-      const prevPrimary = Number.isInteger(Number(prev.photoIndex)) && photos[Number(prev.photoIndex)]
-        ? Number(prev.photoIndex)
-        : null;
-      if (prevPrimary != null && group.includes(prevPrimary) && group[0] !== prevPrimary) {
-        group.splice(group.indexOf(prevPrimary), 1);
-        group.unshift(prevPrimary);
-      }
-    });
+    const claimed = new Set();
 
     const next = groups.map((group, i) => {
       const prev = existing[i] || {};
+      const prevSubs = (Array.isArray(prev.subclips) ? prev.subclips : []).filter((s) => s && typeof s === 'object');
+      const pairs = subclipPairsForPhotos(group);
       const primary = group[0] != null ? group[0] : null;
       const label = primary != null ? labelsFor[primary] : (prev.room || `Scene ${i + 1}`);
-      const keep = preserveText && String(prev.narration || '').trim();
+      const prevLegacyNarration = String(prev.narration || '');
+      const prevIsLegacyText = preserveText && !Array.isArray(prev.subclips) && Boolean(prevLegacyNarration.trim());
+      const picks = pairs.map(([start, end], index) => {
+        if (!preserveText) return null;
+        let match = priorSubclips.find((item) => !claimed.has(item.sub) && item.start === start && item.end === end) || null;
+        if (!match && prevSubs.length === pairs.length && prevSubs[index] && !claimed.has(prevSubs[index])) {
+          // Same pair count at the same slot: carry this sub-clip's text and
+          // id to the new anchors (its rendered clip is invalidated below).
+          match = priorSubclips.find((item) => item.sub === prevSubs[index]) || {
+            scene: prev,
+            sub: prevSubs[index],
+            start: anchorIndex(prevSubs[index].startPhotoIndex),
+            end: anchorIndex(prevSubs[index].endPhotoIndex),
+          };
+        }
+        if (match) claimed.add(match.sub);
+        return match;
+      });
+      const sourceScene = (picks.find((item) => item && String(item.sub.narration || '').trim()) || picks.find(Boolean))?.scene || prev;
+      const keep = preserveText && (picks.some((item) => item && String(item.sub.narration || '').trim()) || prevIsLegacyText);
       const scene = {
         id: prev.id || uid(),
-        room: keep ? (prev.room || label) : label,
-        narration: keep ? prev.narration || '' : '',
+        room: keep ? (sourceScene.room || prev.room || label) : label,
+        narration: '',
         visualPrompt: '',
-        important: prev.important || '',
-        negatives: prev.negatives || defaultNegatives(),
-        camera: prev.camera || 'slow push-in',
+        important: sourceScene.important ?? prev.important ?? '',
+        negatives: sourceScene.negatives || prev.negatives || defaultNegatives(),
+        camera: sourceScene.camera || prev.camera || 'slow push-in',
         duration: secs,
-        presenter: prev.presenter,
+        presenter: sourceScene.presenter !== undefined ? sourceScene.presenter : prev.presenter,
         photoIndex: primary,
         photoIndexes: group,
         photoLabel: primary != null ? label : (prev.photoLabel || prev.room || ''),
-        model: prev.model || project.script.settings.scriptModel || '',
-        status: prev.status || 'draft',
+        model: sourceScene.model || prev.model || project.script.settings.scriptModel || '',
+        status: sourceScene.status || prev.status || 'draft',
       };
-      if (preserveText && Array.isArray(prev.subclips)) scene.subclips = prev.subclips;
-      else if (preserveText && String(prev.narration || '').trim()) {
-        // Legacy text with no sub-clip list: attach it to the first pair.
-        scene.subclips = [makeSubclip(scene, group[0] ?? null, group.length > 1 ? group[1] : (group[0] ?? null))];
-        scene.subclips[0].narration = String(prev.narration || '');
+      scene.subclips = pairs.map(([start, end], index) => {
+        const picked = picks[index];
+        const base = picked ? normalizeSubclip(scene, picked.sub) : makeSubclip(scene, start, end);
+        const changed = anchorIndex(base.startPhotoIndex) !== start || anchorIndex(base.endPhotoIndex) !== end;
+        base.startPhotoIndex = start;
+        base.endPhotoIndex = end;
+        // Anchor changed — any old rendered clip for this sub-clip is invalid.
+        if (changed && base.id && project.clips?.[base.id]) delete project.clips[base.id];
+        return base;
+      });
+      if (prevIsLegacyText && scene.subclips.length && !String(scene.subclips[0].narration || '').trim()) {
+        scene.subclips[0].narration = prevLegacyNarration;
         scene.subclips[0].visualPrompt = String(prev.visualPrompt || '');
       }
-      syncSceneSubclips(scene, { forceSequential: !(preserveText && Array.isArray(prev.subclips)) });
+      syncSceneNarration(scene);
+      if (scene.subclips[0]) scene.duration = wholeSubclipSeconds(scene.subclips[0].duration, secs);
       return scene;
     });
 
+    // Remove audio/rendered clips belonging to sub-clips that no longer exist
+    // after the exclusive re-pairing (old overlapping pairs and dropped ids).
+    const nextSubIds = new Set();
+    next.forEach((scene) => (scene.subclips || []).forEach((sub) => { if (sub?.id) nextSubIds.add(sub.id); }));
+    existing.forEach((oldScene) => {
+      (Array.isArray(oldScene?.subclips) ? oldScene.subclips : []).forEach((oldSub) => {
+        if (!oldSub?.id || nextSubIds.has(oldSub.id)) return;
+        if (project.clips) delete project.clips[oldSub.id];
+        if (project.audio) delete project.audio[oldSub.id];
+      });
+    });
+
     project.script.scenes = next;
+    project.script.settings.scenePlanVersion = SCENE_PLAN_VERSION;
     // Keep Number of Scenes blank when it is in automatic mode so the count
     // keeps deriving from total images ÷ images per scene.
     if (!isAutoSceneCount()) project.script.settings.sceneCount = total;
@@ -3129,14 +3204,66 @@ export default async function render(root, params) {
     const timestamped = (project.script.settings.videoStyle || '') === 'timestamped';
     const desired = timestamped ? 4 : effectiveSceneCount(photos);
     const list = scenes();
+    const planVersioned = Number(project.script.settings.scenePlanVersion) >= SCENE_PLAN_VERSION;
+    // Legacy (unversioned) category-balanced plans are migrated once to the
+    // sequential image allocation. Versioned plans may carry deliberate manual
+    // scene edits from the assignment matrix and are never re-grouped here.
+    const legacyGrouping = !timestamped && !planVersioned;
+    const expectedGroups = timestamped ? [] : expectedScenePhotoGroups(photos);
+    const scenePairsValid = (scene, expected) => {
+      const subs = Array.isArray(scene?.subclips) ? scene.subclips : [];
+      if (!subs.length) return false;
+      const pairs = subclipPairsForPhotos(expected);
+      if (subs.length !== pairs.length) return false;
+      const anchors = subs.map((sub) => [anchorIndex(sub?.startPhotoIndex), anchorIndex(sub?.endPhotoIndex)]);
+      if (!anchorPairsAreMutuallyExclusive(anchors)) return false;
+      if (!expected.length) return subs.every((sub, index) => anchors[index][0] == null && anchors[index][1] == null);
+      const allowed = new Set(expected);
+      return subs.every((sub, index) => {
+        const [start, end] = anchors[index];
+        return start != null && end != null && allowed.has(start) && allowed.has(end);
+      });
+    };
+    const legacyGroupsMismatch = legacyGrouping && list.some((scene, i) => {
+      const current = scenePhotoList(scene);
+      const expected = expectedGroups[i] || [];
+      return current.length !== expected.length || current.some((n, j) => n !== expected[j]);
+    });
     const needs = force
       || !list.length
       || list.length !== desired
       || list.some((s) => !Array.isArray(s.subclips) || !s.subclips.length)
       || list.some((s) => !Array.isArray(s.photoIndexes) && s.photoIndex == null && photos.length)
-      || (timestamped && list.some((s, i) => !s.timestamp || s.start !== TIMESTAMPED_BEATS[i]?.start || s.end !== TIMESTAMPED_BEATS[i]?.end));
-    if (!needs) return list;
-    return buildScenePlan({ count: desired, duration: project.script.settings.duration, preserveText: preserveText && list.some((s) => String(s.narration || '').trim() || Array.isArray(s.subclips)) });
+      || (!timestamped && list.some((s) => s && (s.timestamp || s.start != null || s.end != null)))
+      || (timestamped && list.some((s, i) => !s.timestamp || s.start !== TIMESTAMPED_BEATS[i]?.start || s.end !== TIMESTAMPED_BEATS[i]?.end))
+      || legacyGroupsMismatch;
+    if (needs) {
+      return buildScenePlan({
+        count: timestamped ? desired : project.script.settings.sceneCount,
+        duration: project.script.settings.duration,
+        preserveText: preserveText && list.some((s) => String(s.narration || '').trim() || Array.isArray(s.subclips)),
+      });
+    }
+    if (timestamped) return list;
+
+    // Preserve manual scene grouping, but repair any scene whose anchors
+    // overlap, escape its assigned array or no longer pair the whole array.
+    let touched = false;
+    list.forEach((scene) => {
+      const current = scenePhotoList(scene);
+      if (!scenePairsValid(scene, current)) {
+        syncSceneSubclips(scene, { forceSequential: true });
+        migrateLegacyClipKeys(scene);
+        touched = true;
+      }
+    });
+    if (!planVersioned) {
+      // Legacy plan groups already matched the sequential allocation (or were
+      // repaired above); stamp the version so later manual edits are kept.
+      project.script.settings.scenePlanVersion = SCENE_PLAN_VERSION;
+      touched = true;
+    }
+    return touched ? scenes() : list;
   }
 
   async function saveAndContinueFromImages() {
@@ -4519,6 +4646,7 @@ function stepVoice() {
     }
     without.splice(insertAt, 0, from);
     project.script.settings.imageOrder = without;
+    refreshScenePlanAfterOrderChange();
     await save();
     paintStepBodyOnly();
   }
@@ -4574,7 +4702,7 @@ function stepVoice() {
     state.scriptReview = false;
     await save();
     paint();
-    toast('Scene groups re-assigned from the approved image categories.', 'ok');
+    toast('Scene groups re-assigned from the ordered reference images.', 'ok');
   }
 
   async function moveScene(id, direction) {
@@ -4941,6 +5069,7 @@ function stepVoice() {
       if (idx < 0 || nIdx < 0) return;
       [currentOrder[idx], currentOrder[nIdx]] = [currentOrder[nIdx], currentOrder[idx]];
       project.script.settings.imageOrder = currentOrder;
+      refreshScenePlanAfterOrderChange();
       await save();
       paintStepBodyOnly();
       toast(`Image ${photoIndex + 1} moved to ${direction === 'left' ? 'previous' : 'next'} position in its category.`, 'ok');
@@ -4959,6 +5088,7 @@ function stepVoice() {
       if (to < 0 || to >= labels.length) return;
       [labels[from], labels[to]] = [labels[to], labels[from]];
       project.script.settings.categoryOrder = labels;
+      refreshScenePlanAfterOrderChange();
       await save();
       paintStepBodyOnly();
       toast(`Category "${label}" moved ${direction === 'up' ? 'up' : 'down'}.`, 'ok');
@@ -5715,10 +5845,12 @@ function stepVoice() {
         setImageLabel(index, label, 'manual');
         const meta = root.querySelector(`[data-image-label-meta="${index}"]`);
         if (meta) meta.textContent = `${label} · manual`;
+        refreshScenePlanAfterOrderChange();
         paintStepBodyOnly();
         saveSoon();
       } else if (custom?.value.trim()) {
         setImageLabel(index, custom.value, 'manual');
+        refreshScenePlanAfterOrderChange();
         paintStepBodyOnly();
       }
       return;
@@ -5729,6 +5861,7 @@ function stepVoice() {
       const index = Number(customLabel.dataset.imageLabelCustom);
       if (!Number.isInteger(index) || index < 0) return;
       setImageLabel(index, customLabel.value.trim() || 'Interior', 'manual');
+      refreshScenePlanAfterOrderChange();
       paintStepBodyOnly();
       saveSoon();
       return;

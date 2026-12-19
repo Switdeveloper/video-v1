@@ -854,7 +854,7 @@ test('sub-clip timing helpers lock whole seconds to 5–8s and budget speech ins
   assert.equal(script.isSubclipEntry({ room: 'Kitchen', photoIndexes: [0, 1] }), false);
 });
 
-test('expandSubclipPlan maps 1-, 2- and 3-image scenes into sequential anchor pairs', () => {
+test('expandSubclipPlan maps scenes into mutually exclusive sequential anchor pairs', () => {
   const indexedPlan = IMAGE_PLAN.map((photo, index) => ({ ...photo, index }));
   const rows = script.expandSubclipPlan([
     {
@@ -874,9 +874,11 @@ test('expandSubclipPlan maps 1-, 2- and 3-image scenes into sequential anchor pa
     },
   ], indexedPlan);
 
-  assert.equal(rows.length, 4, '1 + 2 + 3 image scenes expand to 1 + 1 + 2 sub-clips');
+  assert.equal(rows.length, 4, '1 + 2 + 3 image scenes expand to 1 + 1 + 2 exclusive sub-clips');
   assert.deepEqual(rows.map((row) => row.subclipId), ['sub-1', 'sub-2a', 'sub-3a', 'sub-3b']);
-  assert.deepEqual(rows.map((row) => [row.startPhotoIndex, row.endPhotoIndex]), [[0, 0], [1, 2], [0, 1], [1, 2]]);
+  assert.deepEqual(rows.map((row) => [row.startPhotoIndex, row.endPhotoIndex]), [[0, 0], [1, 2], [0, 1], [2, 2]]);
+  assert.deepEqual(script.exclusiveAnchorPairs([0, 1, 2, 3, 4]), [[0, 1], [2, 3], [4, 4]]);
+  assert.deepEqual(script.exclusiveAnchorPairs([0, 1, 2]), [[0, 1], [2, 2]]);
   assert.deepEqual(rows.map((row) => row.duration), [10, 5, 7, 7], 'durations lock to whole 5–10s');
   assert.deepEqual(rows.map((row) => [row.position, row.total]), [[1, 4], [2, 4], [3, 4], [4, 4]]);
   assert.equal(rows[0].clipLabel, 'START CLIP');
@@ -890,7 +892,9 @@ test('expandSubclipPlan maps 1-, 2- and 3-image scenes into sequential anchor pa
   assert.equal(rows[1].endReference, 'Image 3 — Kitchen');
   assert.deepEqual(rows[1].photoIndexes, [1, 2], 'a pair scopes to exactly its two anchors');
   assert.deepEqual(rows[2].photoIndexes, [0, 1]);
-  assert.deepEqual(rows[3].photoIndexes, [1, 2]);
+  assert.deepEqual(rows[3].photoIndexes, [2], 'the leftover third image becomes its own hold pair (never overlapping pair 1)');
+  assert.equal(rows[3].startReference, 'Image 3 — Kitchen');
+  assert.equal(rows[3].endReference, 'Image 3 — Kitchen');
   assert.equal(rows[0].presenter, true, 'scene presenter setting flows into its sub-clips');
   assert.equal(rows[1].presenter, false);
   assert.equal(script.anchorReference(rows[1], indexedPlan, 'start'), 'Image 2 — Living room');
@@ -898,6 +902,10 @@ test('expandSubclipPlan maps 1-, 2- and 3-image scenes into sequential anchor pa
   assert.equal(
     script.anchorPairLine(rows[1], indexedPlan),
     'START ANCHOR: Image 2 — Living room — END ANCHOR: Image 3 — Kitchen',
+  );
+  assert.equal(
+    script.anchorPairLine(rows[3], indexedPlan),
+    'START ANCHOR: Image 3 — Kitchen — END ANCHOR: Image 3 — Kitchen',
   );
   assert.match(script.anchorPairLine(rows[0], indexedPlan), /START ANCHOR: Image 1 — Exterior — END ANCHOR: Image 1 — Exterior/);
 
@@ -908,6 +916,50 @@ test('expandSubclipPlan maps 1-, 2- and 3-image scenes into sequential anchor pa
   ], indexedPlan);
   assert.equal(legacy.length, 1);
   assert.equal(legacy[0].duration, 14, 'legacy scene rows are not forced into the sub-clip window');
+
+  // Legacy sliding pairs inside one scene collapse to exclusive pairs:
+  // matching pairs keep their id/narration, overlapping ones are dropped and
+  // an odd leftover image gets a fresh hold pair instead of reusing a photo.
+  const fiveImagePlan = [...IMAGE_PLAN, { label: 'Primary bedroom', category: 'Bedroom' }]
+    .map((photo, index) => ({ ...photo, index }));
+  const repaired = script.expandSubclipPlan([
+    {
+      id: 's5', room: 'Primary bedroom', photoIndexes: [0, 1, 2, 3, 4], duration: 8,
+      subclips: [
+        { id: 'sub-0', startPhotoIndex: 0, endPhotoIndex: 1, duration: 6, narration: 'Opening pair.' },
+        { id: 'sub-1', startPhotoIndex: 1, endPhotoIndex: 2, duration: 6, narration: 'Overlapping middle.' },
+        { id: 'sub-2', startPhotoIndex: 2, endPhotoIndex: 3, duration: 6, narration: 'Matching second pair.' },
+        { id: 'sub-3', startPhotoIndex: 3, endPhotoIndex: 4, duration: 6, narration: 'Overlapping tail.' },
+      ],
+    },
+  ], fiveImagePlan);
+  assert.equal(repaired.length, 3, '5 images become 3 exclusive sub-clips, never 4 sliding pairs');
+  assert.deepEqual(repaired.map((row) => [row.startPhotoIndex, row.endPhotoIndex]), [[0, 1], [2, 3], [4, 4]]);
+  assert.deepEqual(repaired.map((row) => row.subclipId), ['sub-0', 'sub-2', 's5-sub-3']);
+  assert.deepEqual(repaired.map((row) => row.photoIndexes), [[0, 1], [2, 3], [4]]);
+  assert.equal(repaired[0].narration, 'Opening pair.');
+  assert.equal(repaired[1].narration, 'Matching second pair.');
+  assert.equal(repaired[2].narration, undefined, 'the new leftover hold pair starts without orphaned narration');
+  assert.deepEqual(repaired.map((row) => [row.subclipIndex, row.subclipTotal]), [[0, 3], [1, 3], [2, 3]]);
+  assert.deepEqual(repaired.map((row) => [row.position, row.total]), [[1, 3], [2, 3], [3, 3]]);
+  const repairedAnchors = repaired.map((row) => [row.startPhotoIndex, row.endPhotoIndex]);
+  const flatAnchors = repairedAnchors.flatMap(([start, end]) => [...new Set([start, end])]);
+  assert.equal(new Set(flatAnchors).size, flatAnchors.length, 'no image is attached to two exclusive pairs');
+
+  // An anchor-less/empty scene must stay anchor-less: null anchors never
+  // coerce to image 0 and attach a random photo.
+  const emptyScene = script.expandSubclipPlan([
+    {
+      id: 'empty', room: 'Unassigned', photoIndexes: [], duration: 8,
+      subclips: [{ id: 'empty-sub', startPhotoIndex: null, endPhotoIndex: null, duration: 6, narration: '' }],
+    },
+  ], fiveImagePlan);
+  assert.equal(emptyScene.length, 1);
+  assert.equal(emptyScene[0].startPhotoIndex, null);
+  assert.equal(emptyScene[0].endPhotoIndex, null);
+  assert.deepEqual(emptyScene[0].photoIndexes, []);
+  assert.equal(emptyScene[0].startReference, '');
+  assert.equal(emptyScene[0].endReference, '');
 });
 
 test('system instruction resolves default/custom from request and shared settings, always appending guardrails', () => {
@@ -1180,25 +1232,25 @@ test('sequential pipeline expands nested sub-clips with anchor metadata, per-anc
     [
       [1, 3, 'sub-a1', 'scene-a', 0, 0, 6],
       [2, 3, 'sub-b1', 'scene-b', 1, 2, 7],
-      [3, 3, 'sub-b2', 'scene-b', 2, 3, 10],
+      [3, 3, 'sub-b2', 'scene-b', 3, 3, 10],
     ],
-    'clip-start events carry sub-clip id, scene id, anchors and locked duration',
+    'clip-start events carry sub-clip id, scene id, exclusive anchors and locked duration',
   );
   assert.deepEqual(
     completes.map((e) => [e.subclipId, e.scene.startPhotoIndex, e.scene.endPhotoIndex, e.scene.duration, e.scene.subclipIndex, e.scene.subclipTotal]),
     [
       ['sub-a1', 0, 0, 6, 0, 1],
       ['sub-b1', 1, 2, 7, 0, 2],
-      ['sub-b2', 2, 3, 10, 1, 2],
+      ['sub-b2', 3, 3, 10, 1, 2],
     ],
-    'clip-complete events and returned scenes preserve anchors, order and duration',
+    'clip-complete events and returned scenes preserve exclusive anchors, order and duration',
   );
   assert.equal(completes[0].scene.startReference, 'Image 1 — Exterior');
   assert.equal(completes[1].scene.startReference, 'Image 2 — Living room');
   assert.equal(completes[1].scene.endReference, 'Image 3 — Kitchen');
-  assert.equal(completes[2].scene.startReference, 'Image 3 — Kitchen');
+  assert.equal(completes[2].scene.startReference, 'Image 4 — Hallway');
   assert.equal(completes[2].scene.endReference, 'Image 4 — Hallway');
-  assert.deepEqual(result.scenes.map((scene) => scene.photoIndexes), [[0], [1, 2], [2, 3]]);
+  assert.deepEqual(result.scenes.map((scene) => scene.photoIndexes), [[0], [1, 2], [3]]);
 
   const calls = stubCalls.slice(callsBefore);
   const userOf = (call) => call.filter((m) => m.role === 'user').map((m) => m.content).join('\n');
@@ -1221,7 +1273,7 @@ test('sequential pipeline expands nested sub-clips with anchor metadata, per-anc
   assert.match(user2, /START ANCHOR: Image 2 — Living room — END ANCHOR: Image 3 — Kitchen/);
   assert.match(user2, /duration: 7s — narration speech window: 7s/);
   assert.match(user3, /SUB-CLIP 2 OF 2/);
-  assert.match(user3, /START ANCHOR: Image 3 — Kitchen — END ANCHOR: Image 4 — Hallway/);
+  assert.match(user3, /START ANCHOR: Image 4 — Hallway — END ANCHOR: Image 4 — Hallway/);
   assert.match(user3, /END CLIP/);
 
   // Each sequential model call sees only its own anchor pair.
@@ -1234,10 +1286,10 @@ test('sequential pipeline expands nested sub-clips with anchor metadata, per-anc
   assert.doesNotMatch(available2, /Image 1 — Exterior/);
   assert.doesNotMatch(available2, /Image 4 — Hallway/);
   const available3 = availableOf(user3);
-  assert.match(available3, /Image 3 — Kitchen/);
   assert.match(available3, /Image 4 — Hallway/);
   assert.doesNotMatch(available3, /Image 1 — Exterior/);
   assert.doesNotMatch(available3, /Image 2 — Living room/);
+  assert.doesNotMatch(available3, /Image 3 — Kitchen/);
 
   // Continuity flows from sub-clip to sub-clip across scene boundaries.
   assert.match(user2, /Previous sub-clip ended on:/);
