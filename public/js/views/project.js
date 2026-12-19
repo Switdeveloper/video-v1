@@ -3629,6 +3629,135 @@ export default async function render(root, params) {
     return scriptSectionHtml('reference-images', 'Reference Images by Category', summary, body, { className: 'category-accordion-card' });
   }
 
+  // Read-only preview of the exact START → END anchor mapping that will be
+  // sent to the script writer. Each row maps to one sequential sub-clip, so
+  // the order and transitions can be verified before generation starts.
+  function anchorPreviewSection() {
+    const settings = project.script.settings || {};
+    const entries = allSubclips();
+    const photos = currentProperty()?.photos || [];
+    const sceneList = scenes();
+    const totalSeconds = entries.reduce(
+      (sum, entry) => sum + wholeSubclipSeconds(
+        entry.sub.duration ?? entry.scene.duration ?? settings.duration,
+        settings.duration || SUB_CLIP_DEFAULT_SECONDS
+      ),
+      0
+    );
+    const missingCount = entries.filter((entry) => {
+      const startIdx = anchorIndex(entry.sub.startPhotoIndex);
+      const endIdx = anchorIndex(entry.sub.endPhotoIndex);
+      return startIdx == null || endIdx == null || !photos[startIdx] || !photos[endIdx];
+    }).length;
+    const hasScript = entries.some((entry) => String(entry.sub.narration || '').trim());
+    const generating = Boolean(state.generatingScript);
+    const summary = entries.length
+      ? `${sceneList.length} scene${sceneList.length === 1 ? '' : 's'} · ${entries.length} mapped pair${entries.length === 1 ? '' : 's'} · ~${totalSeconds}s${missingCount ? ` · ${missingCount} missing anchor${missingCount === 1 ? '' : 's'}` : ''}`
+      : 'No anchor pairs yet';
+
+    const pairHtml = (entry) => {
+      const { scene, sub } = entry;
+      const startIdx = anchorIndex(sub.startPhotoIndex);
+      const endIdx = anchorIndex(sub.endPhotoIndex);
+      const startPhoto = startIdx != null ? photos[startIdx] : null;
+      const endPhoto = endIdx != null ? photos[endIdx] : null;
+      const sameAnchor = startIdx != null && startIdx === endIdx;
+      const startTitle = startIdx != null ? propertyPhotoTitle(startIdx) : 'No start anchor';
+      const endTitle = endIdx != null ? propertyPhotoTitle(endIdx) : 'No end anchor';
+      const missing = !startPhoto || !endPhoto;
+      const presenter = subclipIsPresenter(scene, sub);
+      const seconds = wholeSubclipSeconds(
+        sub.duration ?? scene.duration ?? settings.duration,
+        settings.duration || SUB_CLIP_DEFAULT_SECONDS
+      );
+      const camera = String(scene.camera || '').trim();
+      const direction = String(sub.visualPrompt || scene.direction || '').trim();
+      const narration = String(sub.narration || '').trim();
+      const narrationPreview = narration.length > 220 ? `${narration.slice(0, 220)}…` : narration;
+      return `<article class="anchor-pair-card${missing ? ' is-missing' : ''}" data-anchor-pair="${esc(sub.id)}">
+        <div class="anchor-pair-head">
+          <div class="flex wrap" style="gap:6px;align-items:center">
+            ${clipBadgeHtml(entry.flatIndex, entry.flatTotal)}
+            <span class="chip">${icon('clock')} ${esc(seconds)}s</span>
+            <span class="badge ${presenter ? 'ready' : 'draft'}">${presenter ? 'Presenter' : 'B-roll'}</span>
+            ${sameAnchor ? '<span class="chip">Single-image hold</span>' : ''}
+            ${missing ? '<span class="badge failed">Missing anchor</span>' : ''}
+          </div>
+          <span class="tiny faint">Scene ${entry.sceneIndex + 1} · Pair ${entry.subIndex + 1}/${entry.subTotal} · Clip ${entry.flatIndex + 1}/${entry.flatTotal}</span>
+        </div>
+        <div class="anchor-pair-frames">
+          <figure class="anchor-frame anchor-frame-start">
+            <div class="anchor-frame-media">
+              ${startPhoto ? `<img src="${esc(startPhoto)}" alt="START anchor — ${esc(startTitle)}" loading="lazy" />` : `<div class="anchor-frame-empty">${icon('image')}<span>No start image</span></div>`}
+            </div>
+            <figcaption>
+              <span class="anchor-tag start">START</span>
+              <span class="anchor-frame-title" title="${esc(startTitle)}">${esc(startTitle)}</span>
+            </figcaption>
+          </figure>
+          <div class="anchor-transition" aria-hidden="true">
+            <span class="anchor-transition-arrow">${icon('right')}</span>
+            ${camera ? `<span class="anchor-transition-label" title="${esc(camera)}">${esc(camera)}</span>` : ''}
+          </div>
+          <figure class="anchor-frame anchor-frame-end">
+            <div class="anchor-frame-media">
+              ${endPhoto ? `<img src="${esc(endPhoto)}" alt="END anchor — ${esc(endTitle)}" loading="lazy" />` : `<div class="anchor-frame-empty">${icon('image')}<span>No end image</span></div>`}
+            </div>
+            <figcaption>
+              <span class="anchor-tag end">END</span>
+              <span class="anchor-frame-title" title="${esc(endTitle)}">${esc(endTitle)}</span>
+            </figcaption>
+          </figure>
+        </div>
+        ${direction ? `<p class="anchor-pair-direction tiny muted">${esc(direction)}</p>` : ''}
+        ${narrationPreview ? `<p class="anchor-pair-narration">${esc(narrationPreview)}</p>` : ''}
+      </article>`;
+    };
+
+    let groupsHtml = '';
+    if (entries.length) {
+      const sceneGroups = new Map();
+      entries.forEach((entry) => {
+        if (!sceneGroups.has(entry.sceneId)) sceneGroups.set(entry.sceneId, []);
+        sceneGroups.get(entry.sceneId).push(entry);
+      });
+      groupsHtml = [...sceneGroups.values()].map((sceneEntries) => {
+        const scene = sceneEntries[0].scene;
+        const sceneIndex = sceneEntries[0].sceneIndex;
+        return `<section class="anchor-scene-group">
+          <div class="anchor-scene-head">
+            <span class="priority-badge">Scene ${sceneIndex + 1}</span>
+            <strong>${esc(scene.room || `Scene ${sceneIndex + 1}`)}</strong>
+            <span class="tiny muted">${sceneEntries.length} mapped pair${sceneEntries.length === 1 ? '' : 's'}</span>
+            ${scene.timestamp ? `<span class="chip timestamp-chip">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}
+          </div>
+          <div class="anchor-pair-list">${sceneEntries.map(pairHtml).join('')}</div>
+        </section>`;
+      }).join('');
+    }
+
+    const canGenerate = entries.length > 0 && missingCount === 0 && !generating;
+    const generateLabel = generating
+      ? '<span class="spinner light"></span> Generating script…'
+      : `${icon('sparkles')} ${hasScript ? 'Regenerate script' : 'Generate script'}`;
+    const body = `<div class="anchor-preview-toolbar">
+        <div class="anchor-preview-stats">
+          <span class="chip">${icon('film')} ${sceneList.length} scene${sceneList.length === 1 ? '' : 's'}</span>
+          <span class="chip">${icon('image')} ${entries.length} mapped pair${entries.length === 1 ? '' : 's'}</span>
+          <span class="chip">${icon('clock')} ~${totalSeconds}s</span>
+          <span class="badge ${hasScript ? 'completed' : 'draft'}">${hasScript ? 'Script written' : 'Script not generated'}</span>
+        </div>
+        <button type="button" class="btn btn-accent" data-gen-all-script ${canGenerate ? '' : 'disabled'} title="${entries.length ? (missingCount ? 'Resolve missing anchors before generating the script.' : 'Generate the script for this exact anchor sequence.') : 'No anchor pairs to generate.'}">${generateLabel}</button>
+      </div>
+      <p class="small muted mt-2" style="margin-bottom:0">Each row below is one sub-clip. Confirm every START and END anchor and the transition between them before generating.</p>
+      ${generating ? `<div class="callout info mt-3 anchor-preview-progress">${icon('sparkles')} <div><strong>Writing the script…</strong><div class="small" style="margin-top:2px">${esc(state.scriptStatus || 'Preparing the anchor-paired sequence…')}</div></div></div>` : ''}
+      ${missingCount ? `<div class="callout warn mt-3">${icon('alert')} <div><strong>${missingCount} mapped pair${missingCount === 1 ? '' : 's'} missing a START or END anchor.</strong><div class="small" style="margin-top:2px">Fix the image mapping in Reference Images by Category before generating the script.</div></div></div>` : ''}
+      ${entries.length
+        ? `<div class="anchor-preview-list mt-3">${groupsHtml}</div>`
+        : `<div class="empty mt-3" style="padding:24px 16px"><div class="empty-icon">${icon('image')}</div><h3>No anchor pairs to review</h3><p>Add property photos and arrange them in Reference Images by Category to build the START → END mapping.</p></div>`}`;
+    return scriptSectionHtml('anchor-preview', 'Review & Anchor Mapping Preview', summary, body, { className: 'anchor-preview-section' });
+  }
+
   function stepScript() {
     // Safety check: ensure we have a valid property
     const property = currentProperty();
@@ -3656,6 +3785,7 @@ export default async function render(root, params) {
       { key: 'system-instruction', html: systemInstructionSection() },
       { key: 'system-prompts', html: systemPromptManagerHtml() },
       { key: 'reference-images', html: referenceImagesSection(photos, groups) },
+      { key: 'anchor-preview', html: anchorPreviewSection() },
     ];
     return `<div class="system-instruction-only">
       ${scriptSectionsToolbar(sections.map((item) => item.key))}
