@@ -428,6 +428,9 @@ export default async function render(root, params) {
     // Category accordion state for the Script step. Categories start in the
     // compact (collapsed) view; labels listed here are expanded.
     expandedCategories: new Set(),
+    // Top-level Script step section accordions. Every section starts in the
+    // compact view; keys listed here are expanded.
+    expandedScriptSections: new Set(),
   };
 
   project.imageAnalysis = project.imageAnalysis && typeof project.imageAnalysis === 'object' ? project.imageAnalysis : null;
@@ -3339,6 +3342,42 @@ export default async function render(root, params) {
     return normaliseSystemPrompts(settings.systemPrompts, settings.systemInstructionCustom);
   }
 
+  // Shared accordion wrapper for every section on the Script step. All
+  // sections start compact (collapsed) and keep their expansion state in
+  // state.expandedScriptSections across step body repaints.
+  function scriptSectionHtml(key, title, summary, body, options = {}) {
+    const expanded = state.expandedScriptSections instanceof Set && state.expandedScriptSections.has(key);
+    const panelId = `script-section-panel-${key}`;
+    const extraClass = options.className ? ` ${options.className}` : '';
+    return `<section class="card card-pad script-section${extraClass} ${expanded ? 'is-expanded' : 'is-collapsed'}" data-script-section="${esc(key)}">
+      <div class="script-section-head">
+        <button type="button" class="script-section-toggle" data-toggle-script-section="${esc(key)}" aria-expanded="${expanded ? 'true' : 'false'}" aria-controls="${panelId}" title="${expanded ? 'Collapse' : 'Expand'} ${esc(title)}">
+          <span class="script-section-chevron" aria-hidden="true">${icon(expanded ? 'chevron-down' : 'chevron-right')}</span>
+          <span class="script-section-title">${esc(title)}</span>
+          ${summary ? `<span class="script-section-summary tiny muted">${esc(summary)}</span>` : ''}
+          <span class="script-section-state tiny">${expanded ? 'Expanded' : 'Compact'}</span>
+        </button>
+      </div>
+      <div class="script-section-panel" id="${panelId}" data-script-section-panel="${esc(key)}" ${expanded ? '' : 'hidden'}>
+        ${body}
+      </div>
+    </section>`;
+  }
+
+  function scriptSectionsToolbar(keys) {
+    const expandedSet = state.expandedScriptSections instanceof Set ? state.expandedScriptSections : new Set();
+    const expandedCount = keys.filter((key) => expandedSet.has(key)).length;
+    const allExpanded = keys.length > 0 && expandedCount === keys.length;
+    const allCollapsed = expandedCount === 0;
+    return `<div class="script-sections-toolbar" role="group" aria-label="Script section visibility">
+      <span class="tiny muted" data-script-section-expanded-count>${expandedCount} of ${keys.length} sections expanded</span>
+      <div class="flex" style="gap:6px;flex-wrap:wrap">
+        <button type="button" class="btn btn-sm" data-script-expand-all ${allExpanded ? 'disabled' : ''} title="Expand every script section">${icon('chevron-down')} Expand all</button>
+        <button type="button" class="btn btn-sm" data-script-collapse-all ${allCollapsed ? 'disabled' : ''} title="Collapse every script section">${icon('chevron-up')} Collapse all</button>
+      </div>
+    </div>`;
+  }
+
   function systemPromptManagerHtml() {
     const settings = project.script.settings || {};
     const sysInfo = systemInstructionInfo();
@@ -3364,12 +3403,13 @@ export default async function render(root, params) {
         <p class="system-prompt-preview">${esc(item.prompt)}</p>
       </div>`;
     }).join('');
-    return `<div class="card card-pad mt-3 system-prompt-manager" data-system-prompt-manager>
-      <div class="between wrap" style="gap:10px;align-items:flex-start">
-        <div>
-          <h3 style="margin:0;font-size:15px">System Prompt Manager</h3>
-          <p class="small muted" style="margin:4px 0 0">Save, edit and select custom system prompts. The selected prompt overrides the built-in System Instruction before every OpenRouter request; mandatory guardrails are still appended by the server.</p>
-        </div>
+    const selectedPrompt = prompts.find((item) => item.id === selectedId) || null;
+    const summary = prompts.length
+      ? `${prompts.length} saved · ${selectedPrompt ? `override “${selectedPrompt.name}”` : 'built-in default active'}`
+      : 'No saved prompts · built-in default active';
+    const body = `<div class="system-prompt-manager" data-system-prompt-manager>
+      <div class="between wrap" style="gap:10px;align-items:center">
+        <p class="small muted" style="margin:0">Save, edit and select custom system prompts. The selected prompt overrides the built-in System Instruction before every OpenRouter request; mandatory guardrails are still appended by the server.</p>
         <button type="button" class="btn btn-sm btn-accent" data-new-system-prompt>${icon('plus')} New prompt</button>
       </div>
       <div class="system-prompt-list mt-3">
@@ -3407,6 +3447,7 @@ export default async function render(root, params) {
         </div>
       </div>` : ''}
     </div>`;
+    return scriptSectionHtml('system-prompts', 'System Prompt Manager', summary, body, { className: 'system-prompt-manager-card' });
   }
 
   function videoSettingsCard() {
@@ -3445,13 +3486,11 @@ export default async function render(root, params) {
         ? `Auto: ${imageCount} reference image${imageCount === 1 ? '' : 's'} ÷ ${Number(perScene)} image${Number(perScene) === 1 ? '' : 's'} per scene = ${effectiveScenes} scene${effectiveScenes === 1 ? '' : 's'}.`
         : `Blank: set Number of Images per Scene to derive the count from the ${imageCount} reference image${imageCount === 1 ? '' : 's'} (fallback 6).`)
       : 'How many scenes / sub-clips to divide the tour into (1–12).';
-    return `<div class="card card-pad video-settings-card">
-      <div class="between wrap" style="gap:10px;align-items:flex-start">
-        <div>
-          <h3 style="margin:0;font-size:15px">Video Settings</h3>
-          <p class="small muted" style="margin:4px 0 0">Optional controls for the tour plan and rendered clips. Leave optional numeric fields blank to use automatic defaults.</p>
-        </div>
-      </div>
+    const chosenModelLabel = selectedModel
+      ? (modelById.get(selectedModel) || selectedModel)
+      : (defaultModel ? `Default — ${defaultModel}` : 'Default model');
+    const summary = `${resolution} · ${chosenModelLabel} · presenter ${presenterOn ? 'shown' : 'hidden'}`;
+    const body = `<p class="small muted" style="margin:0">Optional controls for the tour plan and rendered clips. Leave optional numeric fields blank to use automatic defaults.</p>
       <div class="config-grid mt-3">
         <label class="field">
           <span class="label">Number of Scenes</span>
@@ -3499,49 +3538,37 @@ export default async function render(root, params) {
           <span class="switch-track"></span>
           <span class="switch-label">${presenterOn ? 'Show presenter' : 'Presenter hidden'}</span>
         </label>
-      </div>
-    </div>`;
+      </div>`;
+    return scriptSectionHtml('video-settings', 'Video Settings', summary, body, { className: 'video-settings-card' });
   }
 
-  function stepScript() {
-    const settings = project.script.settings || {};
+  function systemInstructionSection() {
     const sysInfo = systemInstructionInfo();
-    
-    // Safety check: ensure we have a valid property
-    const property = currentProperty();
-    if (!property) {
-      // Handle the case where property is not yet available
-      return `<div class="system-instruction-only">
-        ${videoSettingsCard()}
-        <div class="mt-3">
-          <div class="between wrap" style="gap:8px;align-items:center">
-            <h3 style="margin:0 0 8px">System Instruction</h3>
-            <span class="badge ${sysInfo.usingCustom ? 'completed' : 'draft'}">${sysInfo.usingCustom ? `Custom: ${esc(sysInfo.promptName)}` : 'Built-in default'}</span>
-          </div>
-          <div class="mono small" style="background:#ffffff;border:1px solid #e1e4e8;padding:12px;border-radius:6px;white-space:pre-wrap;max-height:300px;overflow:auto;color:#24292e">${esc(sysInfo.active)}</div>
-          <p class="small muted">Property data is still loading. Please wait...</p>
-        </div>
-        ${systemPromptManagerHtml()}
-      </div>`;
-    }
-    
-    const photos = property?.photos || [];
-    // Ensure every photo has an entry so users can rearrange images within categories
-    ensureImageOrder(photos);
-    const groups = photos.length ? categoryGroupsOrdered() : [];
+    const summary = sysInfo.usingCustom
+      ? `Custom override · ${sysInfo.promptName}`
+      : 'Built-in default · guardrails enforced';
+    const body = `<div class="between wrap" style="gap:8px;align-items:center">
+        <span class="badge ${sysInfo.usingCustom ? 'completed' : 'draft'}">${sysInfo.usingCustom ? `Custom: ${esc(sysInfo.promptName)}` : 'Built-in default'}</span>
+        <span class="tiny muted">${sysInfo.usingCustom ? 'Overrides the built-in default; mandatory guardrails are still appended.' : 'Mandatory guardrails are appended automatically.'}</span>
+      </div>
+      <div class="mono small system-instruction-box mt-2">${esc(sysInfo.active)}</div>
+      ${sysInfo.usingCustom ? `<p class="tiny muted mt-2" style="margin-bottom:0">Custom override active — “${esc(sysInfo.promptName)}”. Mandatory guardrails remain enforced.</p>` : ''}`;
+    return scriptSectionHtml('system-instruction', 'System Instruction', summary, body);
+  }
 
-    let categoryArrangementHtml = '';
+  function referenceImagesSection(photos, groups) {
+    const imageCount = photos.length;
+    const summary = groups.length
+      ? `${imageCount} image${imageCount === 1 ? '' : 's'} · ${groups.length} categor${groups.length === 1 ? 'y' : 'ies'}`
+      : 'No images to arrange';
+    let body;
     if (groups.length) {
       const expandedSet = state.expandedCategories instanceof Set ? state.expandedCategories : new Set();
       const expandedCount = groups.filter(([label]) => expandedSet.has(label)).length;
       const allExpanded = expandedCount === groups.length;
       const allCollapsed = expandedCount === 0;
-      categoryArrangementHtml = `<div class="card card-pad mt-3 category-accordion-card">
-        <div class="between wrap" style="gap:10px;align-items:flex-start">
-          <div>
-            <h3 style="margin:0;font-size:15px">Reference Images by Category</h3>
-            <p class="small muted" style="margin:4px 0 0">Arrange the order of categories and images within each category for the script sequence. Categories start compact — expand a section to view and rearrange its images.</p>
-          </div>
+      body = `<div class="between wrap" style="gap:10px;align-items:flex-start">
+          <p class="small muted" style="margin:0">Arrange the order of categories and images within each category for the script sequence. Categories start compact — expand a category to view and rearrange its images.</p>
           <div class="category-accordion-toolbar" role="group" aria-label="Category section visibility">
             <span class="tiny muted" data-category-expanded-count>${expandedCount} of ${groups.length} expanded</span>
             <button type="button" class="btn btn-sm" data-category-expand-all ${allExpanded ? 'disabled' : ''} title="Expand every category section">${icon('chevron-down')} Expand all</button>
@@ -3595,24 +3622,46 @@ export default async function render(root, params) {
               </div>
             </section>`;
           }).join('')}
-        </div>
-      </div>`;
+        </div>`;
     } else {
-      categoryArrangementHtml = `<div class="card card-pad mt-3 empty" style="padding:28px 16px"><div class="empty-icon">${icon('image')}</div><h3>No images to arrange</h3><p>Add property photos first, then analyze them to create categories.</p></div>`;
+      body = `<div class="empty" style="padding:18px 12px"><div class="empty-icon">${icon('image')}</div><h3>No images to arrange</h3><p>Add property photos first, then analyze them to create categories.</p></div>`;
+    }
+    return scriptSectionHtml('reference-images', 'Reference Images by Category', summary, body, { className: 'category-accordion-card' });
+  }
+
+  function stepScript() {
+    // Safety check: ensure we have a valid property
+    const property = currentProperty();
+    if (!property) {
+      const sections = [
+        { key: 'video-settings', html: videoSettingsCard() },
+        { key: 'system-instruction', html: systemInstructionSection() },
+        { key: 'system-prompts', html: systemPromptManagerHtml() },
+      ];
+      return `<div class="system-instruction-only">
+        ${scriptSectionsToolbar(sections.map((item) => item.key))}
+        <div class="script-sections mt-3">
+          ${sections.map((item) => item.html).join('')}
+        </div>
+        <p class="small muted mt-3">Property data is still loading. Please wait…</p>
+      </div>`;
     }
 
+    const photos = property.photos || [];
+    // Ensure every photo has an entry so users can rearrange images within categories
+    ensureImageOrder(photos);
+    const groups = photos.length ? categoryGroupsOrdered() : [];
+    const sections = [
+      { key: 'video-settings', html: videoSettingsCard() },
+      { key: 'system-instruction', html: systemInstructionSection() },
+      { key: 'system-prompts', html: systemPromptManagerHtml() },
+      { key: 'reference-images', html: referenceImagesSection(photos, groups) },
+    ];
     return `<div class="system-instruction-only">
-      ${videoSettingsCard()}
-      <div class="mt-3">
-        <div class="between wrap" style="gap:8px;align-items:center">
-          <h3 style="margin:0 0 8px">System Instruction</h3>
-          <span class="badge ${sysInfo.usingCustom ? 'completed' : 'draft'}">${sysInfo.usingCustom ? `Custom: ${esc(sysInfo.promptName)}` : 'Built-in default'}</span>
-        </div>
-        <div class="mono small" style="background:#ffffff;border:1px solid #e1e4e8;padding:12px;border-radius:6px;white-space:pre-wrap;max-height:300px;overflow:auto;color:#24292e">${esc(sysInfo.active)}</div>
-        ${sysInfo.usingCustom ? `<p class="tiny muted mt-2">Custom override active — “${esc(sysInfo.promptName)}”. Mandatory guardrails remain enforced.</p>` : ''}
+      ${scriptSectionsToolbar(sections.map((item) => item.key))}
+      <div class="script-sections mt-3">
+        ${sections.map((item) => item.html).join('')}
       </div>
-      ${systemPromptManagerHtml()}
-      ${categoryArrangementHtml}
     </div>`;
   }
 
@@ -4434,6 +4483,33 @@ function stepVoice() {
 
   // ── Event wiring (attached once per mount) ───────────────────────────
   root.addEventListener('click', async (e) => {
+    if (e.target.closest('[data-script-expand-all]')) {
+      const keys = [...root.querySelectorAll('[data-toggle-script-section]')]
+        .map((btn) => btn.dataset.toggleScriptSection || '')
+        .filter(Boolean);
+      state.expandedScriptSections = new Set(keys);
+      paintStepBodyOnly();
+      return;
+    }
+
+    if (e.target.closest('[data-script-collapse-all]')) {
+      state.expandedScriptSections = new Set();
+      paintStepBodyOnly();
+      return;
+    }
+
+    const toggleScriptSectionBtn = e.target.closest('[data-toggle-script-section]');
+    if (toggleScriptSectionBtn) {
+      const key = toggleScriptSectionBtn.dataset.toggleScriptSection || '';
+      if (!key) return;
+      const expanded = new Set(state.expandedScriptSections instanceof Set ? state.expandedScriptSections : []);
+      if (expanded.has(key)) expanded.delete(key);
+      else expanded.add(key);
+      state.expandedScriptSections = expanded;
+      paintStepBodyOnly();
+      return;
+    }
+
     if (e.target.closest('[data-category-expand-all]')) {
       state.expandedCategories = new Set(categoryGroupsOrdered().map(([label]) => label));
       paintStepBodyOnly();
