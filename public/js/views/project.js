@@ -425,6 +425,9 @@ export default async function render(root, params) {
     editingSystemPromptId: null,
     systemPromptName: '',
     systemPromptDraft: '',
+    // Category accordion state for the Script step. Categories start in the
+    // compact (collapsed) view; labels listed here are expanded.
+    expandedCategories: new Set(),
   };
 
   project.imageAnalysis = project.imageAnalysis && typeof project.imageAnalysis === 'object' ? project.imageAnalysis : null;
@@ -3529,11 +3532,20 @@ export default async function render(root, params) {
 
     let categoryArrangementHtml = '';
     if (groups.length) {
-      categoryArrangementHtml = `<div class="card card-pad mt-3">
+      const expandedSet = state.expandedCategories instanceof Set ? state.expandedCategories : new Set();
+      const expandedCount = groups.filter(([label]) => expandedSet.has(label)).length;
+      const allExpanded = expandedCount === groups.length;
+      const allCollapsed = expandedCount === 0;
+      categoryArrangementHtml = `<div class="card card-pad mt-3 category-accordion-card">
         <div class="between wrap" style="gap:10px;align-items:flex-start">
           <div>
             <h3 style="margin:0;font-size:15px">Reference Images by Category</h3>
-            <p class="small muted" style="margin:4px 0 0">Arrange the order of categories and images within each category for the script sequence.</p>
+            <p class="small muted" style="margin:4px 0 0">Arrange the order of categories and images within each category for the script sequence. Categories start compact — expand a section to view and rearrange its images.</p>
+          </div>
+          <div class="category-accordion-toolbar" role="group" aria-label="Category section visibility">
+            <span class="tiny muted" data-category-expanded-count>${expandedCount} of ${groups.length} expanded</span>
+            <button type="button" class="btn btn-sm" data-category-expand-all ${allExpanded ? 'disabled' : ''} title="Expand every category section">${icon('chevron-down')} Expand all</button>
+            <button type="button" class="btn btn-sm" data-category-collapse-all ${allCollapsed ? 'disabled' : ''} title="Collapse every category section">${icon('chevron-up')} Collapse all</button>
           </div>
         </div>
         <div class="category-priority mt-3">
@@ -3546,35 +3558,45 @@ export default async function render(root, params) {
           </div>
         </div>
         <div class="category-rows mt-3">
-          ${groups.map(([label, items], groupIndex) => `
-            <section class="category-row" data-category-row="${esc(label)}">
-              <div class="category-row-head">
-                <div class="flex" style="gap:8px;align-items:center">
+          ${groups.map(([label, items], groupIndex) => {
+            const expanded = expandedSet.has(label);
+            const panelId = `category-panel-${groupIndex}`;
+            return `
+            <section class="category-row category-accordion-item ${expanded ? 'is-expanded' : 'is-collapsed'}" data-category-row="${esc(label)}" data-category-accordion="${esc(label)}">
+              <div class="category-row-head category-accordion-head">
+                <button type="button" class="category-accordion-toggle" data-toggle-category="${esc(label)}" aria-expanded="${expanded ? 'true' : 'false'}" aria-controls="${panelId}" title="${expanded ? 'Collapse' : 'Expand'} ${esc(label)} category">
+                  <span class="category-accordion-chevron" aria-hidden="true">${icon(expanded ? 'chevron-down' : 'chevron-right')}</span>
                   <span class="priority-badge" title="Category priority ${groupIndex + 1}">#${groupIndex + 1}</span>
                   <span class="category-pill">${esc(label)}</span>
                   <span class="tiny muted">${items.length} image${items.length === 1 ? '' : 's'}</span>
+                  <span class="category-accordion-state tiny">${expanded ? 'Expanded' : 'Compact'}</span>
+                </button>
+                <div class="category-accordion-actions flex" style="gap:6px;align-items:center">
                   <button type="button" class="btn btn-sm" data-move-category="${esc(label)}" data-direction="up" ${groupIndex === 0 ? 'disabled' : ''} title="Move category up">${icon('chevron-up')}</button>
                   <button type="button" class="btn btn-sm" data-move-category="${esc(label)}" data-direction="down" ${groupIndex === groups.length - 1 ? 'disabled' : ''} title="Move category down">${icon('chevron-down')}</button>
                 </div>
               </div>
-              <div class="category-strip" data-category="${esc(label)}" aria-label="${esc(label)} images">
-                ${items.map(({ index, src }, pos) => `<div class="category-thumb" data-plan-drag="${index}" data-category-strip="${esc(label)}" data-photo-plan-item="${index}" draggable="true">
-                  <div class="category-thumb-media"><img src="${esc(src)}" alt="Property image ${index + 1}" loading="lazy" /><span class="category-thumb-num">${index + 1}</span></div>
-                  <div class="thumb-move-controls" style="margin:4px 0; text-align:center; display:flex; gap:4px; justify-content:center;">
-                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="left" ${pos === 0 ? 'disabled' : ''} title="Move left">${icon('chevron-left')}</button>
-                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="right" ${pos === items.length - 1 ? 'disabled' : ''} title="Move right">${icon('chevron-right')}</button>
-                  </div>
-                  <select class="select select-sm" data-image-label-select="${index}" aria-label="Category for image ${index + 1}">
-                    ${ROOM_LABELS.map((opt) => `<option value="${esc(opt)}" ${opt === propertyPhotoLabel(index) ? 'selected' : ''}>${esc(opt)}</option>`).join('')}
-                    ${customCategories.length ? `<optgroup label="Saved categories">${customCategories.map((opt) => `<option value="${esc(opt)}" ${opt === propertyPhotoLabel(index) ? 'selected' : ''}>${esc(opt)}</option>`).join('')}</optgroup>` : ''}
-                    <option value="__custom__" ${!ROOM_LABELS.some(o => o === propertyPhotoLabel(index)) && !customCategories.some(o => o === propertyPhotoLabel(index)) ? 'selected' : ''}>Custom…</option>
-                  </select>
-                  <input class="input input-sm ${propertyPhotoLabel(index) === '__custom__' || (!ROOM_LABELS.some(o => o === propertyPhotoLabel(index)) && !customCategories.some(o => o === propertyPhotoLabel(index))) ? '' : 'hidden'}" data-image-label-custom="${index}" value="${esc(propertyPhotoLabel(index))}" placeholder="Custom tag" />
-                </div>`).join('')}
+              <div class="category-accordion-panel" id="${panelId}" data-category-panel="${esc(label)}" role="region" aria-label="${esc(label)} images" ${expanded ? '' : 'hidden'}>
+                <div class="category-strip" data-category="${esc(label)}" aria-label="${esc(label)} images">
+                  ${items.map(({ index, src }, pos) => `<div class="category-thumb" data-plan-drag="${index}" data-category-strip="${esc(label)}" data-photo-plan-item="${index}" draggable="true">
+                    <div class="category-thumb-media"><img src="${esc(src)}" alt="Property image ${index + 1}" loading="lazy" /><span class="category-thumb-num">${index + 1}</span></div>
+                    <div class="thumb-move-controls" style="margin:4px 0; text-align:center; display:flex; gap:4px; justify-content:center;">
+                      <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="left" ${pos === 0 ? 'disabled' : ''} title="Move left">${icon('chevron-left')}</button>
+                      <button type="button" class="btn btn-sm btn-icon btn-ghost" data-move-image="${index}" data-direction="right" ${pos === items.length - 1 ? 'disabled' : ''} title="Move right">${icon('chevron-right')}</button>
+                    </div>
+                    <select class="select select-sm" data-image-label-select="${index}" aria-label="Category for image ${index + 1}">
+                      ${ROOM_LABELS.map((opt) => `<option value="${esc(opt)}" ${opt === propertyPhotoLabel(index) ? 'selected' : ''}>${esc(opt)}</option>`).join('')}
+                      ${customCategories.length ? `<optgroup label="Saved categories">${customCategories.map((opt) => `<option value="${esc(opt)}" ${opt === propertyPhotoLabel(index) ? 'selected' : ''}>${esc(opt)}</option>`).join('')}</optgroup>` : ''}
+                      <option value="__custom__" ${!ROOM_LABELS.some(o => o === propertyPhotoLabel(index)) && !customCategories.some(o => o === propertyPhotoLabel(index)) ? 'selected' : ''}>Custom…</option>
+                    </select>
+                    <input class="input input-sm ${propertyPhotoLabel(index) === '__custom__' || (!ROOM_LABELS.some(o => o === propertyPhotoLabel(index)) && !customCategories.some(o => o === propertyPhotoLabel(index))) ? '' : 'hidden'}" data-image-label-custom="${index}" value="${esc(propertyPhotoLabel(index))}" placeholder="Custom tag" />
+                  </div>`).join('')}
+                </div>
               </div>
-            </section>`).join('')}
-          </div>
-        `;
+            </section>`;
+          }).join('')}
+        </div>
+      </div>`;
     } else {
       categoryArrangementHtml = `<div class="card card-pad mt-3 empty" style="padding:28px 16px"><div class="empty-icon">${icon('image')}</div><h3>No images to arrange</h3><p>Add property photos first, then analyze them to create categories.</p></div>`;
     }
@@ -4412,6 +4434,30 @@ function stepVoice() {
 
   // ── Event wiring (attached once per mount) ───────────────────────────
   root.addEventListener('click', async (e) => {
+    if (e.target.closest('[data-category-expand-all]')) {
+      state.expandedCategories = new Set(categoryGroupsOrdered().map(([label]) => label));
+      paintStepBodyOnly();
+      return;
+    }
+
+    if (e.target.closest('[data-category-collapse-all]')) {
+      state.expandedCategories = new Set();
+      paintStepBodyOnly();
+      return;
+    }
+
+    const toggleCategoryBtn = e.target.closest('[data-toggle-category]');
+    if (toggleCategoryBtn) {
+      const label = toggleCategoryBtn.dataset.toggleCategory || '';
+      if (!label) return;
+      const expanded = new Set(state.expandedCategories instanceof Set ? state.expandedCategories : []);
+      if (expanded.has(label)) expanded.delete(label);
+      else expanded.add(label);
+      state.expandedCategories = expanded;
+      paintStepBodyOnly();
+      return;
+    }
+
     if (e.target.closest('[data-cancel-new-style]')) {
       state.showNewStyle = false;
       state.newStyleName = '';

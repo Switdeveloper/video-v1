@@ -379,6 +379,25 @@ p { margin: 0; }
 .priority-badge { display: inline-grid; place-content: center; min-width: 26px; height: 20px; padding: 0 6px; border-radius: 6px; background: var(--brand-soft); color: var(--brand); font-size: 10.5px; font-weight: 750; letter-spacing: 0.02em; }
 .category-row { border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); padding: 10px 12px; }
 .category-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+/* Reference Images by Category accordion */
+.category-accordion-card .category-accordion-toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.category-accordion-card .category-accordion-toolbar .btn { display: inline-flex; align-items: center; gap: 5px; }
+.category-accordion-card .category-accordion-toolbar .btn .icon { width: 12px; height: 12px; }
+.category-accordion-item { transition: border-color 0.15s, box-shadow 0.15s; }
+.category-accordion-item.is-expanded { border-color: var(--line-2); box-shadow: 0 1px 4px rgba(20, 16, 14, 0.06); }
+.category-accordion-head { margin-bottom: 0; align-items: center; gap: 10px; flex-wrap: wrap; }
+.category-accordion-item.is-expanded .category-accordion-head { margin-bottom: 8px; }
+.category-accordion-toggle { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.category-accordion-toggle:focus-visible { outline: 2px solid var(--brand); outline-offset: 3px; border-radius: 8px; }
+.category-accordion-chevron { flex: 0 0 auto; display: inline-grid; place-content: center; width: 22px; height: 22px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--muted); transition: background 0.15s, color 0.15s, border-color 0.15s; }
+.category-accordion-chevron .icon { width: 12px; height: 12px; }
+.category-accordion-toggle:hover .category-accordion-chevron { color: var(--ink); border-color: var(--line-2); background: var(--surface-2); }
+.category-accordion-item.is-expanded .category-accordion-chevron { color: var(--brand); border-color: var(--brand); background: var(--brand-soft); }
+.category-accordion-state { margin-left: auto; padding: 2px 7px; border-radius: 999px; background: var(--surface-3); color: var(--muted); font-size: 9.5px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; white-space: nowrap; }
+.category-accordion-item.is-expanded .category-accordion-state { background: var(--brand-soft); color: var(--brand); }
+.category-accordion-actions { flex: 0 0 auto; }
+.category-accordion-panel[hidden] { display: none; }
+.category-accordion-panel { padding-top: 2px; }
 .category-pill { display: inline-flex; align-items: center; border-radius: 999px; padding: 3px 10px; font-size: 11.5px; font-weight: 650; background: var(--brand-soft); color: var(--brand); }
 .category-strip { display: flex; gap: 9px; overflow-x: auto; padding: 2px 1px 6px; }
 .category-thumb { flex: 0 0 132px; display: flex; flex-direction: column; gap: 5px; }
