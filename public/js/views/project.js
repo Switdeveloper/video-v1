@@ -62,16 +62,27 @@ function wholeClipSeconds(value, fallback = 8) {
   return clamp(Math.ceil(Math.round(seconds * 100) / 100), 4, 30);
 }
 
-// Sub-clips are locked to the 5–8 whole-second anchor-pair window. The total
+// Sub-clips are locked to the 5–10 whole-second anchor-pair window. The total
 // rendered clip (including presenter walk-in/tail) always lives in this range.
 const SUB_CLIP_MIN_SECONDS = 5;
-const SUB_CLIP_MAX_SECONDS = 8;
+const SUB_CLIP_MAX_SECONDS = 10;
 const SUB_CLIP_DEFAULT_SECONDS = 5;
+const IMAGES_PER_SCENE_MAX = 20;
+const TOTAL_DURATION_MAX = 600;
 
 function wholeSubclipSeconds(value, fallback = SUB_CLIP_DEFAULT_SECONDS) {
   const n = Number(value);
   const seconds = Number.isFinite(n) && n > 0 ? n : Number(fallback) || SUB_CLIP_DEFAULT_SECONDS;
   return clamp(Math.ceil(Math.round(seconds * 100) / 100), SUB_CLIP_MIN_SECONDS, SUB_CLIP_MAX_SECONDS);
+}
+
+// Optional numeric settings: blank/null stays null (automatic), otherwise
+// round to a whole number and clamp into the allowed range.
+function optionalWholeNumber(value, min, max) {
+  if (value == null || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  return clamp(Math.round(n), min, max);
 }
 
 // Null-safe property photo anchor parser. Never coerce null/'' to 0.
@@ -286,6 +297,19 @@ export default async function render(root, params) {
     project.script.settings.videoStyle = firstCustom ? firstCustom.value : '';
   }
   project.script.settings.instructionCustom = project.script.settings.instructionCustom || '';
+  // Video Settings section: optional plan overrides, selected OpenRouter
+  // model and render resolution. Blank optional fields fall back to defaults.
+  project.script.settings.imagesPerScene = optionalWholeNumber(
+    project.script.settings.imagesPerScene,
+    1,
+    IMAGES_PER_SCENE_MAX
+  );
+  project.script.settings.totalDuration = optionalWholeNumber(
+    project.script.settings.totalDuration,
+    SUB_CLIP_MIN_SECONDS,
+    TOTAL_DURATION_MAX
+  );
+  project.script.settings.scriptModel = String(project.script.settings.scriptModel || '').trim();
   // System instruction: built-in default or a shared custom override. The
   // shared workspace setting wins (like custom categories/styles) so switching
   // it in one project applies to every project; mandatory guardrails are always
@@ -2339,6 +2363,8 @@ export default async function render(root, params) {
         agent: agent || undefined,
         options: {
           sceneCount: 1,
+          imagesPerScene: settings.imagesPerScene ?? undefined,
+          totalDuration: settings.totalDuration ?? undefined,
           duration,
           walkLead: settings.walkLead,
           walkTail: settings.walkTail,
@@ -2488,6 +2514,8 @@ export default async function render(root, params) {
         agent: agent || undefined,
         options: {
           sceneCount: total,
+          imagesPerScene: settings.imagesPerScene ?? undefined,
+          totalDuration: settings.totalDuration ?? undefined,
           duration: settings.duration,
           walkLead: settings.walkLead,
           walkTail: settings.walkTail,
@@ -3197,6 +3225,91 @@ export default async function render(root, params) {
     return order;
   }
 
+  function videoSettingsCard() {
+    const settings = project.script.settings || {};
+    const presenterOn = presenterVisibilityOn();
+    const models = Array.isArray(state.scriptModels) ? state.scriptModels : [];
+    const modelById = new Map();
+    for (const model of models) {
+      const id = String(model?.id || '').trim();
+      if (!id || modelById.has(id)) continue;
+      modelById.set(id, String(model?.name || id));
+    }
+    const defaultModel = String(config?.models?.script?.model || '').trim();
+    const selectedModel = String(settings.scriptModel || '').trim();
+    if (selectedModel && !modelById.has(selectedModel)) modelById.set(selectedModel, selectedModel);
+    const modelOptions = [...modelById.entries()]
+      .sort((a, b) => {
+        if (a[0] === defaultModel) return -1;
+        if (b[0] === defaultModel) return 1;
+        return a[1].localeCompare(b[1]);
+      })
+      .map(([id, name]) => `<option value="${esc(id)}" ${id === selectedModel ? 'selected' : ''}>${esc(name)}${id === defaultModel ? ' (default)' : ''}</option>`)
+      .join('');
+    const resolution = RESOLUTION_OPTIONS.includes(settings.resolution) ? settings.resolution : DEFAULT_RESOLUTION;
+    const sceneCount = settings.sceneCount == null || settings.sceneCount === '' ? '' : settings.sceneCount;
+    const clipSeconds = settings.duration == null || settings.duration === '' ? '' : settings.duration;
+    const perScene = settings.imagesPerScene == null || settings.imagesPerScene === '' ? '' : settings.imagesPerScene;
+    const totalDuration = settings.totalDuration == null || settings.totalDuration === '' ? '' : settings.totalDuration;
+    const computedTotal = (Number(sceneCount) || 6) * (Number(clipSeconds) || SUB_CLIP_DEFAULT_SECONDS);
+    return `<div class="card card-pad video-settings-card">
+      <div class="between wrap" style="gap:10px;align-items:flex-start">
+        <div>
+          <h3 style="margin:0;font-size:15px">Video Settings</h3>
+          <p class="small muted" style="margin:4px 0 0">Optional controls for the tour plan and rendered clips. Leave optional numeric fields blank to use automatic defaults.</p>
+        </div>
+      </div>
+      <div class="config-grid mt-3">
+        <label class="field">
+          <span class="label">Number of Scenes</span>
+          <input class="input" type="number" min="1" max="12" step="1" placeholder="Auto" value="${esc(sceneCount)}" data-setting="sceneCount" />
+          <span class="hint">How many scenes / sub-clips to divide the tour into (1–12).</span>
+        </label>
+        <label class="field">
+          <span class="label">Number of Images per Scene</span>
+          <input class="input" type="number" min="1" max="${IMAGES_PER_SCENE_MAX}" step="1" placeholder="Auto" value="${esc(perScene)}" data-setting="imagesPerScene" />
+          <span class="hint">Optional reference-image count per scene; blank keeps automatic allocation.</span>
+        </label>
+        <label class="field">
+          <span class="label">Seconds per Clip</span>
+          <input class="input" type="number" min="${SUB_CLIP_MIN_SECONDS}" max="${SUB_CLIP_MAX_SECONDS}" step="1" placeholder="Auto" value="${esc(clipSeconds)}" data-setting="duration" />
+          <span class="hint">Whole seconds per clip (${SUB_CLIP_MIN_SECONDS}–${SUB_CLIP_MAX_SECONDS}).</span>
+        </label>
+        <label class="field">
+          <span class="label">Total Duration</span>
+          <input class="input" type="number" min="${SUB_CLIP_MIN_SECONDS}" max="${TOTAL_DURATION_MAX}" step="1" placeholder="Auto (${computedTotal}s)" value="${esc(totalDuration)}" data-setting="totalDuration" />
+          <span class="hint">Optional target length in seconds. Current plan ≈ ${computedTotal}s.</span>
+        </label>
+        <label class="field">
+          <span class="label">Target Resolution</span>
+          <select class="select" data-setting="resolution">
+            ${RESOLUTION_OPTIONS.map((opt) => `<option value="${esc(opt)}" ${resolution === opt ? 'selected' : ''}>${esc(opt)}${opt === DEFAULT_RESOLUTION ? ' (default)' : ''}</option>`).join('')}
+          </select>
+          <span class="hint">480p is the default for faster, lower-cost renders.</span>
+        </label>
+        <label class="field">
+          <span class="label">OpenRouter AI Model</span>
+          <select class="select" data-setting="scriptModel" ${modelById.size ? '' : 'disabled'}>
+            <option value="" ${selectedModel ? '' : 'selected'}>Default${defaultModel ? ` — ${esc(defaultModel)}` : ''}</option>
+            ${modelOptions}
+          </select>
+          <span class="hint">${modelById.size ? 'The OpenRouter model that writes the script.' : 'OpenRouter models are unavailable; the configured server model will be used.'}</span>
+        </label>
+      </div>
+      <div class="video-settings-presence mt-3">
+        <div>
+          <span class="label">Presenter Presence</span>
+          <p class="hint" style="margin:2px 0 0">${presenterOn ? 'Presenter is shown in lip-sync scenes.' : 'Presenter is hidden; every clip renders as b-roll.'}</p>
+        </div>
+        <label class="switch" title="Toggle presenter presence">
+          <input type="checkbox" data-setting="presenterVisible" ${presenterOn ? 'checked' : ''} />
+          <span class="switch-track"></span>
+          <span class="switch-label">${presenterOn ? 'Show presenter' : 'Presenter hidden'}</span>
+        </label>
+      </div>
+    </div>`;
+  }
+
   function stepScript() {
     const settings = project.script.settings || {};
     const sysInfo = systemInstructionInfo();
@@ -3206,9 +3319,12 @@ export default async function render(root, params) {
     if (!property) {
       // Handle the case where property is not yet available
       return `<div class="system-instruction-only">
-        <h3 style="margin:0 0 8px">System Instruction</h3>
-        <div class="mono small" style="background:#ffffff;border:1px solid #e1e4e8;padding:12px;border-radius:6px;white-space:pre-wrap;max-height:300px;overflow:auto;color:#24292e">${esc(sysInfo.active)}</div>
-        <p class="small muted">Property data is still loading. Please wait...</p>
+        ${videoSettingsCard()}
+        <div class="mt-3">
+          <h3 style="margin:0 0 8px">System Instruction</h3>
+          <div class="mono small" style="background:#ffffff;border:1px solid #e1e4e8;padding:12px;border-radius:6px;white-space:pre-wrap;max-height:300px;overflow:auto;color:#24292e">${esc(sysInfo.active)}</div>
+          <p class="small muted">Property data is still loading. Please wait...</p>
+        </div>
       </div>`;
     }
     
@@ -3270,9 +3386,12 @@ export default async function render(root, params) {
     }
 
     return `<div class="system-instruction-only">
-      <h3 style="margin:0 0 8px">System Instruction</h3>
-      <div class="mono small" style="background:#ffffff;border:1px solid #e1e4e8;padding:12px;border-radius:6px;white-space:pre-wrap;max-height:300px;overflow:auto;color:#24292e">${esc(sysInfo.active)}</div>
-      ${settings.systemInstructionCustom ? `<p class="tiny muted mt-2">Custom override active</p>` : ''}
+      ${videoSettingsCard()}
+      <div class="mt-3">
+        <h3 style="margin:0 0 8px">System Instruction</h3>
+        <div class="mono small" style="background:#ffffff;border:1px solid #e1e4e8;padding:12px;border-radius:6px;white-space:pre-wrap;max-height:300px;overflow:auto;color:#24292e">${esc(sysInfo.active)}</div>
+        ${settings.systemInstructionCustom ? `<p class="tiny muted mt-2">Custom override active</p>` : ''}
+      </div>
       ${categoryArrangementHtml}
     </div>`;
   }
@@ -4554,9 +4673,21 @@ function stepVoice() {
     if (setting) {
       const key = setting.dataset.setting;
       let value = setting.value;
-      // The style picker and presenter-visibility switch are handled on
+      // The select pickers and presenter-visibility switch are handled on
       // change (they repaint dependent UI); never persist raw values here.
-      if (key === 'videoStyle' || key === 'presenterVisible') return;
+      if (['videoStyle', 'presenterVisible', 'resolution', 'scriptModel'].includes(key)) return;
+      if (key === 'imagesPerScene' || key === 'totalDuration') {
+        const raw = String(setting.value ?? '').trim();
+        if (raw === '') {
+          project.script.settings[key] = null;
+        } else {
+          const n = Number(raw);
+          if (!Number.isFinite(n)) return;
+          project.script.settings[key] = Math.max(0, Math.round(n));
+        }
+        saveSoon();
+        return;
+      }
       if (['sceneCount', 'duration', 'walkLead', 'walkTail'].includes(key)) value = Number(value);
       if (key === 'sceneCount') value = clamp(value, 1, 12);
       if (key === 'duration') {
@@ -4721,6 +4852,40 @@ function stepVoice() {
         'info',
         4000
       );
+      return;
+    }
+
+    const optionalSettingChange = e.target.closest('[data-setting="imagesPerScene"], [data-setting="totalDuration"]');
+    if (optionalSettingChange) {
+      const key = optionalSettingChange.dataset.setting;
+      const min = key === 'imagesPerScene' ? 1 : SUB_CLIP_MIN_SECONDS;
+      const max = key === 'imagesPerScene' ? IMAGES_PER_SCENE_MAX : TOTAL_DURATION_MAX;
+      const raw = String(optionalSettingChange.value ?? '').trim();
+      const value = raw === '' ? null : optionalWholeNumber(raw, min, max);
+      project.script.settings[key] = value;
+      optionalSettingChange.value = value == null ? '' : String(value);
+      await save();
+      paintStepBodyOnly();
+      return;
+    }
+
+    const resolutionChange = e.target.closest('[data-setting="resolution"]');
+    if (resolutionChange) {
+      const value = RESOLUTION_OPTIONS.includes(resolutionChange.value) ? resolutionChange.value : DEFAULT_RESOLUTION;
+      project.script.settings.resolution = value;
+      await save();
+      paintStepBodyOnly();
+      toast(`Target resolution set to ${value}.`, 'ok');
+      return;
+    }
+
+    const scriptModelChange = e.target.closest('[data-setting="scriptModel"]');
+    if (scriptModelChange) {
+      const value = String(scriptModelChange.value || '').trim();
+      project.script.settings.scriptModel = value;
+      await save();
+      paintStepBodyOnly();
+      toast(value ? `OpenRouter model set to ${value}.` : 'Using the default OpenRouter script model.', 'ok');
       return;
     }
 

@@ -295,9 +295,15 @@ export function deleteLegacyBrowserData() {
 export const DEFAULT_PREFS = {
   language: 'English',
   sceneCount: 6,
+  // Optional Video Settings override: reference images grouped per scene.
+  imagesPerScene: null,
   // Default whole-second duration for every anchor-paired sub-clip (locked
-  // to 5–8s; see SUB_CLIP_* on the server and project.js).
+  // to 5–10s; see SUB_CLIP_* on the server and project.js).
   duration: 5,
+  // Optional total tour length target in seconds.
+  totalDuration: null,
+  // OpenRouter model for script writing; blank uses the server default.
+  scriptModel: '',
   tone: 'warm, confident, conversational luxury host',
   presenterMode: true,
   // Hard presenter-visibility override: when false the presenter face never

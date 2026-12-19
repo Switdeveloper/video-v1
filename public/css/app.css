@@ -445,6 +445,7 @@ p { margin: 0; }
 
 /* ── Script Studio global configuration ───────────────────────────── */
 .script-config { background: linear-gradient(180deg, var(--surface), var(--surface-2)); }
+.video-settings-presence { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); }
 .config-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; }
 .config-grid .field { gap: 4px; }
 .config-grid .field.full { grid-column: 1 / -1; }
