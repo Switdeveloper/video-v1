@@ -584,8 +584,8 @@ const ICONS = {
   dot: '<circle cx="12" cy="12" r="3"/>',
   'chevron-up': '<path d="M7 14l5-5 5 5"/>',
   'chevron-down': '<path d="M7 10l5 5 5-5"/>',
-  'chevron-left': '<path d="M14 7l-5 5 5-5"/>',
-  'chevron-right': '<path d="M14 17l-5-5 5-5"/>',
+  'chevron-left': '<path d="M14 7l-5 5 5 5"/>',
+  'chevron-right': '<path d="M10 7l5 5-5 5"/>',
   music: '<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>',
   globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.5 4 5.7 4 9s-1.5 6.5-4 9c-2.5-2.5-4-5.7-4-9s1.5-6.5 4-9z"/>',
 };
