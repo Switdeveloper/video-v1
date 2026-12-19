@@ -3175,6 +3175,28 @@ export default async function render(root, params) {
     `;
   }
 
+  function ensureImageOrder(photos) {
+    const count = photos.length;
+    const existing = Array.isArray(project.script.settings.imageOrder) ? project.script.settings.imageOrder : [];
+    const seen = new Set();
+    const order = [];
+    for (const raw of existing) {
+      const n = Number(raw);
+      if (Number.isInteger(n) && n >= 0 && n < count && !seen.has(n)) {
+        seen.add(n);
+        order.push(n);
+      }
+    }
+    for (let i = 0; i < count; i++) {
+      if (!seen.has(i)) {
+        seen.add(i);
+        order.push(i);
+      }
+    }
+    project.script.settings.imageOrder = order;
+    return order;
+  }
+
   function stepScript() {
     const settings = project.script.settings || {};
     const sysInfo = systemInstructionInfo();
@@ -3191,10 +3213,8 @@ export default async function render(root, params) {
     }
     
     const photos = property?.photos || [];
-    // Initialize per-image ordering so users can rearrange images within categories
-    if (!project.script.settings.imageOrder || !Array.isArray(project.script.settings.imageOrder)) {
-      project.script.settings.imageOrder = Array.from({ length: photos.length }, (_, i) => i);
-    }
+    // Ensure every photo has an entry so users can rearrange images within categories
+    ensureImageOrder(photos);
     const groups = photos.length ? categoryGroupsOrdered() : [];
 
     let categoryArrangementHtml = '';
@@ -3946,7 +3966,8 @@ function stepVoice() {
   }
 
   async function moveImagePosition(from, to, after) {
-    const order = project.script.settings.imageOrder || [];
+    const photos = currentProperty()?.photos || [];
+    const order = ensureImageOrder(photos);
     if (from === to || order.length <= 1) return;
     const fromIdx = order.indexOf(from);
     if (fromIdx < 0) return;
@@ -4176,19 +4197,26 @@ function stepVoice() {
     if (moveImageBtn) {
       const photoIndex = Number(moveImageBtn.dataset.moveImage);
       const direction = moveImageBtn.dataset.direction;
-      // Swap this image with its neighbor in the user-defined order.
-      const currentOrder = project.script.settings.imageOrder || [];
+      const photos = currentProperty()?.photos || [];
+      const currentOrder = ensureImageOrder(photos);
+      // Swap with the adjacent image within the same category group (as displayed).
+      const groups = categoryGroupsOrdered();
+      const group = groups.find(([, items]) => items.some((it) => it.index === photoIndex));
+      if (!group) return;
+      const items = group[1];
+      const pos = items.findIndex((it) => it.index === photoIndex);
+      if (pos < 0) return;
+      const neighborPos = direction === 'left' ? pos - 1 : pos + 1;
+      if (neighborPos < 0 || neighborPos >= items.length) return;
+      const neighborIndex = items[neighborPos].index;
       const idx = currentOrder.indexOf(photoIndex);
-      if (idx < 0) return;
-      let targetIdx;
-      if (direction === 'left') targetIdx = idx > 0 ? idx - 1 : idx;
-      else targetIdx = idx < currentOrder.length - 1 ? idx + 1 : idx;
-      if (targetIdx === idx) return; // nothing to move
-      [currentOrder[idx], currentOrder[targetIdx]] = [currentOrder[targetIdx], currentOrder[idx]];
+      const nIdx = currentOrder.indexOf(neighborIndex);
+      if (idx < 0 || nIdx < 0) return;
+      [currentOrder[idx], currentOrder[nIdx]] = [currentOrder[nIdx], currentOrder[idx]];
       project.script.settings.imageOrder = currentOrder;
       await save();
       paintStepBodyOnly();
-      toast(`Image ${photoIndex + 1} moved to ${direction === 'left' ? 'previous' : 'next'} position in image order.`, 'ok');
+      toast(`Image ${photoIndex + 1} moved to ${direction === 'left' ? 'previous' : 'next'} position in its category.`, 'ok');
       return;
     }
 
