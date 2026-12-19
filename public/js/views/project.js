@@ -3637,6 +3637,10 @@ export default async function render(root, params) {
     const entries = allSubclips();
     const photos = currentProperty()?.photos || [];
     const sceneList = scenes();
+    const agent = currentAgent();
+    const agentImage = agent?.image || '';
+    const presenterPairCount = entries.filter((entry) => subclipIsPresenter(entry.scene, entry.sub)).length;
+    const presenterPortraitMissing = presenterPairCount > 0 && !agentImage;
     const totalSeconds = entries.reduce(
       (sum, entry) => sum + wholeSubclipSeconds(
         entry.sub.duration ?? entry.scene.duration ?? settings.duration,
@@ -3652,7 +3656,7 @@ export default async function render(root, params) {
     const hasScript = entries.some((entry) => String(entry.sub.narration || '').trim());
     const generating = Boolean(state.generatingScript);
     const summary = entries.length
-      ? `${sceneList.length} scene${sceneList.length === 1 ? '' : 's'} · ${entries.length} mapped pair${entries.length === 1 ? '' : 's'} · ~${totalSeconds}s${missingCount ? ` · ${missingCount} missing anchor${missingCount === 1 ? '' : 's'}` : ''}`
+      ? `${sceneList.length} scene${sceneList.length === 1 ? '' : 's'} · ${entries.length} mapped pair${entries.length === 1 ? '' : 's'} · ~${totalSeconds}s${missingCount ? ` · ${missingCount} missing anchor${missingCount === 1 ? '' : 's'}` : ''}${presenterPortraitMissing ? ` · ${presenterPairCount} presenter portrait${presenterPairCount === 1 ? '' : 's'} missing` : ''}`
       : 'No anchor pairs yet';
 
     const pairHtml = (entry) => {
@@ -3674,6 +3678,9 @@ export default async function render(root, params) {
       const direction = String(sub.visualPrompt || scene.direction || '').trim();
       const narration = String(sub.narration || '').trim();
       const narrationPreview = narration.length > 220 ? `${narration.slice(0, 220)}…` : narration;
+      const presenterPortraitMissing = presenter && !agentImage;
+      const regenDisabled = missing || generating;
+      const regenLabel = narration ? 'Regenerate' : 'Generate';
       return `<article class="anchor-pair-card${missing ? ' is-missing' : ''}" data-anchor-pair="${esc(sub.id)}">
         <div class="anchor-pair-head">
           <div class="flex wrap" style="gap:6px;align-items:center">
@@ -3682,10 +3689,23 @@ export default async function render(root, params) {
             <span class="badge ${presenter ? 'ready' : 'draft'}">${presenter ? 'Presenter' : 'B-roll'}</span>
             ${sameAnchor ? '<span class="chip">Single-image hold</span>' : ''}
             ${missing ? '<span class="badge failed">Missing anchor</span>' : ''}
+            ${presenterPortraitMissing ? '<span class="badge failed">Presenter portrait missing</span>' : ''}
           </div>
-          <span class="tiny faint">Scene ${entry.sceneIndex + 1} · Pair ${entry.subIndex + 1}/${entry.subTotal} · Clip ${entry.flatIndex + 1}/${entry.flatTotal}</span>
+          <div class="anchor-pair-right">
+            <span class="tiny faint">Scene ${entry.sceneIndex + 1} · Pair ${entry.subIndex + 1}/${entry.subTotal} · Clip ${entry.flatIndex + 1}/${entry.flatTotal}</span>
+            <button type="button" class="btn btn-sm" data-regenerate-subclip="${esc(sub.id)}" ${regenDisabled ? 'disabled' : ''} title="${missing ? 'Fix this pair’s missing anchor before regenerating.' : `Regenerate only this pair’s script (${esc(subclipAnchorPair(scene, sub))}).`}">${icon('refresh')} ${regenLabel}</button>
+          </div>
         </div>
-        <div class="anchor-pair-frames">
+        <div class="anchor-pair-frames${presenter ? ' has-presenter' : ''}">
+          ${presenter ? `<figure class="anchor-frame anchor-frame-presenter">
+            <div class="anchor-frame-media">
+              ${agentImage ? `<img src="${esc(agentImage)}" alt="Presenter portrait — ${esc(agent?.name || 'Presenter')}" loading="lazy" />` : `<div class="anchor-frame-empty">${icon('user')}<span>No presenter portrait</span></div>`}
+            </div>
+            <figcaption>
+              <span class="anchor-tag presenter">PRESENTER</span>
+              <span class="anchor-frame-title" title="${esc(agent?.name || 'Presenter')}">${esc(agent?.name || 'No presenter selected')}</span>
+            </figcaption>
+          </figure>` : ''}
           <figure class="anchor-frame anchor-frame-start">
             <div class="anchor-frame-media">
               ${startPhoto ? `<img src="${esc(startPhoto)}" alt="START anchor — ${esc(startTitle)}" loading="lazy" />` : `<div class="anchor-frame-empty">${icon('image')}<span>No start image</span></div>`}
@@ -3749,9 +3769,10 @@ export default async function render(root, params) {
         </div>
         <button type="button" class="btn btn-accent" data-gen-all-script ${canGenerate ? '' : 'disabled'} title="${entries.length ? (missingCount ? 'Resolve missing anchors before generating the script.' : 'Generate the script for this exact anchor sequence.') : 'No anchor pairs to generate.'}">${generateLabel}</button>
       </div>
-      <p class="small muted mt-2" style="margin-bottom:0">Each row below is one sub-clip. Confirm every START and END anchor and the transition between them before generating.</p>
+      <p class="small muted mt-2" style="margin-bottom:0">Each row below is one sub-clip. Confirm every START and END anchor and the transition between them before generating. Presenter pairs also include the presenter/agent portrait that is sent as the first reference image.</p>
       ${generating ? `<div class="callout info mt-3 anchor-preview-progress">${icon('sparkles')} <div><strong>Writing the script…</strong><div class="small" style="margin-top:2px">${esc(state.scriptStatus || 'Preparing the anchor-paired sequence…')}</div></div></div>` : ''}
       ${missingCount ? `<div class="callout warn mt-3">${icon('alert')} <div><strong>${missingCount} mapped pair${missingCount === 1 ? '' : 's'} missing a START or END anchor.</strong><div class="small" style="margin-top:2px">Fix the image mapping in Reference Images by Category before generating the script.</div></div></div>` : ''}
+      ${presenterPortraitMissing ? `<div class="callout warn mt-3">${icon('alert')} <div><strong>${presenterPairCount} presenter pair${presenterPairCount === 1 ? '' : 's'} need a presenter reference image, but ${agent ? `“${esc(agent.name || 'Presenter')}” has no portrait` : 'no presenter is selected'}.</strong><div class="small" style="margin-top:2px">Choose a presenter with a portrait in the Presenter step so their image is included first in every presenter pair.</div></div></div>` : ''}
       ${entries.length
         ? `<div class="anchor-preview-list mt-3">${groupsHtml}</div>`
         : `<div class="empty mt-3" style="padding:24px 16px"><div class="empty-icon">${icon('image')}</div><h3>No anchor pairs to review</h3><p>Add property photos and arrange them in Reference Images by Category to build the START → END mapping.</p></div>`}`;
