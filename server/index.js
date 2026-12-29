@@ -384,6 +384,7 @@ app.get('/api/config', wrap(async (req, res) => {
     models: {
       script: {
         model: models.script.model,
+        fallbackModels: models.script.fallbackModels || [],
         temperature: models.script.temperature,
         // Default video styles are disabled: no built-in presets are exposed.
         // The only style is the user's configured custom style (client-side).
@@ -556,6 +557,19 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
     if (m.script) {
       next.script = {};
       if (typeof m.script.model === 'string' && m.script.model.trim()) next.script.model = m.script.model.trim().slice(0, 200);
+      if (m.script.fallbackModels !== undefined) {
+        const raw = Array.isArray(m.script.fallbackModels)
+          ? m.script.fallbackModels
+          : String(m.script.fallbackModels || '').split(',');
+        const list = [];
+        for (const entry of raw) {
+          const modelId = String(entry || '').trim();
+          if (!modelId) continue;
+          if (!/^[A-Za-z0-9._:\/-]{1,200}$/.test(modelId)) throw httpError(400, `Invalid fallback script model ID: ${modelId}`);
+          if (!list.includes(modelId)) list.push(modelId);
+        }
+        next.script.fallbackModels = list.slice(0, 10);
+      }
       if (m.script.temperature !== undefined) {
         const t = Number(m.script.temperature);
         if (!Number.isFinite(t) || t < 0 || t > 2) throw httpError(400, 'Script temperature must be between 0 and 2');

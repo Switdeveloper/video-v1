@@ -337,6 +337,93 @@ test('defaults use a premium script model and default rendering to 480p (selecta
   assert.equal(store.getModels().video.resolution, '480p');
 });
 
+test('script model fallback chain prefers the selected model, then configured fallbacks and the default', () => {
+  const before = store.getModels().script.fallbackModels;
+  store.saveModels({ script: { fallbackModels: ['openai/gpt-test', 'anthropic/claude-sonnet-5'] } });
+  try {
+    const chain = script.scriptModelCandidates('z-ai/glm-5.3:free');
+    assert.equal(chain[0], 'z-ai/glm-5.3:free');
+    assert.equal(chain[1], 'openai/gpt-test');
+    assert.ok(chain.includes(store.getModels().script.model), 'configured default model is always a fallback');
+    assert.ok(chain.includes('anthropic/claude-sonnet-5'), 'premium safety-net model is always last');
+    assert.equal(new Set(chain).size, chain.length, 'candidate list has no duplicates');
+  } finally {
+    store.saveModels({ script: { fallbackModels: before } });
+  }
+});
+
+test('script generation falls back to the next model when the selected model is rate-limited upstream', async () => {
+  const originalChat = openrouter.chat;
+  const tried = [];
+  openrouter.chat = async (params) => {
+    tried.push(params.model);
+    if (params.model === 'z-ai/glm-5.3:free') {
+      throw new openrouter.LlmError(
+        'OpenRouter provider error (429) — Decart: z-ai/glm-5.3:free is temporarily rate-limited upstream.',
+        429,
+        { error: { message: 'Provider returned error', code: 429 } },
+      );
+    }
+    return originalChat(params);
+  };
+  try {
+    const result = await script.generateScript({
+      property: PROPERTY,
+      options: {
+        imagePlan: IMAGE_PLAN,
+        sceneCount: 1,
+        duration: 8,
+        model: 'z-ai/glm-5.3:free',
+      },
+    });
+    assert.deepEqual(tried.slice(0, 2), ['z-ai/glm-5.3:free', 'anthropic/claude-sonnet-5']);
+    assert.equal(result.requestedModel, 'z-ai/glm-5.3:free');
+    assert.equal(result.modelFallback, true);
+    assert.ok(result.scenes.length >= 1);
+  } finally {
+    openrouter.chat = originalChat;
+  }
+});
+
+test('script generation reports every attempted model when the whole fallback chain fails', async () => {
+  const originalChat = openrouter.chat;
+  const tried = [];
+  openrouter.chat = async (params) => {
+    tried.push(params.model);
+    if (params.model === 'z-ai/glm-5.3:free') {
+      throw new openrouter.LlmError(
+        'OpenRouter provider error (429) — Decart: z-ai/glm-5.3:free is temporarily rate-limited upstream.',
+        429,
+      );
+    }
+    throw new openrouter.LlmError('Upstream provider overloaded', 503);
+  };
+  try {
+    await assert.rejects(
+      script.generateScript({
+        property: PROPERTY,
+        options: {
+          imagePlan: IMAGE_PLAN,
+          sceneCount: 1,
+          duration: 8,
+          model: 'z-ai/glm-5.3:free',
+        },
+      }),
+      (err) => {
+        assert.equal(err.status, 429);
+        assert.match(err.message, /All script models failed/);
+        assert.match(err.message, /z-ai\/glm-5\.3:free: .*rate-limited upstream/);
+        assert.match(err.message, /anthropic\/claude-sonnet-5: Upstream provider overloaded/);
+        return true;
+      },
+    );
+    assert.equal(tried[0], 'z-ai/glm-5.3:free');
+    assert.ok(tried.includes('anthropic/claude-sonnet-5'));
+  } finally {
+    openrouter.chat = originalChat;
+  }
+});
+
 test('closing scene always keeps a call to action inside the word budget', () => {
   const scenes = script.enforceNarrationLengths(
     [{ room: 'Kitchen', narration: "That's the tour.", duration: 6 }],

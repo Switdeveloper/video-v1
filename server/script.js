@@ -13,6 +13,67 @@ const SUB_CLIP_MAX_SECONDS = 10;
 const SUB_CLIP_DEFAULT_SECONDS = 5;
 const SUB_CLIP_ROOM_REFERENCE_LIMIT = 2;
 
+// Script generation uses the project's selected OpenRouter model first, then
+// any admin-configured fallbacks, then the server default model and a premium
+// safe fallback. Free OpenRouter models are frequently rate-limited upstream
+// ("Provider returned error"); the chain keeps regeneration working.
+const SCRIPT_MODEL_FALLBACKS = ['anthropic/claude-sonnet-5'];
+const SCRIPT_MODEL_PATTERN = /^[A-Za-z0-9._:\/-]{1,200}$/;
+const SCRIPT_MODEL_RETRY_DELAY_MS = 800;
+
+function scriptModelCandidates(preferred) {
+  const registry = store.getModels().script || {};
+  const configured = Array.isArray(registry.fallbackModels)
+    ? registry.fallbackModels
+    : String(registry.fallbackModels || '').split(',');
+  const list = [
+    clean(preferred, 200),
+    ...configured.map((model) => clean(model, 200)),
+    clean(registry.model, 200),
+    ...SCRIPT_MODEL_FALLBACKS,
+  ];
+  return [...new Set(list.filter((model) => model && SCRIPT_MODEL_PATTERN.test(model)))];
+}
+
+function shouldTryNextScriptModel(err) {
+  const status = Number(err?.status);
+  // Auth failures apply to the shared OpenRouter key, so other models fail
+  // the same way. Cancellation must never trigger another call.
+  return status !== 401 && status !== 403 && status !== 499;
+}
+
+function isTransientScriptModelError(err) {
+  const status = Number(err?.status) || 0;
+  return status === 0 || status === 408 || status === 425 || status === 429 || status >= 500;
+}
+
+function waitForRetry(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function aggregateScriptModelErrors(attempts) {
+  const first = attempts[0]?.error;
+  if (attempts.length <= 1 && first) return first;
+  const unique = new Map();
+  for (const attempt of attempts) {
+    if (!unique.has(attempt.model)) unique.set(attempt.model, attempt.error);
+  }
+  const summary = [...unique.entries()]
+    .map(([model, error]) => `${model}: ${error?.message || 'unknown error'}`)
+    .join('; ');
+  return new openrouter.LlmError(
+    `All script models failed — ${summary}`.slice(0, 1200),
+    Number(first?.status) || 502,
+    {
+      attempts: attempts.map(({ model, error }) => ({
+        model,
+        status: Number(error?.status) || null,
+        message: error?.message || '',
+      })),
+    }
+  );
+}
+
 // Built-in system instruction. It is deliberately property- and
 // presenter-agnostic: every property, room, name, outfit and anchor pair is
 // supplied dynamically in the user prompt. A saved custom instruction may
@@ -2051,23 +2112,63 @@ async function generateScript({ property, agent, options = {} }) {
   }
 
   try {
-    const result = await openrouter.chat({
-      model: scriptModel,
-      messages: buildMessages({
-        property,
-        agent,
-        options: { ...options, scenePlan: approvedScenePlan, timestampedPlan },
-      }),
-      temperature: Number(models.temperature) || 0.7,
-      maxTokens: Number(models.maxTokens) || 4096,
-      jsonMode: true,
+    const messages = buildMessages({
+      property,
+      agent,
+      options: { ...options, scenePlan: approvedScenePlan, timestampedPlan },
     });
-    const parsed = openrouter.parseJsonLoose(result.content);
-    const usableScenes = (Array.isArray(parsed?.scenes) ? parsed.scenes : [])
-      .filter((s) => clean(s?.narration ?? s?.script ?? s?.voiceover, 2000));
-    if (!usableScenes.length) {
-      throw new openrouter.LlmError('The script model returned no usable narration — no mock fallback is substituted. Please try generating again.', 502);
+    const candidates = scriptModelCandidates(scriptModel);
+    // Try every model in the fallback chain once, then give the final model
+    // one short retry if it failed transiently (upstream rate limit/outage).
+    const attemptModels = [...candidates];
+    if (candidates.length) attemptModels.push(candidates[candidates.length - 1]);
+    const attempts = [];
+    let result = null;
+    let parsed = null;
+    for (let index = 0; index < attemptModels.length; index += 1) {
+      const candidate = attemptModels[index];
+      const previous = attempts[attempts.length - 1] || null;
+      if (previous && previous.model === candidate) {
+        if (!isTransientScriptModelError(previous.error)) break;
+        await waitForRetry(SCRIPT_MODEL_RETRY_DELAY_MS);
+      }
+      try {
+        const chatResult = await openrouter.chat({
+          model: candidate,
+          messages,
+          temperature: Number(models.temperature) || 0.7,
+          maxTokens: Number(models.maxTokens) || 4096,
+          jsonMode: true,
+        });
+        const candidateParsed = openrouter.parseJsonLoose(chatResult.content);
+        const usable = (Array.isArray(candidateParsed?.scenes) ? candidateParsed.scenes : [])
+          .filter((s) => clean(s?.narration ?? s?.script ?? s?.voiceover, 2000));
+        if (!usable.length) {
+          throw new openrouter.LlmError('The script model returned no usable narration — no mock fallback is substituted. Please try generating again.', 502);
+        }
+        const fallbackAttempts = attempts.map(({ model, error }) => ({
+          model,
+          status: Number(error?.status) || null,
+          message: error?.message || '',
+        }));
+        result = {
+          ...chatResult,
+          model: chatResult.model || candidate,
+          ...(attempts.some((attempt) => attempt.model !== candidate)
+            ? { fallbackFrom: scriptModel, fallbackAttempts }
+            : attempts.length
+              ? { retried: true }
+              : {}),
+        };
+        parsed = candidateParsed;
+        break;
+      } catch (err) {
+        attempts.push({ model: candidate, error: err });
+        if (index === attemptModels.length - 1) throw aggregateScriptModelErrors(attempts);
+        if (!shouldTryNextScriptModel(err)) throw aggregateScriptModelErrors(attempts);
+      }
     }
+    if (!result || !parsed) throw aggregateScriptModelErrors(attempts);
     let normalized = normalizeScenes(parsed, { sceneCount, duration, imagePlan, subclip: subclipMode });
     if (timestampedPlan) {
       normalized = applyTimestampedPlan(normalized, timestampedPlan, { property, imagePlan });
@@ -2111,6 +2212,8 @@ async function generateScript({ property, agent, options = {} }) {
       title: clean(parsed?.title, 200) || '',
       scenes: scenes.map((scene) => scoped.restoreScene(scene)),
       model: result.model,
+      requestedModel: scriptModel,
+      modelFallback: Boolean(result.fallbackFrom),
       mock: false,
       style: styleKey,
       sequential: Boolean(focus),
@@ -2447,6 +2550,7 @@ async function generateScriptSequential({ property, agent, options = {}, onEvent
 module.exports = {
   generateScript,
   generateScriptSequential,
+  scriptModelCandidates,
   scopeFocusOptions,
   sequentialPlanRows,
   trailingStateFor,

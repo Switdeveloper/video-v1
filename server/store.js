@@ -247,6 +247,10 @@ const DEFAULT_MODELS = {
     // Premium default chosen for strong spatial/instruction reasoning. The
     // legacy openrouter/free value is migrated automatically below.
     model: 'anthropic/claude-sonnet-5',
+    // Extra OpenRouter model IDs tried, in order, when the selected model is
+    // rate-limited or unavailable. The configured default model is always
+    // appended by the script writer's fallback chain.
+    fallbackModels: [],
     temperature: 0.7,
     maxTokens: 4096,
   },

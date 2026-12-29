@@ -2330,6 +2330,7 @@ export default async function render(root, params) {
       });
     };
     disableButtons();
+    let failureSnapshot = null;
     try {
       const plan = (property.photos || []).map((image, index) => ({
         index,
@@ -2340,6 +2341,31 @@ export default async function render(root, params) {
       const flatEntries = allSubclips();
       const target = flatEntries.find((e) => e.id === subId) || initial;
       const { scene, sub } = target;
+      // Keep the old script in memory only so a failed regeneration (provider
+      // outage, rate limit) does not destroy the sub-clip's existing words.
+      failureSnapshot = {
+        narration: sub.narration,
+        visualPrompt: sub.visualPrompt,
+        duration: sub.duration,
+        clip: project.clips[sub.id]
+          ? { stale: project.clips[sub.id].stale, updatedAt: project.clips[sub.id].updatedAt }
+          : null,
+        sceneState: {
+          room: scene.room,
+          important: scene.important,
+          negatives: scene.negatives,
+          camera: scene.camera,
+          timestamp: scene.timestamp,
+          start: scene.start,
+          end: scene.end,
+          role: scene.role,
+          direction: scene.direction,
+          model: scene.model,
+          narration: scene.narration,
+          visualPrompt: scene.visualPrompt,
+          duration: scene.duration,
+        },
+      };
       const duration = wholeSubclipSeconds(sub.duration ?? scene.duration ?? settings.duration, settings.duration);
       const timing = walkTiming(scene, sub);
       const before = flatEntries.slice(0, target.flatIndex);
@@ -2466,8 +2492,30 @@ export default async function render(root, params) {
       applyGeneratedToSubclip(target, nextScene);
       await save();
       paint();
-      toast('Sub-clip regenerated.', 'ok');
+      const fallbackNote = result.modelFallback && result.model ? ` (using ${result.model})` : '';
+      toast(`Sub-clip regenerated${fallbackNote}.`, 'ok');
     } catch (err) {
+      if (failureSnapshot) {
+        const target = findClipEntry(subId) || initial;
+        if (target) {
+          const { scene, sub } = target;
+          sub.narration = failureSnapshot.narration;
+          sub.visualPrompt = failureSnapshot.visualPrompt;
+          sub.duration = failureSnapshot.duration;
+          Object.assign(scene, failureSnapshot.sceneState);
+          syncSceneNarration(scene);
+          const clip = project.clips[sub.id];
+          if (clip && failureSnapshot.clip) {
+            clip.stale = failureSnapshot.clip.stale;
+            clip.updatedAt = failureSnapshot.clip.updatedAt;
+          }
+          try {
+            await save();
+          } catch {
+            /* keep the restored script visible even if the save retry fails */
+          }
+        }
+      }
       toast(`Could not regenerate sub-clip: ${err.message}`, 'err', 7000);
       paint();
     }
@@ -3438,7 +3486,7 @@ export default async function render(root, params) {
     if (!isAutoSceneCount()) {
       return clamp(Math.round(Number(project.script.settings.sceneCount)), 1, 12);
     }
-    const pairMode = Number(project.script.settings?.imagesPerScene);
+    const pairMode = Number(project.script.settings.imagesPerScene);
     const imageCount = Array.isArray(photos) ? photos.length : 0;
     if (imageCount > 0 && Number.isFinite(pairMode) && pairMode > 0) {
       return clamp(Math.ceil(imageCount / Math.max(1, Math.round(pairMode))), 1, 12);
@@ -3783,7 +3831,7 @@ export default async function render(root, params) {
     const hasScript = entries.some((entry) => String(entry.sub.narration || '').trim());
     const generating = Boolean(state.generatingScript);
     const summary = entries.length
-      ? `${sceneList.length} scene${sceneList.length === 1 ? '' : 's'} · ${entries.length} mapped pair${entries.length === 1 ? '' : 's'} · ~${totalSeconds}s${missingCount ? ` · ${missingCount} missing anchor${missingCount === 1 ? '' : 's'}` : ''}${presenterPortraitMissing ? ` · ${presenterPairCount} presenter portrait${presenterPairCount === 1 ? '' : 's'} missing` : ''}`
+      ? `${sceneList.length} scene${sceneList.length === 1 ? '' : 's'} · ${entries.length} mapped pair${entries.length === 1 ? '' : 's'} · ~${totalSeconds}s · ${photos.length} reference image${photos.length === 1 ? '' : 's'}${project.script.settings.imagesPerScene ? ` · ${project.script.settings.imagesPerScene} image${project.script.settings.imagesPerScene === 1 ? '' : 's'} per scene` : ''}${missingCount ? ` · ${missingCount} missing anchor${missingCount === 1 ? '' : 's'}` : ''}${presenterPortraitMissing ? ` · ${presenterPairCount} presenter portrait${presenterPairCount === 1 ? '' : 's'} missing` : ''}`
       : 'No anchor pairs yet';
 
     const pairHtml = (entry) => {
@@ -3871,11 +3919,13 @@ export default async function render(root, params) {
       groupsHtml = [...sceneGroups.values()].map((sceneEntries) => {
         const scene = sceneEntries[0].scene;
         const sceneIndex = sceneEntries[0].sceneIndex;
+        const assignedPhotos = scenePhotoList(scene);
+        const sceneImageCount = assignedPhotos.length;
         return `<section class="anchor-scene-group">
           <div class="anchor-scene-head">
             <span class="priority-badge">Scene ${sceneIndex + 1}</span>
             <strong>${esc(scene.room || `Scene ${sceneIndex + 1}`)}</strong>
-            <span class="tiny muted">${sceneEntries.length} mapped pair${sceneEntries.length === 1 ? '' : 's'}</span>
+            <span class="tiny muted">${sceneImageCount} image${sceneImageCount === 1 ? '' : 's'} · ${sceneEntries.length} mapped pair${sceneEntries.length === 1 ? '' : 's'}</span>
             ${scene.timestamp ? `<span class="chip timestamp-chip">${icon('clock')} ${esc(scene.timestamp)}</span>` : ''}
           </div>
           <div class="anchor-pair-list">${sceneEntries.map(pairHtml).join('')}</div>
@@ -3891,6 +3941,7 @@ export default async function render(root, params) {
         <div class="anchor-preview-stats">
           <span class="chip">${icon('film')} ${sceneList.length} scene${sceneList.length === 1 ? '' : 's'}</span>
           <span class="chip">${icon('image')} ${entries.length} mapped pair${entries.length === 1 ? '' : 's'}</span>
+          <span class="chip">${icon('image')} ${photos.length} reference images</span>
           <span class="chip">${icon('clock')} ~${totalSeconds}s</span>
           <span class="badge ${hasScript ? 'completed' : 'draft'}">${hasScript ? 'Script written' : 'Script not generated'}</span>
         </div>

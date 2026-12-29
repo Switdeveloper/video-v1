@@ -244,6 +244,11 @@ export default async function render(root) {
                 <input class="input mono" list="or-models" data-model="script.model" value="${esc(models.script.model)}" />
                 <datalist id="or-models">${modelList.map((m) => `<option value="${esc(m.id)}"></option>`).join('')}</datalist>
               </label>
+              <label class="field full">
+                <span class="label">Fallback models (in order)</span>
+                <input class="input mono" data-model="script.fallbackModels" value="${esc((Array.isArray(models.script.fallbackModels) ? models.script.fallbackModels : []).join(', '))}" placeholder="anthropic/claude-sonnet-5" />
+                <span class="hint">Tried automatically when the selected model is rate-limited, overloaded or unavailable. The default model and <span class="mono">anthropic/claude-sonnet-5</span> are always tried last.</span>
+              </label>
               <label class="field">
                 <span class="label">Temperature</span>
                 <input class="input" type="number" step="0.1" min="0" max="2" data-model="script.temperature" value="${esc(models.script.temperature)}" />
@@ -333,6 +338,10 @@ export default async function render(root) {
       models: {
         script: {
           model: val('[data-model="script.model"]'),
+          fallbackModels: val('[data-model="script.fallbackModels"]')
+            .split(',')
+            .map((model) => model.trim())
+            .filter(Boolean),
           temperature: Number(val('[data-model="script.temperature"]')),
           maxTokens: Number(val('[data-model="script.maxTokens"]')),
         },

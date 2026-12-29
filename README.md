@@ -58,6 +58,12 @@ In **Admin → ElevenLabs**, the **Model** field accepts any model ID your plan 
 
 If the selected model is blocked, retired or not included in the plan, VITOUR reads the provider error and retries automatically. It tries the comma-separated **Fallback models** list, then its built-in chain, and always ends with `eleven_multilingual_v2` (the default). The generated sample and every AI voiceover report which model was used and when a fallback happened, so the choice is visible instead of silent. Keep `eleven_multilingual_v2` at the end of the list for the widest compatibility.
 
+### OpenRouter script model fallback
+
+In **Admin → Script model**, the **Fallback models (in order)** field accepts comma-separated OpenRouter model IDs. Script generation and per-sub-clip **Regenerate** try the selected model first, then that fallback list, then the server default model, and finally `anthropic/claude-sonnet-5`. The last model is retried once after a short delay if it fails transiently.
+
+This matters most with `:free` OpenRouter models, whose shared upstream pool can return HTTP 429 `Provider returned error` / “temporarily rate-limited upstream” even when your key has quota. VITOUR now includes the provider’s real explanation in the error message, automatically falls back to the next model when a model is rate-limited, overloaded or unavailable, and reports which model wrote the clip. If every model fails, the sub-clip’s previous script is restored instead of being lost.
+
 ### Opening the app from another device
 
 `127.0.0.1` means "this machine". On a phone or laptop it points at the phone/laptop, not at the server. The app also binds to `127.0.0.1` by default (`HOST`), so it only accepts local connections.

@@ -25,6 +25,44 @@ function isConfigured() {
   return Boolean(credentials());
 }
 
+// OpenRouter wraps upstream provider failures (rate limits, overloads,
+// outages) in a generic "Provider returned error" message. Pull the
+// provider's own explanation out of the payload so the UI can tell the user
+// what actually happened and which model/provider failed.
+function describeOpenRouterError(payload, status, retryAfterHeader = null) {
+  const err =
+    payload && typeof payload === 'object' && payload.error && typeof payload.error === 'object'
+      ? payload.error
+      : {};
+  const metadata =
+    err.metadata && typeof err.metadata === 'object' ? err.metadata : {};
+  const provider = String(metadata.provider_name || metadata.provider || '').trim();
+  const raw = String(metadata.raw || metadata.provider_message || '').trim();
+  const code = err.code != null ? String(err.code) : '';
+  const base =
+    String(err.message || payload?.message || '').trim() ||
+    `OpenRouter returned HTTP ${status}`;
+  let message = base;
+  if (/^provider returned error$/i.test(base)) {
+    const detail = [provider, raw].filter(Boolean).join(': ');
+    message = `OpenRouter provider error${code ? ` (${code})` : ''}${detail ? ` — ${detail}` : ''}`;
+  } else if (provider || raw) {
+    const suffix = [provider, raw].filter(Boolean).join(': ');
+    if (suffix && !base.toLowerCase().includes(suffix.toLowerCase())) {
+      message = `${base} — ${suffix}`;
+    }
+  }
+  const numericRetry = Number(metadata.retry_after_seconds ?? metadata.retry_after ?? retryAfterHeader);
+  const retryAfter =
+    Number.isFinite(numericRetry) && numericRetry > 0 ? numericRetry : null;
+  return {
+    message: message.replace(/\s+/g, ' ').trim().slice(0, 800),
+    provider: provider || null,
+    code: code || null,
+    retryAfter,
+  };
+}
+
 async function httpJson(path, options = {}) {
   const { method = 'GET', body, timeout = 120000, auth = true, apiKey = '' } = options;
   const creds = credentials();
@@ -59,9 +97,15 @@ async function httpJson(path, options = {}) {
   }
 
   if (!res.ok) {
-    const message =
-      payload?.error?.message || payload?.message || `OpenRouter returned HTTP ${res.status}`;
-    throw new LlmError(String(message), res.status, payload);
+    const info = describeOpenRouterError(
+      payload,
+      res.status,
+      res.headers?.get?.('retry-after') ?? null
+    );
+    const error = new LlmError(info.message, res.status, payload);
+    error.provider = info.provider;
+    error.retryAfter = info.retryAfter;
+    throw error;
   }
   return payload;
 }
@@ -132,6 +176,7 @@ module.exports = {
   credentials,
   isConfigured,
   chat,
+  describeOpenRouterError,
   parseJsonLoose,
   testKey,
   listModels,
